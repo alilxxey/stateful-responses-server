@@ -26,3 +26,15 @@ func ObservePoolStats(acquired, idle, total, maxConns int32) {
 func CountItemWritten(itemType string) {
 	ItemsWrittenTotal.WithLabelValues(itemType).Inc()
 }
+
+// ObserveBlob records the stored size of a prefix blob, by kind, and its
+// compression ratio against the uncompressed length it was rendered from. A
+// zero rawLen (a caller that never set it) is skipped rather than observed as
+// a divide-by-zero, since that would otherwise show up as a silent +Inf in
+// the ratio histogram instead of the missing input it actually is.
+func ObserveBlob(kind string, rawLen, compressedLen int) {
+	BlobBytes.WithLabelValues(kind).Observe(float64(compressedLen))
+	if rawLen > 0 {
+		BlobCompressionRatio.Observe(float64(compressedLen) / float64(rawLen))
+	}
+}
