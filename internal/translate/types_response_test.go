@@ -250,32 +250,76 @@ func TestIncompleteDetailsCarriesMaxOutputTokensReason(t *testing.T) {
 // filled in yet) must still emit every one of them, store and
 // parallel_tool_calls included even though both are false at the zero
 // value.
+//
+// error, incomplete_details and usage legitimately marshal as JSON null on
+// a Response that has neither failed nor completed; a client only needs
+// the key present to safely test "!= null" before touching them. output,
+// tools and metadata are different: a client reads them by iterating an
+// array or indexing an object with no nil check at all, so a substring
+// search for the key is not enough to prove the contract - it would pass
+// even if the VALUE were null. This decodes the marshalled bytes and
+// checks the concrete JSON type instead.
 func TestResponseNeverOmitsClientDereferencedFields(t *testing.T) {
 	got, err := json.Marshal(Response{})
 	if err != nil {
 		t.Fatalf("Marshal: unexpected error: %v", err)
 	}
-	for _, key := range []string{
-		`"output"`, `"error"`, `"incomplete_details"`, `"usage"`,
-		`"tools"`, `"metadata"`, `"store"`, `"parallel_tool_calls"`,
-	} {
-		if !strings.Contains(string(got), key) {
-			t.Fatalf("zero-valued Response dropped %s: %s", key, got)
+
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(got, &decoded); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+
+	for _, key := range []string{"error", "incomplete_details", "usage"} {
+		raw, ok := decoded[key]
+		if !ok {
+			t.Fatalf("%s missing from marshalled Response", key)
+		}
+		if string(raw) != "null" {
+			t.Fatalf("%s = %s, want null for a zero-valued Response", key, raw)
 		}
 	}
-	if !strings.Contains(string(got), `"store":false`) {
-		t.Fatalf("Response dropped store:false: %s", got)
+
+	for _, key := range []string{"output", "tools"} {
+		raw, ok := decoded[key]
+		if !ok {
+			t.Fatalf("%s missing from marshalled Response", key)
+		}
+		var probe any
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			t.Fatalf("%s: unexpected error: %v", key, err)
+		}
+		if _, isArray := probe.([]any); !isArray {
+			t.Fatalf("%s = %s, want a JSON array, not null or an object", key, raw)
+		}
 	}
-	if !strings.Contains(string(got), `"parallel_tool_calls":false`) {
-		t.Fatalf("Response dropped parallel_tool_calls:false: %s", got)
+
+	metadataRaw, ok := decoded["metadata"]
+	if !ok {
+		t.Fatal("metadata missing from marshalled Response")
+	}
+	var metadataProbe any
+	if err := json.Unmarshal(metadataRaw, &metadataProbe); err != nil {
+		t.Fatalf("metadata: unexpected error: %v", err)
+	}
+	if _, isObject := metadataProbe.(map[string]any); !isObject {
+		t.Fatalf("metadata = %s, want a JSON object, not null or an array", metadataRaw)
+	}
+
+	if string(decoded["store"]) != "false" {
+		t.Fatalf("store = %s, want false", decoded["store"])
+	}
+	if string(decoded["parallel_tool_calls"]) != "false" {
+		t.Fatalf("parallel_tool_calls = %s, want false", decoded["parallel_tool_calls"])
 	}
 }
 
-// error.code is a closed enum the upstream API defines; internal/api/errors.go
-// fixes that set for the HTTP layer. This layer must not transform, rename
-// or drop the code on its way into the response body.
+// error.code is a closed enum the upstream API defines; the Code* constants
+// in this package fix that set for both this layer and internal/api. This
+// layer must not transform, rename or drop the code on its way into the
+// response body.
 func TestResponseErrorCodePassesThroughVerbatim(t *testing.T) {
-	respErr := &ResponseError{Code: "server_error", Message: "boom"}
+	respErr := &ResponseError{Code: CodeServerError, Message: "boom"}
 	got, err := json.Marshal(respErr)
 	if err != nil {
 		t.Fatalf("Marshal: unexpected error: %v", err)
@@ -304,6 +348,71 @@ func TestResponseRequestStatefulDefaultsTrue(t *testing.T) {
 	explicitTrue := ResponseRequest{Store: &trueVal}
 	if !explicitTrue.Stateful() {
 		t.Fatal("Stateful() = false for an explicit store:true")
+	}
+}
+
+// chat_template_kwargs on the Responses create request is the specific
+// field measured to reach the inference engine untouched. It is on the
+// RESPONSES side (ResponseRequest), not the chat side (ChatRequest,
+// already covered separately): losing it here means a client's request
+// never even reaches BuildChatRequest with the kwargs attached, regardless
+// of how faithfully the chat side later forwards whatever it is given.
+func TestResponseRequestChatTemplateKwargsRoundTrips(t *testing.T) {
+	raw := []byte(`{"model":"m","input":"hi","chat_template_kwargs":{"enable_thinking":false}}`)
+
+	var req ResponseRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if string(req.ChatTemplateKwargs) != `{"enable_thinking":false}` {
+		t.Fatalf("ChatTemplateKwargs = %s, want {\"enable_thinking\":false}", req.ChatTemplateKwargs)
+	}
+
+	got, err := json.Marshal(&req)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"chat_template_kwargs":{"enable_thinking":false}`) {
+		t.Fatalf("chat_template_kwargs did not survive the ResponseRequest round trip: %s", got)
+	}
+}
+
+// Every other raw pass-through field on ResponseRequest must survive a
+// request-bytes -> struct -> bytes round trip unchanged. Only Stateful()
+// was exercised before this test: nothing proved these fields were even
+// wired to their json tags, so a field silently dropped from the struct
+// (or given the wrong tag) would have shipped with the whole suite green.
+func TestResponseRequestRawPassThroughFieldsRoundTrip(t *testing.T) {
+	raw := []byte(`{` +
+		`"model":"m",` +
+		`"input":"hi",` +
+		`"conversation":{"id":"conv_1"},` +
+		`"metadata":{"a":1},` +
+		`"tool_choice":"auto",` +
+		`"tools":[{"type":"function","function":{"name":"x"}}],` +
+		`"text":{"format":{"type":"text"}}` +
+		`}`)
+
+	var req ResponseRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+
+	got, err := json.Marshal(&req)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+
+	for _, want := range []string{
+		`"conversation":{"id":"conv_1"}`,
+		`"metadata":{"a":1}`,
+		`"tool_choice":"auto"`,
+		`"tools":[{"type":"function","function":{"name":"x"}}]`,
+		`"text":{"format":{"type":"text"}}`,
+	} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("pass-through field lost or reshaped: want %s in %s", want, got)
+		}
 	}
 }
 

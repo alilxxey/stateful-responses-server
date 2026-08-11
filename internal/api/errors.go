@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
 )
 
 // Error types accepted by OpenAI clients. Anything outside this set makes SDKs
@@ -16,15 +18,18 @@ const (
 	ErrorTypeServer         = "server_error"
 )
 
-// Error codes. Strict clients switch on this field against a closed enum, so
-// inventing a code makes them fail to classify the error at all. Only codes
-// that exist upstream may be added here.
+// Error codes live in internal/translate, next to the rest of the Responses
+// wire vocabulary (Status, FinishReason, IncompleteReason); referencing them
+// here rather than redeclaring keeps one definition of the closed enum
+// instead of two kept in step by convention. Strict clients switch on this
+// field against that closed enum, so inventing a code makes them fail to
+// classify the error at all.
 const (
-	CodeInvalidRequest    = "invalid_request_error"
-	CodeInvalidAPIKey     = "invalid_api_key"
-	CodeNotFound          = "not_found"
-	CodeRateLimitExceeded = "rate_limit_exceeded"
-	CodeServerError       = "server_error"
+	CodeInvalidRequest    = translate.CodeInvalidRequest
+	CodeInvalidAPIKey     = translate.CodeInvalidAPIKey
+	CodeNotFound          = translate.CodeNotFound
+	CodeRateLimitExceeded = translate.CodeRateLimitExceeded
+	CodeServerError       = translate.CodeServerError
 )
 
 // ErrorBody is the OpenAI error object. param and code are serialised as null

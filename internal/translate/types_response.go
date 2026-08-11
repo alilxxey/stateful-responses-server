@@ -35,10 +35,21 @@ const (
 	IncompleteReasonContentFilter   = "content_filter"
 )
 
+// Error codes reported on ResponseError.Code. The set is closed by the
+// upstream API; internal/api references these same constants for the HTTP
+// error envelope so the vocabulary is defined once, here, rather than kept
+// in step across two packages by convention.
+const (
+	CodeInvalidRequest    = "invalid_request_error"
+	CodeInvalidAPIKey     = "invalid_api_key"
+	CodeNotFound          = "not_found"
+	CodeRateLimitExceeded = "rate_limit_exceeded"
+	CodeServerError       = "server_error"
+)
+
 // ResponseError is the terminal error object on a failed response. Code
-// comes from the same closed enum internal/api/errors.go enforces for the
-// HTTP layer; this type must never invent a code of its own, only carry one
-// through.
+// must only ever be one of the Code* constants above; this type never
+// invents a code of its own, only carries one through.
 type ResponseError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -150,7 +161,11 @@ func (r *ResponseRequest) Stateful() bool {
 // usage, tools, metadata, store and parallel_tool_calls: these are the
 // fields real clients dereference unconditionally, so a missing key (as
 // opposed to an explicit null, empty array or false) is a client-side
-// crash rather than a graceful "not present".
+// crash rather than a graceful "not present". error, incomplete_details and
+// usage are legitimately null when absent, a client only needs the key
+// present to safely check that; output, tools and metadata are iterated or
+// read as a plain object directly, with no nil check at all, so
+// MarshalJSON below additionally guarantees those three are never null.
 type Response struct {
 	ID                 string             `json:"id"`
 	Object             string             `json:"object"`
@@ -177,6 +192,26 @@ type Response struct {
 	Usage              *Usage             `json:"usage"`
 	User               *string            `json:"user,omitempty"`
 	Metadata           json.RawMessage    `json:"metadata"`
+}
+
+// MarshalJSON repairs the empty-collection contract that plain struct tags
+// cannot express: a client iterates response.output and response.tools
+// directly and reads response.metadata as a plain object, none of them
+// behind a nil check, so a Response left at (or reset to) its Go zero value
+// must still encode [] and {} rather than null for these three.
+func (r Response) MarshalJSON() ([]byte, error) {
+	type alias Response
+	out := alias(r)
+	if out.Output == nil {
+		out.Output = []Item{}
+	}
+	if len(out.ToolsRaw) == 0 {
+		out.ToolsRaw = json.RawMessage("[]")
+	}
+	if len(out.Metadata) == 0 {
+		out.Metadata = json.RawMessage("{}")
+	}
+	return json.Marshal(out)
 }
 
 // unixSeconds renders a Go time as the Unix-seconds integer the wire format
