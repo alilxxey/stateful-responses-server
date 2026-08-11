@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -360,4 +361,70 @@ func TestParseInputRejectsOnlyStructuralGarbage(t *testing.T) {
 			t.Fatalf("len(items) = %d, want 0", len(items))
 		}
 	})
+}
+
+func TestParseInputPreservesUnknownObjectItemByteForByte(t *testing.T) {
+	// Keys are deliberately out of alphabetical order, and the two numeric
+	// fields are deliberately fragile to a "preserve" implementation that
+	// decodes into a map and re-marshals: 1.50 loses its trailing zero and
+	// the integer exceeds float64's exact range, so either value flips
+	// silently the moment Unknown is reconstructed instead of stored as the
+	// client's own bytes. Checking that a few named fields survive (as the
+	// other tests in this file do) cannot see either kind of corruption.
+	const object = `{"type":"custom_tool_call","call_id":"call_9","name":"shell","input":"ls -la","count":1.50,"big":9007199254740993}`
+	raw := `[` + object + `]`
+
+	items, err := ParseInput(json.RawMessage(raw), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseInput: unexpected error: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("len(items) = %d, want 1", len(items))
+	}
+	if !bytes.Equal(items[0].Unknown, []byte(object)) {
+		t.Fatalf("Unknown payload mismatch:\n got  %s\n want %s", items[0].Unknown, object)
+	}
+
+	// The whole point of preserving the raw bytes is that a later
+	// store-and-replay cycle reproduces the client's own bytes exactly, key
+	// order and number formatting included, so check the item's own
+	// Marshal too rather than only the intermediate Unknown field.
+	got, err := json.Marshal(items[0])
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !bytes.Equal(got, []byte(object)) {
+		t.Fatalf("round trip mismatch:\n got  %s\n want %s", got, object)
+	}
+}
+
+func TestParseInputMessageBranchWinsOverReferenceWhenBothRoleAndIDPresent(t *testing.T) {
+	// role and id can both arrive on one entry with no type field: role
+	// alone is what the loose EasyInputMessage shape sends, but nothing
+	// stops a client also carrying an id on it. Item.UnmarshalJSON checks
+	// the message case before the item_reference case, so role wins; this
+	// pins that precedence rather than leaving it correct only by accident
+	// of branch ordering.
+	raw := `[{"role":"user","id":"msg_1","content":"hi"}]`
+
+	items, err := ParseInput(json.RawMessage(raw), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseInput: unexpected error: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("len(items) = %d, want 1", len(items))
+	}
+	if items[0].Reference != nil {
+		t.Fatalf("routed to item_reference instead of message: %+v", items[0])
+	}
+	m := items[0].Message
+	if m == nil {
+		t.Fatalf("did not route to message: %+v", items[0])
+	}
+	if m.ID != "msg_1" {
+		t.Errorf("ID = %q, want %q", m.ID, "msg_1")
+	}
+	if len(m.Content) != 1 || m.Content[0].Text != "hi" {
+		t.Errorf("Content = %+v", m.Content)
+	}
 }
