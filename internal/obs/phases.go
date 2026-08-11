@@ -19,3 +19,10 @@ func ObservePoolStats(acquired, idle, total, maxConns int32) {
 	DBPoolConnections.WithLabelValues("total").Set(float64(total))
 	DBPoolMaxConnections.Set(float64(maxConns))
 }
+
+// CountItemWritten records one item persisted, by item type. Alongside
+// UnknownItemTypeTotal this is the early warning that upstream traffic has
+// drifted onto a type the prompt renderer does not yet model.
+func CountItemWritten(itemType string) {
+	ItemsWrittenTotal.WithLabelValues(itemType).Inc()
+}
