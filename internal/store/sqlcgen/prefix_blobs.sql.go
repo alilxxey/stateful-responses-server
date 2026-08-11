@@ -86,7 +86,8 @@ with recursive chain as (
         head.raw_len,
         head.prompt_hash,
         head.created_at,
-        1::int as depth
+        1::int as depth,
+        array[head.response_id]::text[] as visited
     from (
         select response_id, kind, parent_id, body, raw_len, prompt_hash, created_at
         from prefix_blobs newest
@@ -103,11 +104,19 @@ with recursive chain as (
         parent.raw_len,
         parent.prompt_hash,
         parent.created_at,
-        child.depth + 1
-    from prefix_blobs parent
-    join chain child on parent.response_id = child.parent_id
+        child.depth + 1,
+        child.visited || parent.response_id
+    from chain child
+    join lateral (
+        select response_id, kind, parent_id, body, raw_len, prompt_hash, created_at
+        from prefix_blobs p2
+        where p2.response_id = child.parent_id
+        order by p2.created_at desc
+        limit 1
+    ) parent on true
     where child.kind = 1
       and child.depth < $2::int
+      and not (parent.response_id = any (child.visited))
 )
 select
     response_id,
@@ -140,8 +149,18 @@ type WalkPrefixChainRow struct {
 
 // Walks from a response back to its nearest snapshot, so the caller replays
 // snapshot + deltas in depth-descending order. Recursion stops at kind = 0.
-// Assumes at most one live blob per response: the recursive term of a UNION ALL
-// cannot carry its own ORDER BY / LIMIT, so it cannot pick a newest row per level.
+//
+// parent_id carries no foreign key, so nothing stops it from pointing into a
+// cycle; visited carries every response_id seen so far and the recursive term
+// refuses to step onto one of them again, so a cycle terminates instead of
+// alternating rows until max_depth is exhausted.
+//
+// The table's primary key is (response_id, created_at), not response_id
+// alone, so a plain join on response_id could in principle match more than
+// one physical row per hop and fan the recursion out. Both the anchor and the
+// recursive term resolve a hop through a subquery/LATERAL ordered by
+// created_at desc limit 1, the same tie-break GetPrefixBlob itself uses, so
+// every hop is exactly one row.
 func (q *Queries) WalkPrefixChain(ctx context.Context, arg WalkPrefixChainParams) ([]WalkPrefixChainRow, error) {
 	rows, err := q.db.Query(ctx, walkPrefixChain, arg.ResponseID, arg.MaxDepth)
 	if err != nil {

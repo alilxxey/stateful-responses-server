@@ -92,8 +92,18 @@ type Querier interface {
 	UpdateResponseUsage(ctx context.Context, arg UpdateResponseUsageParams) (int64, error)
 	// Walks from a response back to its nearest snapshot, so the caller replays
 	// snapshot + deltas in depth-descending order. Recursion stops at kind = 0.
-	// Assumes at most one live blob per response: the recursive term of a UNION ALL
-	// cannot carry its own ORDER BY / LIMIT, so it cannot pick a newest row per level.
+	//
+	// parent_id carries no foreign key, so nothing stops it from pointing into a
+	// cycle; visited carries every response_id seen so far and the recursive term
+	// refuses to step onto one of them again, so a cycle terminates instead of
+	// alternating rows until max_depth is exhausted.
+	//
+	// The table's primary key is (response_id, created_at), not response_id
+	// alone, so a plain join on response_id could in principle match more than
+	// one physical row per hop and fan the recursion out. Both the anchor and the
+	// recursive term resolve a hop through a subquery/LATERAL ordered by
+	// created_at desc limit 1, the same tie-break GetPrefixBlob itself uses, so
+	// every hop is exactly one row.
 	WalkPrefixChain(ctx context.Context, arg WalkPrefixChainParams) ([]WalkPrefixChainRow, error)
 	// Walks the previous_response_id chain upward. The owner filter is applied to every
 	// level, not only the head, so a chain may never cross a tenant boundary.
