@@ -15,7 +15,7 @@ delete from conversations c
 using (
     select id
     from conversations
-    where created_at < now() - make_interval(days => $1::int)
+    where created_at < now() - make_interval(secs => $1::double precision)
     order by created_at asc
     limit $2
 ) expired
@@ -23,8 +23,8 @@ where c.id = expired.id
 `
 
 type DeleteExpiredConversationsParams struct {
-	RetentionDays int32
-	RowLimit      int32
+	RetentionSeconds float64
+	RowLimit         int32
 }
 
 // srs_maintain_partitions() is deliberately not exposed here: it returns a two
@@ -33,7 +33,7 @@ type DeleteExpiredConversationsParams struct {
 // conversations is not partitioned, so it needs row-level retention. Bounded by
 // row_limit and driven from a subquery so one call never holds a long delete lock.
 func (q *Queries) DeleteExpiredConversations(ctx context.Context, arg DeleteExpiredConversationsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteExpiredConversations, arg.RetentionDays, arg.RowLimit)
+	result, err := q.db.Exec(ctx, deleteExpiredConversations, arg.RetentionSeconds, arg.RowLimit)
 	if err != nil {
 		return 0, err
 	}
@@ -43,11 +43,11 @@ func (q *Queries) DeleteExpiredConversations(ctx context.Context, arg DeleteExpi
 const deleteFinishedJobs = `-- name: DeleteFinishedJobs :execrows
 delete from jobs
 where state in ('done', 'failed')
-  and created_at < now() - make_interval(days => $1::int)
+  and created_at < now() - make_interval(secs => $1::double precision)
 `
 
-func (q *Queries) DeleteFinishedJobs(ctx context.Context, retentionDays int32) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteFinishedJobs, retentionDays)
+func (q *Queries) DeleteFinishedJobs(ctx context.Context, retentionSeconds float64) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteFinishedJobs, retentionSeconds)
 	if err != nil {
 		return 0, err
 	}
@@ -55,11 +55,15 @@ func (q *Queries) DeleteFinishedJobs(ctx context.Context, retentionDays int32) (
 }
 
 const dropExpiredPartitions = `-- name: DropExpiredPartitions :many
-select srs_drop_old_partitions(make_interval(days => $1::int)) as partition_name
+select srs_drop_old_partitions(make_interval(secs => $1::double precision)) as partition_name
 `
 
-func (q *Queries) DropExpiredPartitions(ctx context.Context, retentionDays int32) ([]string, error) {
-	rows, err := q.db.Query(ctx, dropExpiredPartitions, retentionDays)
+// The retention window travels as seconds and becomes an interval only here,
+// rather than being truncated to whole days in Go: a caller's Duration is
+// honoured exactly this way, so a sub-day window can never be widened into
+// deleting rows that have not actually aged out yet.
+func (q *Queries) DropExpiredPartitions(ctx context.Context, retentionSeconds float64) ([]string, error) {
+	rows, err := q.db.Query(ctx, dropExpiredPartitions, retentionSeconds)
 	if err != nil {
 		return nil, err
 	}

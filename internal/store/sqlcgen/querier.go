@@ -17,6 +17,17 @@ type Querier interface {
 	// The join carries owner_id out of responses so the worker's later reads stay
 	// tenant-filtered; it is a left join so a job whose response is gone is still
 	// claimed and can be failed instead of being retried forever.
+	//
+	// responses' primary key is (id, created_at), not id alone, so a plain join on
+	// id could in principle match more than one physical row and hand the worker
+	// an arbitrary owner_id from whichever row won. claimed can never hold more
+	// than one row (the inner select already limits the claim to one), so
+	// resolving the response does not need the per-row LATERAL the response and
+	// prefix chain walks use for a many-row recursion: the resolved CTE joins
+	// responses to claimed once and applies the same created_at desc limit 1
+	// tie-break those walks use. A named CTE also keeps sqlc's left-join
+	// nullability inference correct for owner_id/model, which an inline derived
+	// table or LATERAL subquery does not -- verified while writing this query.
 	ClaimJob(ctx context.Context, lockedBy *string) (ClaimJobRow, error)
 	CountJobsByState(ctx context.Context) ([]CountJobsByStateRow, error)
 	DeleteConversation(ctx context.Context, arg DeleteConversationParams) (int64, error)
@@ -27,10 +38,14 @@ type Querier interface {
 	// conversations is not partitioned, so it needs row-level retention. Bounded by
 	// row_limit and driven from a subquery so one call never holds a long delete lock.
 	DeleteExpiredConversations(ctx context.Context, arg DeleteExpiredConversationsParams) (int64, error)
-	DeleteFinishedJobs(ctx context.Context, retentionDays int32) (int64, error)
+	DeleteFinishedJobs(ctx context.Context, retentionSeconds float64) (int64, error)
 	DeleteItem(ctx context.Context, arg DeleteItemParams) (int64, error)
 	DeleteResponse(ctx context.Context, arg DeleteResponseParams) (int64, error)
-	DropExpiredPartitions(ctx context.Context, retentionDays int32) ([]string, error)
+	// The retention window travels as seconds and becomes an interval only here,
+	// rather than being truncated to whole days in Go: a caller's Duration is
+	// honoured exactly this way, so a sub-day window can never be widened into
+	// deleting rows that have not actually aged out yet.
+	DropExpiredPartitions(ctx context.Context, retentionSeconds float64) ([]string, error)
 	EnqueueJob(ctx context.Context, arg EnqueueJobParams) error
 	// Partitioned tables drop whole months instead of deleting rows; these two calls
 	// are the retention mechanism for responses, items and prefix_blobs.

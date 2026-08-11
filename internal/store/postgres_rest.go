@@ -158,14 +158,6 @@ func (p *Postgres) OldestQueuedJobAge(ctx context.Context) (time.Duration, error
 
 // --- Maintenance ---
 
-// retentionDays reduces a retention window to the whole days the day-grained
-// retention queries take. It truncates rather than rounds: a window that has
-// not yet completed a full day is not old enough to trim by, and rounding up
-// would delete data before its window has actually elapsed.
-func retentionDays(d time.Duration) int32 {
-	return clampInt32(int(d / (24 * time.Hour)))
-}
-
 // maintenanceStatementTimeout bounds partition DDL and the retention sweep on
 // the one connection that runs them, in place of the pool-wide statement_timeout
 // OpenPostgres sets (postgres.go), which is sized for request-path queries and
@@ -222,7 +214,7 @@ func (p *Postgres) EnsurePartitions(ctx context.Context, aheadMonths int) ([]str
 func (p *Postgres) DropExpiredPartitions(ctx context.Context, retention time.Duration) ([]string, error) {
 	start := time.Now()
 	names, err := p.runMaintenance(ctx, func(ctx context.Context, q *sqlcgen.Queries) ([]string, error) {
-		return q.DropExpiredPartitions(ctx, retentionDays(retention))
+		return q.DropExpiredPartitions(ctx, retention.Seconds())
 	})
 	if err := observe("drop_expired_partitions", start, err); err != nil {
 		return nil, err
@@ -230,11 +222,20 @@ func (p *Postgres) DropExpiredPartitions(ctx context.Context, retention time.Dur
 	return names, nil
 }
 
+// minDeleteBatch is the floor DeleteExpiredConversations clamps batch to. A
+// batch of zero would silently delete nothing (LIMIT 0) and a negative batch
+// reaches Postgres as an invalid LIMIT and errors; flooring to 1 means every
+// call makes forward progress instead of either outcome.
+const minDeleteBatch = 1
+
 func (p *Postgres) DeleteExpiredConversations(ctx context.Context, retention time.Duration, batch int) (int64, error) {
+	if batch < minDeleteBatch {
+		batch = minDeleteBatch
+	}
 	start := time.Now()
 	rows, err := p.q.DeleteExpiredConversations(ctx, sqlcgen.DeleteExpiredConversationsParams{
-		RetentionDays: retentionDays(retention),
-		RowLimit:      clampInt32(batch),
+		RetentionSeconds: retention.Seconds(),
+		RowLimit:         clampInt32(batch),
 	})
 	if err := observe("delete_expired_conversations", start, err); err != nil {
 		return 0, err
@@ -244,7 +245,7 @@ func (p *Postgres) DeleteExpiredConversations(ctx context.Context, retention tim
 
 func (p *Postgres) DeleteFinishedJobs(ctx context.Context, retention time.Duration) (int64, error) {
 	start := time.Now()
-	rows, err := p.q.DeleteFinishedJobs(ctx, retentionDays(retention))
+	rows, err := p.q.DeleteFinishedJobs(ctx, retention.Seconds())
 	if err := observe("delete_finished_jobs", start, err); err != nil {
 		return 0, err
 	}

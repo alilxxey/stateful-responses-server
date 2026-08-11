@@ -15,6 +15,17 @@ on conflict (response_id) do nothing;
 -- The join carries owner_id out of responses so the worker's later reads stay
 -- tenant-filtered; it is a left join so a job whose response is gone is still
 -- claimed and can be failed instead of being retried forever.
+--
+-- responses' primary key is (id, created_at), not id alone, so a plain join on
+-- id could in principle match more than one physical row and hand the worker
+-- an arbitrary owner_id from whichever row won. claimed can never hold more
+-- than one row (the inner select already limits the claim to one), so
+-- resolving the response does not need the per-row LATERAL the response and
+-- prefix chain walks use for a many-row recursion: the resolved CTE joins
+-- responses to claimed once and applies the same created_at desc limit 1
+-- tie-break those walks use. A named CTE also keeps sqlc's left-join
+-- nullability inference correct for owner_id/model, which an inline derived
+-- table or LATERAL subquery does not -- verified while writing this query.
 -- name: ClaimJob :one
 with claimed as (
     update jobs
@@ -32,6 +43,13 @@ with claimed as (
         limit 1
     )
     returning response_id, state, locked_by, locked_at, attempts, run_after, created_at
+),
+resolved as (
+    select r.*
+    from responses r
+    join claimed on claimed.response_id = r.id
+    order by r.created_at desc
+    limit 1
 )
 select
     claimed.response_id,
@@ -41,12 +59,12 @@ select
     claimed.attempts,
     claimed.run_after,
     claimed.created_at,
-    r.owner_id,
-    r.model,
-    r.conversation_id,
-    r.previous_response_id
+    resolved.owner_id,
+    resolved.model,
+    resolved.conversation_id,
+    resolved.previous_response_id
 from claimed
-left join responses r on r.id = claimed.response_id;
+left join resolved on true;
 
 -- name: FinishJob :execrows
 update jobs
