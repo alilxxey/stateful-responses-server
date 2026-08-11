@@ -122,6 +122,12 @@ type ChatRequest struct {
 	ToolChoice json.RawMessage `json:"tool_choice,omitempty"`
 	Tools      json.RawMessage `json:"tools,omitempty"`
 
+	// ResponseFormat is the Responses request's text.format object,
+	// relocated to the field chat.completions expects for the same
+	// concept. Only its position moves; the bytes are never decoded and
+	// rebuilt, so a caller-specified schema's key order survives.
+	ResponseFormat json.RawMessage `json:"response_format,omitempty"`
+
 	// ChatTemplateKwargs is forwarded byte for byte: it reaches the
 	// inference engine's chat template untouched, and decoding it into a
 	// Go map and re-encoding would reorder keys and can reformat numbers.
