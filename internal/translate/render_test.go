@@ -551,6 +551,16 @@ func TestToolResultsPreserveArrivalOrderNotCallIDOrder(t *testing.T) {
 // asserted fact instead of an untested blind spot in the byte-equality
 // property the sibling test (...FromSnapshotMatchesFromScratchByteForByte)
 // guarantees only for contract-compliant splits.
+//
+// Fix round 2 changed WHICH bytes this test pins, not whether it passes:
+// call_a's own function_call item lands in part1, so when part2 is
+// rendered on its own (as AppendMessages does), call_a's output looks
+// exactly like a ghost — a call_id that render call never saw issued — and
+// is now correctly dropped and reported rather than rendered. That is a
+// second, independent consequence of violating the split-at-turn-boundaries
+// contract, not a regression: call_a's output was never going to be
+// matched correctly once its call and its output were rendered by two
+// different calls with no shared state.
 func TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary(t *testing.T) {
 	part1 := []HistoryItem{hist("resp_1", 1, 0, call("call_a", "lookup", `{}`))}
 	part2 := []HistoryItem{
@@ -564,8 +574,12 @@ func TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary(t *t
 	if err != nil {
 		t.Fatalf("MarshalMessages: unexpected error: %v", err)
 	}
+
+	var ghosts []string
 	snapshot := RenderMessages(part1, RenderOptions{})
-	fromSnapshot, err := MarshalMessages(AppendMessages(snapshot, part2, RenderOptions{}))
+	fromSnapshot, err := MarshalMessages(AppendMessages(snapshot, part2, RenderOptions{
+		OnUnknownCallID: func(callID string) { ghosts = append(ghosts, callID) },
+	}))
 	if err != nil {
 		t.Fatalf("MarshalMessages: unexpected error: %v", err)
 	}
@@ -579,9 +593,14 @@ func TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary(t *t
 		t.Fatalf("from-scratch render mismatch:\n got  %s\n want %s", fromScratch, wantScratch)
 	}
 
-	wantSnapshot := `[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"assistant","tool_calls":[{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"a-out","tool_call_id":"call_a"},{"role":"tool","content":"b-out","tool_call_id":"call_b"}]`
+	// call_a's output is gone (a ghost from part2's own point of view) and
+	// reported; only call_b's real output survives.
+	wantSnapshot := `[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"assistant","tool_calls":[{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"b-out","tool_call_id":"call_b"}]`
 	if string(fromSnapshot) != wantSnapshot {
 		t.Fatalf("snapshot+delta render mismatch:\n got  %s\n want %s", fromSnapshot, wantSnapshot)
+	}
+	if len(ghosts) != 1 || ghosts[0] != "call_a" {
+		t.Fatalf("OnUnknownCallID = %v, want [call_a]", ghosts)
 	}
 }
 
@@ -613,4 +632,148 @@ func mustMarshalMessages(t *testing.T, messages []ChatMessage) []byte {
 		t.Fatalf("MarshalMessages: unexpected error: %v", err)
 	}
 	return b
+}
+
+// TestHeldBackItemSurvivesAnIncompleteRunAtEndOfInput is fix round 2's new
+// Critical finding: call_c's output never arrives, so the run started by
+// call_a/call_b/call_c can only ever be partially answered. Whatever item
+// was held back between out_a and out_b — waiting for a run that never
+// finishes — must still render once input runs out, in every one of the
+// three shapes the reviewer reproduced losing: a reasoning item, an
+// unknown item (with its callback still firing), and a plain user message.
+// The earlier version of this fix only drained the held-back queue from
+// inside the deferral branch's own "queue just emptied" check, which the
+// function_call_output branch could also make true without ever running
+// that check, silently stranding whatever was held back.
+func TestHeldBackItemSurvivesAnIncompleteRunAtEndOfInput(t *testing.T) {
+	base := func() []HistoryItem {
+		return []HistoryItem{
+			hist("resp_1", 1, 0, call("call_a", "lookup", `{}`)),
+			hist("resp_1", 1, 1, call("call_b", "lookup", `{}`)),
+			hist("resp_1", 1, 2, call("call_c", "lookup", `{}`)),
+			hist("resp_1", 1, 3, callOut("call_a", "a-out")),
+		}
+	}
+	tail := hist("resp_1", 1, 5, callOut("call_b", "b-out"))
+	prefix := `[{"role":"assistant","tool_calls":[` +
+		`{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}},` +
+		`{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}},` +
+		`{"id":"call_c","type":"function","function":{"name":"lookup","arguments":"{}"}}]},` +
+		`{"role":"tool","content":"a-out","tool_call_id":"call_a"},` +
+		`{"role":"tool","content":"b-out","tool_call_id":"call_b"}`
+
+	t.Run("reasoning item survives as a trailing assistant turn", func(t *testing.T) {
+		items := append(base(), hist("resp_1", 1, 4, reasoning("thought")), tail)
+		got, err := MarshalMessages(RenderMessages(items, RenderOptions{}))
+		if err != nil {
+			t.Fatalf("MarshalMessages: unexpected error: %v", err)
+		}
+		want := prefix + `,{"role":"assistant","reasoning_content":"thought"}]`
+		if string(got) != want {
+			t.Fatalf("held reasoning item was lost:\n got  %s\n want %s", got, want)
+		}
+	})
+
+	t.Run("unknown item is dropped but the callback still fires", func(t *testing.T) {
+		items := append(base(), hist("resp_1", 1, 4, mustItem(t, `{"type":"mcp_call","id":"mcp_1"}`)), tail)
+		var fired []string
+		got, err := MarshalMessages(RenderMessages(items, RenderOptions{
+			OnUnknownItem: func(kind string) { fired = append(fired, kind) },
+		}))
+		if err != nil {
+			t.Fatalf("MarshalMessages: unexpected error: %v", err)
+		}
+		want := prefix + `]`
+		if string(got) != want {
+			t.Fatalf("rendering mismatch:\n got  %s\n want %s", got, want)
+		}
+		if len(fired) != 1 || fired[0] != "mcp_call" {
+			t.Fatalf("OnUnknownItem = %v, want [mcp_call]: the held-back unknown item must still be reported, not silently dropped", fired)
+		}
+	})
+
+	t.Run("user message survives as a rendered message", func(t *testing.T) {
+		items := append(base(), hist("resp_1", 1, 4, msg(ChatRoleUser, "PLEASE STOP")), tail)
+		got, err := MarshalMessages(RenderMessages(items, RenderOptions{}))
+		if err != nil {
+			t.Fatalf("MarshalMessages: unexpected error: %v", err)
+		}
+		want := prefix + `,{"role":"user","content":"PLEASE STOP"}]`
+		if string(got) != want {
+			t.Fatalf("held user message was lost:\n got  %s\n want %s", got, want)
+		}
+	})
+}
+
+// TestGhostOutputIsDroppedAndReportedWithoutSplittingOrShiftingTheRun is fix
+// round 2's second Critical finding, the counting hole in round 1's own
+// fix. Tracking a plain count of remaining outputs let a ghost output (a
+// call_id the preceding assistant turn never issued) drive the count to
+// zero one output early: the run got split by the following reasoning item
+// again, exactly reproducing round 1's Critical 1. Tracking the set of
+// issued call ids instead keeps the run contiguous, but is not sufficient
+// on its own — matching is positional, so a ghost rendered inline would
+// still occupy a slot and shift every later real result onto the wrong
+// call. Both halves are required: the ghost must never be rendered at all,
+// and its call id must still be reported.
+func TestGhostOutputIsDroppedAndReportedWithoutSplittingOrShiftingTheRun(t *testing.T) {
+	items := []HistoryItem{
+		hist("resp_1", 1, 0, call("call_a", "lookup", `{}`)),
+		hist("resp_1", 1, 1, call("call_b", "lookup", `{}`)),
+		hist("resp_1", 1, 2, callOut("call_a", "result-a")),
+		hist("resp_1", 1, 3, callOut("call_ghost", "ghost-out")),
+		hist("resp_1", 1, 4, reasoning("stray thought")),
+		hist("resp_1", 1, 5, callOut("call_b", "result-b")),
+	}
+
+	var ghosts []string
+	got := RenderMessages(items, RenderOptions{
+		OnUnknownCallID: func(callID string) { ghosts = append(ghosts, callID) },
+	})
+	gotJSON, err := MarshalMessages(got)
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+	t.Logf("rendered: %s", gotJSON)
+
+	// The ghost occupies no slot at all: the run is exactly the two real
+	// results, contiguous, each still matched to its own real call (not
+	// shifted by the ghost's presence), and the stray reasoning becomes its
+	// own trailing turn, the same shape as the plain interleaved-reasoning
+	// case.
+	want := `[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"result-a","tool_call_id":"call_a"},{"role":"tool","content":"result-b","tool_call_id":"call_b"},{"role":"assistant","reasoning_content":"stray thought"}]`
+	if string(gotJSON) != want {
+		t.Fatalf("rendering mismatch:\n got  %s\n want %s", gotJSON, want)
+	}
+
+	if len(ghosts) != 1 || ghosts[0] != "call_ghost" {
+		t.Fatalf("OnUnknownCallID = %v, want [call_ghost]", ghosts)
+	}
+}
+
+// TestOrphanOutputWithNoPrecedingCallIsDroppedAndReported covers the
+// degenerate case of a ghost: a function_call_output with no run in
+// progress at all (no preceding, unanswered function_call in this render).
+// It must be dropped and reported the same as a ghost that arrives mid-run,
+// not rendered as an ordinary tool message with nothing to match it to.
+func TestOrphanOutputWithNoPrecedingCallIsDroppedAndReported(t *testing.T) {
+	items := []HistoryItem{
+		hist("resp_1", 0, 0, msg(ChatRoleUser, "hi")),
+		hist("resp_1", 1, 0, callOut("call_orphan", "nothing to match")),
+	}
+	var ghosts []string
+	got := RenderMessages(items, RenderOptions{
+		OnUnknownCallID: func(callID string) { ghosts = append(ghosts, callID) },
+	})
+	gotJSON, err := MarshalMessages(got)
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+	want := `[{"role":"user","content":"hi"}]`
+	if string(gotJSON) != want {
+		t.Fatalf("orphan output rendering mismatch:\n got  %s\n want %s", gotJSON, want)
+	}
+	if len(ghosts) != 1 || ghosts[0] != "call_orphan" {
+		t.Fatalf("OnUnknownCallID = %v, want [call_orphan]", ghosts)
+	}
 }

@@ -48,6 +48,17 @@ type RenderOptions struct {
 	// counting for the same reason OnUnknownRole is: silent, invisible
 	// truncation of what a client believes it sent.
 	OnUnknownItem func(string)
+
+	// OnUnknownCallID fires once per function_call_output whose call_id was
+	// never issued by the assistant turn it is replayed against (or was
+	// already matched by an earlier output in the same run) — a "ghost"
+	// output, the ordinary shape of a cancelled parallel tool call or a
+	// user interjection spliced into edited or branched history. It is
+	// dropped rather than rendered: matching is positional, so letting a
+	// ghost occupy a slot in the tool-result run would shift every result
+	// after it onto the wrong call, which is worse than simply losing the
+	// ghost's own content.
+	OnUnknownCallID func(string)
 }
 
 // pendingAssistant accumulates one assistant turn's reasoning, tool calls
@@ -65,12 +76,12 @@ type pendingAssistant struct {
 
 // flush emits the accumulated turn as one ChatMessage, if anything was
 // accumulated at all, and resets the accumulator for the next turn. It
-// reports how many tool calls the flushed message carried, which is exactly
-// how many function_call_output items must follow before anything else may
-// be rendered; see the awaiting mechanism in RenderMessages.
-func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, int) {
+// returns the tool calls the flushed message carried (nil if none): exactly
+// the set of call ids a subsequent run of function_call_output items is
+// expected to answer, tracked by RenderMessages as expectedCallIDs.
+func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, []ChatToolCall) {
 	if !p.open {
-		return out, 0
+		return out, nil
 	}
 	m := ChatMessage{
 		Role:             ChatRoleAssistant,
@@ -79,12 +90,12 @@ func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, int) {
 	if p.hasContent {
 		m.Content = mustMarshalString(p.content.String())
 	}
-	n := len(p.toolCalls)
-	if n > 0 {
-		m.ToolCalls = p.toolCalls
+	calls := p.toolCalls
+	if len(calls) > 0 {
+		m.ToolCalls = calls
 	}
 	*p = pendingAssistant{}
-	return append(out, m), n
+	return append(out, m), calls
 }
 
 // RenderMessages walks a conversation's stored items in order and renders
@@ -114,11 +125,32 @@ func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, int) {
 // say): once a tool-call-carrying assistant message is flushed,
 // RenderMessages holds back anything that is not itself a
 // function_call_output — deferring it rather than opening a new pending
-// assistant or rendering it early — until every expected output has
-// arrived, then replays the held-back items in their own original order.
-// Only running out of items entirely while a run is still incomplete (the
-// stored history is truncated or malformed) abandons that wait, so a
-// held-back item is rendered rather than silently lost.
+// assistant or rendering it early — until every call the turn actually
+// issued has been answered, then replays the held-back items in their own
+// original order.
+//
+// A function_call_output is matched to that expected set by its own
+// call_id, not merely counted: an output whose call_id was never issued (or
+// was already matched by an earlier output in the same run) is a ghost —
+// ordinary in a cancelled parallel tool call or a user interjection
+// spliced into edited or branched history — and is dropped and reported
+// through OnUnknownCallID rather than rendered. Rendering it anyway would
+// still occupy a position in the run even though matching is positional at
+// the wire level, silently shifting every later real result onto the wrong
+// call; counting outputs instead of matching call ids has the same failure
+// mode, since a ghost would then complete the count one output early and
+// let the run be split after all.
+//
+// Two invariants hold for every item RenderMessages consumes, checked by
+// the tests for the specific scenarios above: first, every item this
+// function discards — an unknown role, an unknown item, a ghost output —
+// is reported through exactly one of OnUnknownRole, OnUnknownItem or
+// OnUnknownCallID; nothing is ever dropped silently. Second, no path
+// through this function may return with items still sitting in the
+// held-back queue: if the input ends while a run is still incomplete (the
+// stored history is truncated, or the run's remaining calls were simply
+// never answered), the wait is abandoned and every held-back item is
+// still rendered, in its original relative order, rather than lost.
 //
 // Callers split a conversation across RenderMessages/AppendMessages calls
 // only at turn boundaries: one response's items (its inputs plus the whole
@@ -135,29 +167,44 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 	}
 
 	var pending pendingAssistant
-	// awaiting counts how many function_call_output items must still arrive
-	// to complete the run started by the last flushed tool-calling assistant
-	// message. While it is positive, only a function_call_output may render;
-	// everything else is held in deferred, in arrival order, and replayed
-	// once the run completes (or, failing that, once input runs out).
-	var awaiting int
+	// expectedCallIDs is the set of call ids the last flushed tool-calling
+	// assistant turn issued and has not yet been answered for. While it is
+	// non-empty, only a function_call_output may render; everything else is
+	// held in deferred, in arrival order, and replayed once the set empties
+	// (or, failing that, once input runs out — see the forced drain below).
+	var expectedCallIDs map[string]struct{}
 	var deferred []HistoryItem
 
+	flushAndTrack := func(out []ChatMessage) []ChatMessage {
+		var calls []ChatToolCall
+		out, calls = pending.flush(out)
+		if len(calls) > 0 {
+			expectedCallIDs = make(map[string]struct{}, len(calls))
+			for _, c := range calls {
+				expectedCallIDs[c.ID] = struct{}{}
+			}
+		}
+		return out
+	}
+
 	queue := append([]HistoryItem(nil), items...)
-	for len(queue) > 0 {
+	for len(queue) > 0 || len(deferred) > 0 {
+		if len(queue) == 0 {
+			// The run expectedCallIDs describes can never complete: input
+			// ran out before every call it issued was answered. Abandon the
+			// wait and render whatever was held back instead of leaving it
+			// stranded in deferred, which is the one outcome this function
+			// must never reach; see the invariant in the doc comment above.
+			expectedCallIDs = nil
+			queue, deferred = deferred, nil
+		}
+
 		hi := queue[0]
 		queue = queue[1:]
 		item := hi.Item
 
-		if awaiting > 0 && item.FunctionCallOutput == nil {
+		if len(expectedCallIDs) > 0 && item.FunctionCallOutput == nil {
 			deferred = append(deferred, hi)
-			if len(queue) == 0 {
-				// Input ended mid-run: the run can never complete, so stop
-				// waiting for it and render whatever was held back instead
-				// of silently discarding it.
-				awaiting = 0
-				queue, deferred = deferred, nil
-			}
 			continue
 		}
 
@@ -201,11 +248,7 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			}
 
 		case item.Message != nil:
-			var n int
-			out, n = pending.flush(out)
-			if n > 0 {
-				awaiting = n
-			}
+			out = flushAndTrack(out)
 			role, ok := renderedRole(item.Message.Role)
 			if !ok {
 				if opts.OnUnknownRole != nil {
@@ -216,34 +259,37 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			out = append(out, ChatMessage{Role: role, Content: mustMarshalString(renderContentText(item.Message.Content))})
 
 		case item.FunctionCallOutput != nil:
-			var n int
-			out, n = pending.flush(out)
-			if n > 0 {
-				awaiting = n
+			out = flushAndTrack(out)
+
+			callID := item.FunctionCallOutput.CallID
+			if _, expected := expectedCallIDs[callID]; !expected {
+				// A ghost: dropped and reported rather than rendered, so it
+				// cannot occupy a position in the run and shift everything
+				// after it onto the wrong call.
+				if opts.OnUnknownCallID != nil {
+					opts.OnUnknownCallID(callID)
+				}
+				continue
 			}
+			delete(expectedCallIDs, callID)
+
 			out = append(out, ChatMessage{
 				Role: ChatRoleTool,
 				// The wire schema still requires a non-empty tool_call_id
 				// even though the template itself never reads one:
 				// matching is positional, this field only satisfies a
 				// stricter upstream validator.
-				ToolCallID: item.FunctionCallOutput.CallID,
+				ToolCallID: callID,
 				Content:    mustMarshalString(item.FunctionCallOutput.Output),
 			})
-			if awaiting > 0 {
-				awaiting--
-			}
-			if awaiting == 0 && len(deferred) > 0 {
+
+			if len(expectedCallIDs) == 0 && len(deferred) > 0 {
 				queue = append(append([]HistoryItem(nil), deferred...), queue...)
 				deferred = nil
 			}
 
 		default:
-			var n int
-			out, n = pending.flush(out)
-			if n > 0 {
-				awaiting = n
-			}
+			out = flushAndTrack(out)
 			if opts.OnUnknownItem != nil {
 				opts.OnUnknownItem(unknownItemLabel(item))
 			}
