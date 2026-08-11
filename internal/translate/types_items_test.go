@@ -1,0 +1,314 @@
+package translate
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestUnknownItemRoundTripsByteForByte(t *testing.T) {
+	raw := []byte(`{"type":"mcp_call","id":"mcp_01ARZ3NDEKTSV4RRFFQ69G5FAV","server_label":"weather","name":"get_forecast","arguments":"{\"city\":\"nyc\"}","output":"{\"temp\":72}"}`)
+
+	var item Item
+	if err := json.Unmarshal(raw, &item); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if item.Type != "mcp_call" {
+		t.Fatalf("Type = %q, want %q", item.Type, "mcp_call")
+	}
+	if item.Message != nil || item.FunctionCall != nil || item.FunctionCallOutput != nil ||
+		item.Reasoning != nil || item.Reference != nil {
+		t.Fatalf("unmodelled item populated a typed variant: %+v", item)
+	}
+	if len(item.Unknown) == 0 {
+		t.Fatal("Unknown is empty for an unmodelled item type")
+	}
+
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("round trip mismatch:\n got  %s\n want %s", got, raw)
+	}
+}
+
+func TestUnknownItemPreservedTypesRouteToUnknown(t *testing.T) {
+	// Accepted and preserved but never emitted from a typed struct: each
+	// must land in Unknown, not silently be dropped or coerced into one of
+	// the five modelled kinds.
+	types := []string{
+		"custom_tool_call",
+		"custom_tool_call_output",
+		"mcp_call",
+		"mcp_list_tools",
+		"mcp_approval_request",
+		"mcp_approval_response",
+	}
+	for _, typ := range types {
+		t.Run(typ, func(t *testing.T) {
+			raw := []byte(`{"type":"` + typ + `","id":"x_1"}`)
+			var item Item
+			if err := json.Unmarshal(raw, &item); err != nil {
+				t.Fatalf("Unmarshal(%s): unexpected error: %v", typ, err)
+			}
+			if item.Type != typ {
+				t.Errorf("Type = %q, want %q", item.Type, typ)
+			}
+			if item.Unknown == nil {
+				t.Errorf("%s: Unknown not populated", typ)
+			}
+			if item.Message != nil || item.FunctionCall != nil || item.FunctionCallOutput != nil ||
+				item.Reasoning != nil || item.Reference != nil {
+				t.Errorf("%s: routed into a typed variant instead of Unknown", typ)
+			}
+		})
+	}
+}
+
+func TestUnknownItemNeverErrors(t *testing.T) {
+	cases := []string{
+		`{"type":"totally_novel_future_type","foo":"bar"}`,
+		`{"foo":"bar"}`,
+		`{}`,
+	}
+	for _, raw := range cases {
+		var item Item
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			t.Errorf("Unmarshal(%s): unexpected error: %v", raw, err)
+		}
+	}
+}
+
+func TestUnknownItemWithNoTypeDefaultsLabel(t *testing.T) {
+	var item Item
+	if err := json.Unmarshal([]byte(`{"foo":"bar"}`), &item); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if item.Type != unknownTypeLabel {
+		t.Fatalf("Type = %q, want %q", item.Type, unknownTypeLabel)
+	}
+}
+
+func TestItemReferenceBareObjectWithoutTypeField(t *testing.T) {
+	var item Item
+	if err := json.Unmarshal([]byte(`{"id":"msg_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`), &item); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if item.Reference == nil {
+		t.Fatalf("bare {id} object did not route to ItemReference: %+v", item)
+	}
+	if item.Reference.ID != "msg_01ARZ3NDEKTSV4RRFFQ69G5FAV" {
+		t.Errorf("Reference.ID = %q", item.Reference.ID)
+	}
+	if item.Type != ItemTypeItemReference {
+		t.Errorf("Type = %q, want %q", item.Type, ItemTypeItemReference)
+	}
+
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"type":"item_reference"`) {
+		t.Errorf("marshaled item_reference missing explicit type: %s", got)
+	}
+}
+
+func TestMessageItemLooseFormStringContent(t *testing.T) {
+	tests := []struct {
+		name     string
+		raw      string
+		wantPart string
+	}{
+		{"user string content is input_text", `{"role":"user","content":"hi"}`, PartTypeInputText},
+		{"assistant string content is output_text", `{"role":"assistant","content":"hi"}`, PartTypeOutputText},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var item Item
+			if err := json.Unmarshal([]byte(tc.raw), &item); err != nil {
+				t.Fatalf("Unmarshal: unexpected error: %v", err)
+			}
+			if item.Message == nil {
+				t.Fatalf("loose EasyInputMessage form did not route to MessageItem: %+v", item)
+			}
+			if len(item.Message.Content) != 1 || item.Message.Content[0].Type != tc.wantPart {
+				t.Fatalf("Content = %+v, want one part of type %q", item.Message.Content, tc.wantPart)
+			}
+			if item.Message.Content[0].Text != "hi" {
+				t.Errorf("Text = %q, want %q", item.Message.Content[0].Text, "hi")
+			}
+		})
+	}
+}
+
+func TestMessageItemStrictFormArrayContent(t *testing.T) {
+	raw := `{"type":"message","id":"msg_1","role":"user","content":[{"type":"input_text","text":"hi"}]}`
+	var item Item
+	if err := json.Unmarshal([]byte(raw), &item); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if item.Message == nil {
+		t.Fatalf("strict message did not route to MessageItem: %+v", item)
+	}
+	if len(item.Message.Content) != 1 || item.Message.Content[0].Type != PartTypeInputText {
+		t.Fatalf("Content = %+v", item.Message.Content)
+	}
+}
+
+func TestMessageContentForcedNonNilOnMarshal(t *testing.T) {
+	item := Item{Type: ItemTypeMessage, Message: &MessageItem{ID: "msg_1", Role: ChatRoleUser}}
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"content":[]`) {
+		t.Fatalf("nil Content did not marshal as an empty array: %s", got)
+	}
+}
+
+func TestReasoningSummaryForcedNonNilOnMarshal(t *testing.T) {
+	item := Item{Type: ItemTypeReasoning, Reasoning: &ReasoningItem{ID: "rs_1"}}
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"summary":[]`) {
+		t.Fatalf("nil Summary did not marshal as an empty array: %s", got)
+	}
+}
+
+func TestOutputTextAlwaysCarriesAnnotations(t *testing.T) {
+	part := NewOutputText("hello")
+	got, err := json.Marshal(part)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"annotations":[]`) {
+		t.Fatalf("output_text part missing empty annotations array: %s", got)
+	}
+}
+
+func TestOutputTextInputTextCarriesNoAnnotationsField(t *testing.T) {
+	part := NewInputText("hello")
+	got, err := json.Marshal(part)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "annotations") {
+		t.Fatalf("input_text part grew an annotations field: %s", got)
+	}
+}
+
+func TestIDAndCallIDReadThroughVariants(t *testing.T) {
+	tests := []struct {
+		name       string
+		item       Item
+		wantID     string
+		wantCallID string
+	}{
+		{"message", Item{Message: &MessageItem{ID: "msg_1"}}, "msg_1", ""},
+		{"function_call", Item{FunctionCall: &FunctionCallItem{ID: "fc_1", CallID: "call_1"}}, "fc_1", "call_1"},
+		{"function_call_output", Item{FunctionCallOutput: &FunctionCallOutputItem{ID: "fco_1", CallID: "call_1"}}, "fco_1", "call_1"},
+		{"reasoning", Item{Reasoning: &ReasoningItem{ID: "rs_1"}}, "rs_1", ""},
+		{"item_reference", Item{Reference: &ItemReference{ID: "msg_1"}}, "msg_1", ""},
+		{"unknown", Item{Unknown: json.RawMessage(`{"type":"mcp_call"}`)}, "", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.item.ID(); got != tc.wantID {
+				t.Errorf("ID() = %q, want %q", got, tc.wantID)
+			}
+			if got := tc.item.CallID(); got != tc.wantCallID {
+				t.Errorf("CallID() = %q, want %q", got, tc.wantCallID)
+			}
+		})
+	}
+}
+
+func TestSetIDStampsWhicheverVariantIsSet(t *testing.T) {
+	tests := []struct {
+		name string
+		item Item
+	}{
+		{"message", Item{Message: &MessageItem{}}},
+		{"function_call", Item{FunctionCall: &FunctionCallItem{}}},
+		{"function_call_output", Item{FunctionCallOutput: &FunctionCallOutputItem{}}},
+		{"reasoning", Item{Reasoning: &ReasoningItem{}}},
+		{"item_reference", Item{Reference: &ItemReference{}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			item := tc.item
+			item.SetID("stamped_1")
+			if got := item.ID(); got != "stamped_1" {
+				t.Errorf("ID() after SetID = %q, want %q", got, "stamped_1")
+			}
+		})
+	}
+}
+
+func TestSetIDIsNoOpForUnknownItems(t *testing.T) {
+	raw := []byte(`{"type":"mcp_call","id":"mcp_1","name":"weather"}`)
+	item := Item{Type: "mcp_call", Unknown: append(json.RawMessage(nil), raw...)}
+
+	item.SetID("stamped_1")
+
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("SetID mutated an Unknown item's bytes:\n got  %s\n want %s", got, raw)
+	}
+}
+
+func TestFunctionCallRoundTrip(t *testing.T) {
+	call := []byte(`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"x\"}","status":"completed"}`)
+	var item Item
+	if err := json.Unmarshal(call, &item); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if item.FunctionCall == nil {
+		t.Fatalf("did not route to FunctionCallItem: %+v", item)
+	}
+	if item.CallID() != "call_1" {
+		t.Errorf("CallID() = %q", item.CallID())
+	}
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if string(got) != string(call) {
+		t.Fatalf("round trip mismatch:\n got  %s\n want %s", got, call)
+	}
+}
+
+func TestFunctionCallOutputRoundTrip(t *testing.T) {
+	out := []byte(`{"type":"function_call_output","call_id":"call_1","output":"42"}`)
+	var item Item
+	if err := json.Unmarshal(out, &item); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if item.FunctionCallOutput == nil {
+		t.Fatalf("did not route to FunctionCallOutputItem: %+v", item)
+	}
+	if item.CallID() != "call_1" {
+		t.Errorf("CallID() = %q", item.CallID())
+	}
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if string(got) != string(out) {
+		t.Fatalf("round trip mismatch:\n got  %s\n want %s", got, out)
+	}
+}
+
+func TestItemMarshalZeroValueErrors(t *testing.T) {
+	var item Item
+	if _, err := json.Marshal(item); err == nil {
+		t.Fatal("Marshal of an Item with no variant set should error, not silently emit null")
+	}
+}
