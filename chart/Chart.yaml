@@ -1,0 +1,17 @@
+apiVersion: v2
+name: stateful-responses-server
+description: Stateful OpenAI Responses API server in front of any OpenAI-compatible chat.completions upstream
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+keywords:
+  - openai
+  - responses-api
+  - llm
+  - gateway
+home: https://github.com/stateful-responses/stateful-responses-server
+sources:
+  - https://github.com/stateful-responses/stateful-responses-server
+annotations:
+  licenses: Apache-2.0

@@ -1,0 +1,98 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+)
+
+// Error types accepted by OpenAI clients. Anything outside this set makes SDKs
+// fall through to a generic parse path and lose the message.
+const (
+	ErrorTypeInvalidRequest = "invalid_request_error"
+	ErrorTypeAuthentication = "authentication_error"
+	ErrorTypePermission     = "permission_error"
+	ErrorTypeNotFound       = "not_found_error"
+	ErrorTypeRateLimit      = "rate_limit_error"
+	ErrorTypeServer         = "server_error"
+)
+
+// Error codes. Strict clients switch on this field against a closed enum, so
+// inventing a code makes them fail to classify the error at all. Only codes
+// that exist upstream may be added here.
+const (
+	CodeInvalidRequest    = "invalid_request_error"
+	CodeInvalidAPIKey     = "invalid_api_key"
+	CodeNotFound          = "not_found"
+	CodeRateLimitExceeded = "rate_limit_exceeded"
+	CodeServerError       = "server_error"
+)
+
+// ErrorBody is the OpenAI error object. param and code are serialised as null
+// rather than omitted: clients dereference both unconditionally.
+type ErrorBody struct {
+	Message string  `json:"message"`
+	Type    string  `json:"type"`
+	Param   *string `json:"param"`
+	Code    *string `json:"code"`
+}
+
+// ErrorEnvelope is the top-level error response shape.
+type ErrorEnvelope struct {
+	Error ErrorBody `json:"error"`
+}
+
+func newError(message, errType, code string, param *string) ErrorEnvelope {
+	body := ErrorBody{Message: message, Type: errType, Param: param}
+	if code != "" {
+		body.Code = &code
+	}
+	return ErrorEnvelope{Error: body}
+}
+
+func writeError(w http.ResponseWriter, status int, env ErrorEnvelope) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(env)
+}
+
+// WriteError renders an OpenAI-shaped error response.
+func WriteError(w http.ResponseWriter, status int, message, errType, code string) {
+	writeError(w, status, newError(message, errType, code, nil))
+}
+
+// WriteParamError renders an OpenAI-shaped error naming the offending field.
+func WriteParamError(w http.ResponseWriter, status int, message, errType, code, param string) {
+	writeError(w, status, newError(message, errType, code, &param))
+}
+
+func writeNotImplemented(w http.ResponseWriter, feature string) {
+	WriteError(w, http.StatusNotImplemented,
+		feature+" is not implemented by this build",
+		ErrorTypeServer, CodeServerError)
+}
+
+func writeNotFound(w http.ResponseWriter) {
+	// An object owned by somebody else answers exactly like one that does not
+	// exist, so probing cannot enumerate other tenants.
+	WriteError(w, http.StatusNotFound, "Unknown request URL or object.", ErrorTypeNotFound, CodeNotFound)
+}
+
+func writeMethodNotAllowed(w http.ResponseWriter) {
+	WriteError(w, http.StatusMethodNotAllowed, "Method not allowed for this URL.", ErrorTypeInvalidRequest, CodeInvalidRequest)
+}
+
+func writeInternal(w http.ResponseWriter) {
+	// Deliberately opaque: the request id in the response header is the only
+	// handle a caller gets, the detail stays in the log.
+	WriteError(w, http.StatusInternalServerError,
+		"The server had an error while processing your request.",
+		ErrorTypeServer, CodeServerError)
+}
+
+func writeTooManyStreams(w http.ResponseWriter, retryAfter string) {
+	w.Header().Set("Retry-After", retryAfter)
+	WriteError(w, http.StatusTooManyRequests,
+		"Too many concurrent streams on this server. Retry shortly.",
+		ErrorTypeRateLimit, CodeRateLimitExceeded)
+}

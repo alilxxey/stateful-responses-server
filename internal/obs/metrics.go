@@ -1,0 +1,281 @@
+package obs
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+const Namespace = "stateful_responses"
+
+var (
+	// Registry is private to the process rather than the global default one so
+	// nothing a dependency registers leaks into the exposition.
+	Registry = newRegistry()
+	factory  = promauto.With(Registry)
+)
+
+func newRegistry() *prometheus.Registry {
+	r := prometheus.NewRegistry()
+	r.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	return r
+}
+
+var (
+	// overheadBuckets resolve sub-millisecond work: our own cost has to stay
+	// visible next to upstream latencies measured in seconds.
+	overheadBuckets = []float64{
+		0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01,
+		0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
+	}
+	latencyBuckets = []float64{
+		0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600,
+	}
+	streamBuckets = []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1200, 1800}
+	ratioBuckets  = []float64{0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1}
+	byteBuckets   = prometheus.ExponentialBuckets(512, 4, 10)
+	countBuckets  = prometheus.ExponentialBuckets(1, 2, 18)
+	cpuBuckets    = []float64{1e-6, 5e-6, 1e-5, 5e-5, 1e-4, 5e-4, 1e-3, 5e-3, 1e-2, 5e-2, 0.1}
+)
+
+// Request and stream contract.
+var (
+	// OverheadSeconds is the headline metric: wall time minus upstream time,
+	// split by phase so a regression points at its own code path.
+	OverheadSeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "overhead_seconds",
+		Help:      "Server time excluding upstream time, by phase.",
+		Buckets:   overheadBuckets,
+	}, []string{"phase", "streaming"})
+
+	RequestsTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "requests_total",
+		Help:      "HTTP requests by endpoint, status code and store mode.",
+	}, []string{"endpoint", "code", "store"})
+
+	TTFBSeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "ttfb_seconds",
+		Help:      "Time to first byte written to the client.",
+		Buckets:   latencyBuckets,
+	}, []string{"endpoint", "streaming"})
+
+	StreamDurationSeconds = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "stream_duration_seconds",
+		Help:      "Wall time of an SSE stream from first event to terminator.",
+		Buckets:   streamBuckets,
+	})
+
+	StreamTerminationsTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "stream_terminations_total",
+		Help:      "SSE streams by how they ended.",
+	}, []string{"reason"})
+
+	// StreamsUnterminatedTotal counts streams that never reached
+	// completed, failed or incomplete, including those cut short by shutdown.
+	StreamsUnterminatedTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "streams_unterminated_total",
+		Help:      "SSE streams that ended without a terminating event.",
+	})
+
+	ActiveStreams = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "active_streams",
+		Help:      "SSE streams currently in flight on this pod.",
+	})
+
+	EventsEmittedTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "events_emitted_total",
+		Help:      "Responses API events written to clients, by event type.",
+	}, []string{"type"})
+
+	ClientDisconnectMidstreamTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "client_disconnect_midstream_total",
+		Help:      "Clients that went away before the terminating event.",
+	})
+)
+
+// Conversations, history and prefix reuse.
+var (
+	HistoryDepth = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "history_depth",
+		Help:      "Replayed history size, in items or tokens.",
+		Buckets:   countBuckets,
+	}, []string{"unit"})
+
+	HistoryRebuildSeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "history_rebuild_seconds",
+		Help:      "Time to rebuild history, by rebuild mode.",
+		Buckets:   overheadBuckets,
+	}, []string{"mode"})
+
+	PrefixReuseRatio = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "prefix_reuse_ratio",
+		Help:      "Share of the rendered prompt reused from a stored prefix.",
+		Buckets:   ratioBuckets,
+	})
+
+	// PromptHashMismatchTotal is strictly zero in a healthy system: a non-zero
+	// rate means prompt rendering is not deterministic.
+	PromptHashMismatchTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "prompt_hash_mismatch_total",
+		Help:      "Stored prefix hash disagreeing with a full rebuild.",
+	})
+)
+
+// Upstream.
+var (
+	UpstreamLatencySeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "upstream_latency_seconds",
+		Help:      "Upstream chat.completions call duration.",
+		Buckets:   latencyBuckets,
+	}, []string{"streaming"})
+
+	UpstreamTTFTSeconds = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "upstream_ttft_seconds",
+		Help:      "Upstream time to first token.",
+		Buckets:   latencyBuckets,
+	})
+
+	UpstreamErrorsTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "upstream_errors_total",
+		Help:      "Failed upstream calls by reason.",
+	}, []string{"reason"})
+
+	ChunkCPUSeconds = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "chunk_cpu_seconds",
+		Help:      "CPU time spent translating a single upstream chunk.",
+		Buckets:   cpuBuckets,
+	})
+
+	CachedTokensRatio = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "cached_tokens_ratio",
+		Help:      "Share of input tokens reported as prefix-cache hits.",
+		Buckets:   ratioBuckets,
+	})
+)
+
+// Storage.
+var (
+	DBQuerySeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "db_query_seconds",
+		Help:      "Postgres query duration by logical operation.",
+		Buckets:   overheadBuckets,
+	}, []string{"operation"})
+
+	DBPoolConnections = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "db_pool_connections",
+		Help:      "Pooled Postgres connections by state.",
+	}, []string{"state"})
+
+	DBPoolMaxConnections = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "db_pool_max_connections",
+		Help:      "Configured ceiling of the Postgres connection pool.",
+	})
+
+	RedisHitRatio = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "redis_hit_ratio",
+		Help:      "Sampled cache hit ratio per logical cache.",
+	}, []string{"cache"})
+
+	BlobBytes = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "blob_bytes",
+		Help:      "Stored prefix blob size in bytes, by blob kind.",
+		Buckets:   byteBuckets,
+	}, []string{"kind"})
+
+	BlobCompressionRatio = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "blob_compression_ratio",
+		Help:      "Compressed over raw prefix blob size.",
+		Buckets:   ratioBuckets,
+	})
+
+	RetentionDeletedRows = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "retention_deleted_rows_total",
+		Help:      "Rows removed by retention, by table.",
+	}, []string{"table"})
+)
+
+// Background jobs.
+var (
+	JobsQueueDepth = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "jobs_queue_depth",
+		Help:      "Jobs waiting to be claimed, by kind.",
+	}, []string{"kind"})
+
+	JobsWaitSeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "jobs_wait_seconds",
+		Help:      "Time a job waited before being claimed, by kind.",
+		Buckets:   latencyBuckets,
+	}, []string{"kind"})
+
+	JobsRunning = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "jobs_running",
+		Help:      "Jobs currently executing on this pod, by kind.",
+	}, []string{"kind"})
+
+	JobsFailedTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "jobs_failed_total",
+		Help:      "Job executions that failed, by kind and reason.",
+	}, []string{"kind", "reason"})
+)
+
+// Specification drift. The unknown_* counters are the early warning that
+// OpenAI shipped a type or role we do not model yet.
+var (
+	ItemsWrittenTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "items_written_total",
+		Help:      "Items persisted, by item type.",
+	}, []string{"type"})
+
+	UnknownItemTypeTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "unknown_item_type_total",
+		Help:      "Accepted input items of an unmodelled type.",
+	}, []string{"type"})
+
+	UnknownRoleTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "unknown_role_total",
+		Help:      "Input messages carrying a role the prompt template ignores.",
+	}, []string{"role"})
+)
+
+// BoolLabel renders a boolean as a stable metric label value.
+func BoolLabel(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}

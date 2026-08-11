@@ -1,0 +1,259 @@
+// Command stateful-responses-server serves the stateful OpenAI Responses API on
+// top of a single OpenAI-compatible chat.completions upstream.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/api"
+	"github.com/stateful-responses/stateful-responses-server/internal/auth"
+	"github.com/stateful-responses/stateful-responses-server/internal/cache"
+	"github.com/stateful-responses/stateful-responses-server/internal/config"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+)
+
+var (
+	version  = "dev"
+	revision = "unknown"
+)
+
+// openStore is supplied by the build that links a concrete persistence backend.
+// While it is nil the server still serves the store:false path in full, which is
+// the same degradation the design requires when Postgres is unreachable.
+var openStore func(ctx context.Context, opts config.Postgres) (store.Store, error)
+
+func main() {
+	if err := dispatch(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func dispatch(args []string) error {
+	if len(args) > 0 && args[0] == "migrate" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return runMigrate(ctx, args[1:])
+	}
+	return run()
+}
+
+func run() error {
+	cfg, err := config.Load(os.LookupEnv)
+	if err != nil {
+		return fmt.Errorf("configuration:\n%w", err)
+	}
+
+	log := obs.NewLogger(os.Stdout, cfg.LogLevel, cfg.LogFormat,
+		slog.String("service", cfg.ServiceName),
+		slog.String("version", version),
+	)
+	slog.SetDefault(log)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTracing, err := obs.SetupTracing(ctx, obs.TracingOptions{
+		Enabled:     cfg.Tracing.Enabled,
+		Endpoint:    cfg.Tracing.Endpoint,
+		SampleRatio: cfg.Tracing.SampleRatio,
+		ServiceName: cfg.ServiceName,
+		Version:     version,
+	})
+	if err != nil {
+		return fmt.Errorf("tracing: %w", err)
+	}
+	defer func() {
+		if err := shutdownTracing(context.Background()); err != nil {
+			log.Warn("tracing shutdown failed", slog.Any("error", err))
+		}
+	}()
+
+	readiness := obs.NewReadiness()
+
+	var persistence store.Store
+	switch {
+	case !cfg.Postgres.Configured():
+		log.Warn("no postgres dsn configured, stateful request paths are unavailable")
+	case openStore == nil:
+		log.Warn("postgres dsn configured but no persistence backend is linked in this build")
+	default:
+		persistence, err = openStore(ctx, cfg.Postgres)
+		if err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
+		defer persistence.Close()
+		readiness.AddCheck("postgres", persistence.Ping)
+	}
+
+	var hot *cache.Cache
+	if cfg.Redis.Configured() {
+		hot, err = cache.Open(ctx, cache.Options{
+			URL:            cfg.Redis.URL,
+			EventBufferTTL: cfg.Redis.EventBufferTTL,
+			DialTimeout:    5 * time.Second,
+		})
+		if err != nil {
+			// Redis is optional by design: losing it costs stream resumption
+			// and the key-validation cache, so a bad connection must not keep
+			// the pod from starting.
+			log.Error("redis unavailable, continuing without cache", slog.Any("error", err))
+		}
+	}
+	defer func() {
+		if err := hot.Close(); err != nil {
+			log.Warn("cache close failed", slog.Any("error", err))
+		}
+	}()
+
+	upstreamClient, err := upstream.New(upstream.Options{
+		BaseURL:             cfg.Upstream.BaseURL,
+		APIKeyMode:          upstream.APIKeyMode(cfg.Upstream.APIKeyMode),
+		APIKey:              cfg.Upstream.APIKey,
+		Timeout:             cfg.Upstream.Timeout,
+		ConnectTimeout:      cfg.Upstream.ConnectTimeout,
+		MaxRetries:          cfg.Upstream.MaxRetries,
+		MaxIdleConnsPerHost: cfg.Upstream.MaxIdleConnsPerHost,
+		ReasoningMode:       upstream.ReasoningMode(cfg.Upstream.ReasoningMode),
+	})
+	if err != nil {
+		return fmt.Errorf("upstream: %w", err)
+	}
+	defer upstreamClient.Close()
+
+	authenticator, err := auth.New(auth.Options{
+		Mode:             string(cfg.Auth.Mode),
+		StaticTokens:     cfg.Auth.StaticTokens,
+		AnonymousOwnerID: cfg.Auth.AnonymousOwnerID,
+		OwnerClaim:       cfg.Auth.OwnerClaim,
+		IntrospectURL:    cfg.Auth.IntrospectURL,
+		Issuer:           cfg.Auth.OIDCIssuer,
+		Audience:         cfg.Auth.OIDCAudience,
+		JWKSURL:          cfg.Auth.OIDCJWKSURL,
+	})
+	if err != nil {
+		return fmt.Errorf("auth: %w", err)
+	}
+
+	streams := api.NewStreamGate(cfg.MaxConcurrentStreams)
+	server := api.New(api.Deps{
+		Logger:           log,
+		Auth:             authenticator,
+		Store:            persistence,
+		Cache:            hot,
+		Upstream:         upstreamClient,
+		Streams:          streams,
+		MaxRequestBytes:  cfg.MaxRequestBytes,
+		SnapshotInterval: cfg.Store.SnapshotInterval,
+	})
+
+	public := &http.Server{
+		Addr:    cfg.APIAddr,
+		Handler: server.Handler(),
+		// No WriteTimeout: it applies to the whole response and would cut every
+		// stream that outlives it. Per-frame deadlines are set by the emitter.
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return context.Background() },
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+	}
+
+	admin := &http.Server{
+		Addr:              cfg.AdminAddr,
+		Handler:           obs.AdminHandler(readiness),
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+	}
+
+	publicListener, err := net.Listen("tcp", public.Addr)
+	if err != nil {
+		return fmt.Errorf("listen api %s: %w", public.Addr, err)
+	}
+	adminListener, err := net.Listen("tcp", admin.Addr)
+	if err != nil {
+		_ = publicListener.Close()
+		return fmt.Errorf("listen admin %s: %w", admin.Addr, err)
+	}
+
+	serveErr := make(chan error, 2)
+	go func() { serveErr <- serve(public, publicListener) }()
+	go func() { serveErr <- serve(admin, adminListener) }()
+
+	readiness.Set(true)
+	log.Info("server started",
+		slog.String("api_addr", publicListener.Addr().String()),
+		slog.String("admin_addr", adminListener.Addr().String()),
+		slog.String("upstream", upstreamClient.Endpoint()),
+		slog.String("auth_mode", authenticator.Mode()),
+		slog.Bool("store", persistence != nil),
+		slog.Bool("cache", hot.Enabled()),
+		slog.Int("max_concurrent_streams", cfg.MaxConcurrentStreams),
+		slog.String("revision", revision),
+	)
+
+	select {
+	case err := <-serveErr:
+		readiness.Set(false)
+		return err
+	case <-ctx.Done():
+	}
+
+	// Readiness drops before anything else so the load balancer stops adding
+	// work while the streams already in flight run to their terminating event.
+	readiness.Set(false)
+	stop()
+	log.Info("shutdown started",
+		slog.Int64("active_streams", streams.Active()),
+		slog.Duration("drain_timeout", cfg.DrainTimeout),
+	)
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), cfg.DrainTimeout)
+	defer cancelDrain()
+
+	if abandoned := streams.Drain(drainCtx); abandoned > 0 {
+		// Every stream still open at the deadline is one the client never saw
+		// terminated, which is exactly what the alert on non-terminated streams
+		// is looking for.
+		obs.StreamsUnterminatedTotal.Add(float64(abandoned))
+		obs.StreamTerminationsTotal.WithLabelValues("shutdown_deadline").Add(float64(abandoned))
+		log.Error("drain deadline expired with streams still open",
+			slog.Int64("abandoned_streams", abandoned),
+		)
+	}
+
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelClose()
+
+	if err := public.Shutdown(closeCtx); err != nil {
+		log.Warn("api server shutdown forced", slog.Any("error", err))
+		_ = public.Close()
+	}
+	// The admin listener goes last so a scrape can still collect the shutdown
+	// counters recorded above.
+	if err := admin.Shutdown(closeCtx); err != nil {
+		_ = admin.Close()
+	}
+
+	log.Info("shutdown complete")
+	return nil
+}
+
+func serve(srv *http.Server, listener net.Listener) error {
+	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve %s: %w", srv.Addr, err)
+	}
+	return nil
+}

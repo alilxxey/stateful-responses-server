@@ -1,0 +1,24 @@
+{{ include "stateful-responses-server.fullname" . }} is installed in namespace {{ .Release.Namespace }}.
+
+API service:   {{ include "stateful-responses-server.fullname" . }}:{{ .Values.service.port }}
+{{- if .Values.service.admin.enabled }}
+Admin service: {{ include "stateful-responses-server.fullname" . }}-admin:{{ .Values.service.admin.port }} (/metrics, /healthz, /readyz)
+{{- end }}
+Upstream:      {{ .Values.upstream.baseUrl }}
+Auth mode:     {{ .Values.auth.mode }}
+Redis:         {{ ternary "enabled" "disabled" .Values.redis.enabled }}
+
+{{- if not (or .Values.postgres.dsn .Values.postgres.existingSecret) }}
+
+WARNING: no Postgres DSN is configured. Only the store:false request path will work.
+Set postgres.dsn or postgres.existingSecret.
+{{- end }}
+{{- if and .Values.autoscaling.enabled .Values.autoscaling.streams.enabled }}
+
+The HPA targets the pods metric {{ .Values.autoscaling.streams.metricName }}. It scales nothing until a
+custom metrics adapter serves that metric from the admin endpoint.
+{{- end }}
+
+Check the rollout:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "stateful-responses-server.fullname" . }}

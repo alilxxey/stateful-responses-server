@@ -1,0 +1,429 @@
+// Package config loads the whole server configuration from the process
+// environment. Nothing is read from files or flags: the deployment surface is a
+// single env block, which keeps the container image and the chart honest.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const EnvPrefix = "SRS_"
+
+// APIKeyMode decides which credential the upstream chat.completions client
+// presents.
+type APIKeyMode string
+
+const (
+	// APIKeyPassthrough forwards the caller bearer token untouched. The server
+	// never stores credentials in this mode.
+	APIKeyPassthrough APIKeyMode = "passthrough"
+	// APIKeyStatic presents one fixed service credential for every call.
+	APIKeyStatic APIKeyMode = "static"
+	// APIKeyNone sends no Authorization header at all.
+	APIKeyNone APIKeyMode = "none"
+)
+
+// AuthMode selects the authentication plugin that yields owner_id.
+type AuthMode string
+
+const (
+	AuthPassthrough        AuthMode = "passthrough"
+	AuthUpstreamIntrospect AuthMode = "upstream-introspect"
+	AuthOIDC               AuthMode = "oidc"
+	AuthStatic             AuthMode = "static"
+	AuthNone               AuthMode = "none"
+)
+
+// ReasoningMode selects how reasoning text is read back from the upstream.
+type ReasoningMode string
+
+const (
+	// ReasoningAuto accepts whichever of the two shapes the upstream sends.
+	ReasoningAuto            ReasoningMode = "auto"
+	ReasoningContentField    ReasoningMode = "reasoning_content"
+	ReasoningInlineThinkTags ReasoningMode = "inline_think"
+)
+
+const (
+	LogFormatJSON = "json"
+	LogFormatText = "text"
+)
+
+type Config struct {
+	ServiceName          string
+	APIAddr              string
+	AdminAddr            string
+	LogLevel             slog.Level
+	LogFormat            string
+	MaxRequestBytes      int64
+	RequestTimeout       time.Duration
+	MaxConcurrentStreams int
+	DrainTimeout         time.Duration
+
+	Upstream Upstream
+	Auth     Auth
+	Postgres Postgres
+	Redis    Redis
+	Store    Store
+	Jobs     Jobs
+	Tracing  Tracing
+}
+
+type Upstream struct {
+	BaseURL             string
+	APIKeyMode          APIKeyMode
+	APIKey              string
+	Timeout             time.Duration
+	ConnectTimeout      time.Duration
+	MaxRetries          int
+	MaxIdleConnsPerHost int
+	ReasoningMode       ReasoningMode
+}
+
+type Auth struct {
+	Mode          AuthMode
+	OwnerClaim    string
+	CacheTTL      time.Duration
+	IntrospectURL string
+	OIDCIssuer    string
+	OIDCAudience  string
+	OIDCJWKSURL   string
+	// StaticTokens maps a bearer token to the owner_id it authenticates as.
+	StaticTokens map[string]string
+	// AnonymousOwnerID is the owner_id handed out by the none mode.
+	AnonymousOwnerID string
+}
+
+type Postgres struct {
+	DSN              string
+	MaxConns         int
+	MinConns         int
+	StatementTimeout time.Duration
+}
+
+// Configured reports whether persistent state is available. With no DSN the
+// server still serves the store:false path end to end.
+func (p Postgres) Configured() bool { return p.DSN != "" }
+
+type Redis struct {
+	Enabled        bool
+	URL            string
+	EventBufferTTL time.Duration
+}
+
+// Configured reports whether the optional cache is usable. Without it the server
+// loses resumable streams and the key-validation cache and nothing else.
+func (r Redis) Configured() bool { return r.Enabled && r.URL != "" }
+
+type Store struct {
+	RetentionDays    int
+	SnapshotInterval int
+	Compression      string
+}
+
+const (
+	CompressionZstd = "zstd"
+	CompressionNone = "none"
+)
+
+type Jobs struct {
+	Enabled       bool
+	Workers       int
+	PollInterval  time.Duration
+	ReaperTimeout time.Duration
+}
+
+type Tracing struct {
+	Enabled     bool
+	Endpoint    string
+	SampleRatio float64
+}
+
+// Lookup mirrors os.LookupEnv so the loader stays testable.
+type Lookup func(key string) (string, bool)
+
+func Load(lookup Lookup) (*Config, error) {
+	l := &loader{lookup: lookup}
+
+	cfg := &Config{
+		ServiceName:          l.str("SERVICE_NAME", "stateful-responses-server"),
+		APIAddr:              l.str("API_ADDR", ":8080"),
+		AdminAddr:            l.str("ADMIN_ADDR", ":9090"),
+		LogLevel:             l.level("LOG_LEVEL", slog.LevelInfo),
+		LogFormat:            l.enum("LOG_FORMAT", LogFormatJSON, LogFormatJSON, LogFormatText),
+		MaxRequestBytes:      int64(l.intMin("MAX_REQUEST_BYTES", 8<<20, 1024)),
+		RequestTimeout:       l.duration("REQUEST_TIMEOUT", 10*time.Minute),
+		MaxConcurrentStreams: l.intMin("MAX_CONCURRENT_STREAMS", 256, 1),
+		DrainTimeout:         l.duration("DRAIN_TIMEOUT", 120*time.Second),
+
+		Upstream: Upstream{
+			BaseURL:             strings.TrimRight(l.str("UPSTREAM_BASE_URL", ""), "/"),
+			APIKeyMode:          APIKeyMode(l.enum("UPSTREAM_API_KEY_MODE", string(APIKeyPassthrough), string(APIKeyPassthrough), string(APIKeyStatic), string(APIKeyNone))),
+			APIKey:              l.str("UPSTREAM_API_KEY", ""),
+			Timeout:             l.duration("UPSTREAM_TIMEOUT", 10*time.Minute),
+			ConnectTimeout:      l.duration("UPSTREAM_CONNECT_TIMEOUT", 5*time.Second),
+			MaxRetries:          l.intMin("UPSTREAM_MAX_RETRIES", 2, 0),
+			MaxIdleConnsPerHost: l.intMin("UPSTREAM_MAX_IDLE_CONNS_PER_HOST", 128, 1),
+			ReasoningMode:       ReasoningMode(l.enum("UPSTREAM_REASONING_MODE", string(ReasoningAuto), string(ReasoningAuto), string(ReasoningContentField), string(ReasoningInlineThinkTags))),
+		},
+
+		Auth: Auth{
+			Mode: AuthMode(l.enum("AUTH_MODE", string(AuthPassthrough),
+				string(AuthPassthrough), string(AuthUpstreamIntrospect), string(AuthOIDC), string(AuthStatic), string(AuthNone))),
+			OwnerClaim:       l.str("AUTH_OWNER_CLAIM", "sub"),
+			CacheTTL:         l.duration("AUTH_CACHE_TTL", 5*time.Minute),
+			IntrospectURL:    l.str("AUTH_INTROSPECT_URL", ""),
+			OIDCIssuer:       l.str("AUTH_OIDC_ISSUER", ""),
+			OIDCAudience:     l.str("AUTH_OIDC_AUDIENCE", ""),
+			OIDCJWKSURL:      l.str("AUTH_OIDC_JWKS_URL", ""),
+			StaticTokens:     l.staticTokens(),
+			AnonymousOwnerID: l.str("AUTH_ANONYMOUS_OWNER_ID", "anonymous"),
+		},
+
+		Postgres: Postgres{
+			DSN:              l.str("POSTGRES_DSN", ""),
+			MaxConns:         l.intMin("POSTGRES_MAX_CONNS", 20, 1),
+			MinConns:         l.intMin("POSTGRES_MIN_CONNS", 2, 0),
+			StatementTimeout: l.duration("POSTGRES_STATEMENT_TIMEOUT", 30*time.Second),
+		},
+
+		Redis: Redis{
+			Enabled:        l.boolean("REDIS_ENABLED", true),
+			URL:            l.str("REDIS_URL", ""),
+			EventBufferTTL: l.duration("REDIS_EVENT_BUFFER_TTL", 24*time.Hour),
+		},
+
+		Store: Store{
+			RetentionDays:    l.intMin("STORE_RETENTION_DAYS", 30, 1),
+			SnapshotInterval: l.intMin("STORE_PREFIX_SNAPSHOT_INTERVAL", 8, 1),
+			Compression:      l.enum("STORE_COMPRESSION", CompressionZstd, CompressionZstd, CompressionNone),
+		},
+
+		Jobs: Jobs{
+			Enabled:       l.boolean("JOBS_ENABLED", true),
+			Workers:       l.intMin("JOBS_WORKERS", 4, 1),
+			PollInterval:  l.duration("JOBS_POLL_INTERVAL", 2*time.Second),
+			ReaperTimeout: l.duration("JOBS_REAPER_TIMEOUT", 15*time.Minute),
+		},
+
+		Tracing: Tracing{
+			Enabled:     l.boolean("TRACING_ENABLED", false),
+			Endpoint:    l.str("TRACING_ENDPOINT", ""),
+			SampleRatio: l.ratio("TRACING_SAMPLE_RATIO", 0.01),
+		},
+	}
+
+	l.validate(cfg)
+
+	if err := errors.Join(l.errs...); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+type loader struct {
+	lookup Lookup
+	errs   []error
+}
+
+func (l *loader) fail(key string, format string, args ...any) {
+	l.errs = append(l.errs, fmt.Errorf("%s%s: %s", EnvPrefix, key, fmt.Sprintf(format, args...)))
+}
+
+func (l *loader) raw(key string) (string, bool) {
+	v, ok := l.lookup(EnvPrefix + key)
+	if !ok {
+		return "", false
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", false
+	}
+	return v, true
+}
+
+func (l *loader) str(key, def string) string {
+	if v, ok := l.raw(key); ok {
+		return v
+	}
+	return def
+}
+
+func (l *loader) enum(key, def string, allowed ...string) string {
+	v := l.str(key, def)
+	for _, a := range allowed {
+		if v == a {
+			return v
+		}
+	}
+	l.fail(key, "must be one of %s, got %q", strings.Join(allowed, ", "), v)
+	return def
+}
+
+func (l *loader) intMin(key string, def, min int) int {
+	v, ok := l.raw(key)
+	if !ok {
+		return def
+	}
+	var n int
+	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
+		l.fail(key, "must be an integer, got %q", v)
+		return def
+	}
+	if n < min {
+		l.fail(key, "must be >= %d, got %d", min, n)
+		return def
+	}
+	return n
+}
+
+func (l *loader) boolean(key string, def bool) bool {
+	v, ok := l.raw(key)
+	if !ok {
+		return def
+	}
+	switch strings.ToLower(v) {
+	case "1", "t", "true", "yes", "on":
+		return true
+	case "0", "f", "false", "no", "off":
+		return false
+	default:
+		l.fail(key, "must be a boolean, got %q", v)
+		return def
+	}
+}
+
+// duration accepts a Go duration string and, for chart friendliness, a bare
+// number of seconds.
+func (l *loader) duration(key string, def time.Duration) time.Duration {
+	v, ok := l.raw(key)
+	if !ok {
+		return def
+	}
+	if d, err := time.ParseDuration(v); err == nil {
+		if d <= 0 {
+			l.fail(key, "must be positive, got %q", v)
+			return def
+		}
+		return d
+	}
+	var secs float64
+	if _, err := fmt.Sscanf(v, "%g", &secs); err == nil && secs > 0 {
+		return time.Duration(secs * float64(time.Second))
+	}
+	l.fail(key, "must be a duration such as 30s or a number of seconds, got %q", v)
+	return def
+}
+
+func (l *loader) ratio(key string, def float64) float64 {
+	v, ok := l.raw(key)
+	if !ok {
+		return def
+	}
+	var f float64
+	if _, err := fmt.Sscanf(v, "%g", &f); err != nil {
+		l.fail(key, "must be a number, got %q", v)
+		return def
+	}
+	if f < 0 || f > 1 {
+		l.fail(key, "must be within [0, 1], got %v", f)
+		return def
+	}
+	return f
+}
+
+func (l *loader) level(key string, def slog.Level) slog.Level {
+	v, ok := l.raw(key)
+	if !ok {
+		return def
+	}
+	var lvl slog.Level
+	if err := lvl.UnmarshalText([]byte(v)); err != nil {
+		l.fail(key, "must be one of debug, info, warn, error, got %q", v)
+		return def
+	}
+	return lvl
+}
+
+// staticTokens reads either a comma separated token:owner list or a single
+// token whose owner comes from its own variable.
+func (l *loader) staticTokens() map[string]string {
+	out := map[string]string{}
+	if v, ok := l.raw("AUTH_STATIC_TOKEN"); ok {
+		out[v] = l.str("AUTH_STATIC_OWNER_ID", "static")
+	}
+	v, ok := l.raw("AUTH_STATIC_TOKENS")
+	if !ok {
+		return out
+	}
+	for _, entry := range strings.Split(v, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		token, owner, hasOwner := strings.Cut(entry, ":")
+		token = strings.TrimSpace(token)
+		owner = strings.TrimSpace(owner)
+		if token == "" || (hasOwner && owner == "") {
+			l.fail("AUTH_STATIC_TOKENS", "entries must be token or token:owner_id")
+			continue
+		}
+		if !hasOwner {
+			owner = "static"
+		}
+		out[token] = owner
+	}
+	return out
+}
+
+func (l *loader) validate(cfg *Config) {
+	if cfg.Upstream.BaseURL == "" {
+		l.fail("UPSTREAM_BASE_URL", "is required, for example http://upstream:8000/v1")
+	} else if u, err := url.Parse(cfg.Upstream.BaseURL); err != nil || u.Scheme == "" || u.Host == "" {
+		l.fail("UPSTREAM_BASE_URL", "must be an absolute http or https url, got %q", cfg.Upstream.BaseURL)
+	} else if u.Scheme != "http" && u.Scheme != "https" {
+		l.fail("UPSTREAM_BASE_URL", "scheme must be http or https, got %q", u.Scheme)
+	}
+
+	if cfg.Upstream.APIKeyMode == APIKeyStatic && cfg.Upstream.APIKey == "" {
+		l.fail("UPSTREAM_API_KEY", "is required when SRS_UPSTREAM_API_KEY_MODE=static")
+	}
+
+	switch cfg.Auth.Mode {
+	case AuthStatic:
+		if len(cfg.Auth.StaticTokens) == 0 {
+			l.fail("AUTH_STATIC_TOKENS", "is required when SRS_AUTH_MODE=static")
+		}
+	case AuthUpstreamIntrospect:
+		if cfg.Auth.IntrospectURL == "" {
+			l.fail("AUTH_INTROSPECT_URL", "is required when SRS_AUTH_MODE=upstream-introspect")
+		}
+	case AuthOIDC:
+		if cfg.Auth.OIDCIssuer == "" {
+			l.fail("AUTH_OIDC_ISSUER", "is required when SRS_AUTH_MODE=oidc")
+		}
+	}
+
+	if cfg.Postgres.MinConns > cfg.Postgres.MaxConns {
+		l.fail("POSTGRES_MIN_CONNS", "must be <= SRS_POSTGRES_MAX_CONNS (%d)", cfg.Postgres.MaxConns)
+	}
+
+	if cfg.Redis.URL != "" {
+		if u, err := url.Parse(cfg.Redis.URL); err != nil || u.Scheme == "" {
+			l.fail("REDIS_URL", "must be a redis:// or rediss:// url, got %q", cfg.Redis.URL)
+		}
+	}
+
+	if cfg.Tracing.Enabled && cfg.Tracing.Endpoint == "" {
+		l.fail("TRACING_ENDPOINT", "is required when SRS_TRACING_ENABLED=true")
+	}
+
+	if cfg.APIAddr == cfg.AdminAddr {
+		l.fail("ADMIN_ADDR", "must differ from SRS_API_ADDR so metrics and probes stay off the public listener")
+	}
+}

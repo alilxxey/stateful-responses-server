@@ -1,0 +1,284 @@
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 2
+
+image:
+  repository: stateful-responses-server
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+commonLabels: {}
+commonAnnotations: {}
+
+ports:
+  api: 8080
+  admin: 9090
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+  labels: {}
+  # Admin carries /metrics, /healthz and /readyz. It stays a separate ClusterIP
+  # service so an ingress or gateway pointed at the api service cannot reach it.
+  admin:
+    enabled: true
+    type: ClusterIP
+    port: 9090
+    annotations: {}
+    labels: {}
+
+server:
+  logLevel: info
+  logFormat: json
+  # Per-pod ceiling on concurrent SSE streams; over it the api answers 429.
+  maxConcurrentStreams: 256
+  maxRequestBytes: 8388608
+  requestTimeoutSeconds: 600
+  extraArgs: []
+
+# drain.timeoutSeconds is how long live streams may run to their terminating
+# event after readiness is withdrawn; terminationGracePeriodSeconds is derived
+# from it so the kubelet never kills a stream the server is still finishing.
+drain:
+  timeoutSeconds: 120
+  gracePeriodBufferSeconds: 30
+  preStopSleepSeconds: 5
+
+upstream:
+  baseUrl: http://openai-compatible-upstream:8000/v1
+  # passthrough | static | none. passthrough keeps the caller bearer token;
+  # static presents apiKey on every call and requires it to be set.
+  apiKeyMode: passthrough
+  apiKey: ""
+  existingSecret: ""
+  existingSecretKey: upstream-api-key
+  timeoutSeconds: 600
+  connectTimeoutSeconds: 5
+  maxRetries: 2
+  maxIdleConnsPerHost: 128
+  # auto | reasoning_content | inline_think
+  reasoningMode: auto
+
+auth:
+  # passthrough | upstream-introspect | oidc | static | none
+  mode: passthrough
+  ownerClaim: sub
+  cacheTtlSeconds: 300
+  introspectUrl: ""
+  oidc:
+    issuer: ""
+    audience: ""
+    jwksUrl: ""
+  staticToken: ""
+  existingSecret: ""
+  existingSecretKey: auth-static-token
+
+postgres:
+  dsn: ""
+  existingSecret: ""
+  existingSecretKey: postgres-dsn
+  maxConns: 20
+  minConns: 2
+  statementTimeoutSeconds: 30
+
+redis:
+  # Optional at runtime: without it resumable streams and the key-validation
+  # cache degrade, nothing else does.
+  enabled: false
+  url: ""
+  existingSecret: ""
+  existingSecretKey: redis-url
+  eventBufferTtlSeconds: 86400
+
+store:
+  retentionDays: 30
+  prefixSnapshotInterval: 8
+  compression: zstd
+
+jobs:
+  enabled: true
+  workers: 4
+  pollIntervalSeconds: 2
+  reaperTimeoutSeconds: 900
+
+tracing:
+  enabled: false
+  endpoint: ""
+  sampleRatio: 0.01
+
+# Extra environment variables, merged last so they can override anything above.
+extraEnv: []
+extraEnvFrom: []
+
+# Non-sensitive extra configuration, rendered as a ConfigMap and loaded with
+# envFrom. Credentials belong in the secret wiring above, not here.
+configMap:
+  enabled: false
+  data: {}
+
+# Schema migrations run as a helm hook Job, never from the pod start path.
+migration:
+  enabled: true
+  args:
+    - migrate
+    - up
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 600
+  annotations: {}
+  labels: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  # Streams are long lived and cheap on CPU, so CPU is a poor scaling signal.
+  # Default is the concurrent-stream gauge exposed on the admin port; it needs
+  # a metrics adapter (prometheus-adapter or KEDA) publishing the pods metric.
+  streams:
+    enabled: true
+    metricName: stateful_responses_active_streams
+    targetAverageValue: "128"
+  # Fallback when no custom metrics pipeline exists. Enable only one of the two
+  # in practice; both together let CPU spikes drive replicas.
+  cpu:
+    enabled: false
+    targetAverageUtilization: 70
+  memory:
+    enabled: false
+    targetAverageUtilization: 80
+  behavior: {}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  maxUnavailable: ""
+
+probes:
+  startup:
+    initialDelaySeconds: 2
+    periodSeconds: 3
+    timeoutSeconds: 2
+    failureThreshold: 30
+  liveness:
+    initialDelaySeconds: 0
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+  readiness:
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 3
+    successThreshold: 1
+    failureThreshold: 3
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+  capabilities:
+    drop:
+      - ALL
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+dnsPolicy: ""
+dnsConfig: {}
+hostAliases: []
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 25%
+    maxUnavailable: 0
+
+extraVolumes: []
+extraVolumeMounts: []
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  path: /metrics
+  labels: {}
+  annotations: {}
+  honorLabels: false
+  metricRelabelings: []
+  relabelings: []
+
+prometheusRule:
+  enabled: false
+  labels: {}
+  annotations: {}
+  # Label matchers appended to every rule expression. Empty means job name
+  # prefix plus release namespace.
+  metricSelector: ""
+  extraRules: []
+  rules:
+    overheadP99:
+      enabled: true
+      thresholdSeconds: 0.25
+      for: 10m
+      severity: warning
+    promptHashMismatch:
+      enabled: true
+      window: 15m
+      threshold: 0
+      for: 5m
+      severity: critical
+    jobsQueueDepth:
+      enabled: true
+      threshold: 100
+      for: 15m
+      severity: warning
+    nonTerminatedStreams:
+      enabled: true
+      window: 10m
+      # Fraction of streams that ended without completed/failed/incomplete.
+      threshold: 0.01
+      for: 10m
+      severity: critical

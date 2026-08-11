@@ -1,0 +1,53 @@
+{{- if .Values.autoscaling.enabled }}
+{{- if not (or .Values.autoscaling.streams.enabled .Values.autoscaling.cpu.enabled .Values.autoscaling.memory.enabled) }}
+{{- fail "autoscaling.enabled requires at least one of autoscaling.streams.enabled, autoscaling.cpu.enabled or autoscaling.memory.enabled" }}
+{{- end }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "stateful-responses-server.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "stateful-responses-server.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "stateful-responses-server.fullname" . }}
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    {{- if .Values.autoscaling.streams.enabled }}
+    - type: Pods
+      pods:
+        metric:
+          name: {{ .Values.autoscaling.streams.metricName }}
+        target:
+          type: AverageValue
+          averageValue: {{ .Values.autoscaling.streams.targetAverageValue | quote }}
+    {{- end }}
+    {{- if .Values.autoscaling.cpu.enabled }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.cpu.targetAverageUtilization }}
+    {{- end }}
+    {{- if .Values.autoscaling.memory.enabled }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.memory.targetAverageUtilization }}
+    {{- end }}
+  {{- with .Values.autoscaling.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

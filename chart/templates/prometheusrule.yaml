@@ -1,0 +1,93 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- $sel := include "stateful-responses-server.metricSelector" . -}}
+{{- $rules := .Values.prometheusRule.rules -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "stateful-responses-server.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "stateful-responses-server.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if or .Values.prometheusRule.annotations .Values.commonAnnotations }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.prometheusRule.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  groups:
+    - name: {{ include "stateful-responses-server.fullname" . }}
+      rules:
+        {{- if $rules.overheadP99.enabled }}
+        - alert: StatefulResponsesOverheadP99High
+          expr: >-
+            histogram_quantile(0.99,
+              sum by (le) (rate(stateful_responses_overhead_seconds_bucket{ {{- $sel }} }[5m]))
+            ) > {{ $rules.overheadP99.thresholdSeconds }}
+          for: {{ $rules.overheadP99.for }}
+          labels:
+            severity: {{ $rules.overheadP99.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Own overhead p99 above {{ $rules.overheadP99.thresholdSeconds }}s
+            description: >-
+              Time spent outside the upstream call is {{ `{{ $value | humanizeDuration }}` }} at p99.
+              Latency is being added by history rebuild, prefix assembly or storage, not by the model.
+        {{- end }}
+        {{- if $rules.promptHashMismatch.enabled }}
+        - alert: StatefulResponsesPromptHashMismatch
+          expr: >-
+            sum(increase(stateful_responses_prompt_hash_mismatch_total{ {{- $sel }} }[{{ $rules.promptHashMismatch.window }}]))
+            > {{ $rules.promptHashMismatch.threshold }}
+          for: {{ $rules.promptHashMismatch.for }}
+          labels:
+            severity: {{ $rules.promptHashMismatch.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Rebuilt prompt does not match the stored prefix
+            description: >-
+              {{ `{{ $value | printf "%.0f" }}` }} mismatches in {{ $rules.promptHashMismatch.window }}.
+              History reconstruction is non-deterministic, so upstream prefix cache hits are being lost
+              and replayed turns may differ byte for byte from what was sent originally.
+        {{- end }}
+        {{- if $rules.jobsQueueDepth.enabled }}
+        - alert: StatefulResponsesJobsQueueDepthHigh
+          expr: >-
+            max(stateful_responses_jobs_queue_depth{ {{- $sel }} }) > {{ $rules.jobsQueueDepth.threshold }}
+          for: {{ $rules.jobsQueueDepth.for }}
+          labels:
+            severity: {{ $rules.jobsQueueDepth.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Background job queue depth above {{ $rules.jobsQueueDepth.threshold }}
+            description: >-
+              {{ `{{ $value | printf "%.0f" }}` }} queued jobs. Background responses are not being picked up
+              fast enough; check worker count and database contention.
+        {{- end }}
+        {{- if $rules.nonTerminatedStreams.enabled }}
+        - alert: StatefulResponsesNonTerminatedStreams
+          expr: >-
+            sum(rate(stateful_responses_stream_terminations_total{ {{- $sel }}, reason!~"completed|failed|incomplete" }[{{ $rules.nonTerminatedStreams.window }}]))
+            /
+            clamp_min(sum(rate(stateful_responses_stream_terminations_total{ {{- $sel }} }[{{ $rules.nonTerminatedStreams.window }}])), 0.001)
+            > {{ $rules.nonTerminatedStreams.threshold }}
+          for: {{ $rules.nonTerminatedStreams.for }}
+          labels:
+            severity: {{ $rules.nonTerminatedStreams.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Streams ending without a terminating event
+            description: >-
+              {{ `{{ $value | humanizePercentage }}` }} of streams ended without response.completed,
+              response.failed or response.incomplete. Clients treat a missing terminator as a hard error.
+        {{- end }}
+        {{- with .Values.prometheusRule.extraRules }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}
