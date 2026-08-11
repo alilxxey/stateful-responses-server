@@ -177,18 +177,75 @@ func (q *Queries) InsertItem(ctx context.Context, arg InsertItemParams) error {
 	return err
 }
 
-type InsertItemsParams struct {
-	ID             string
-	ResponseID     string
-	ConversationID *string
-	OwnerID        string
-	Origin         int16
-	Seq            int32
-	Type           string
-	Role           *string
-	CallID         *string
-	Payload        json.RawMessage
-	CreatedAt      time.Time
+const insertItems = `-- name: InsertItems :many
+insert into items (
+    id,
+    response_id,
+    conversation_id,
+    owner_id,
+    origin,
+    seq,
+    type,
+    role,
+    call_id,
+    payload,
+    created_at
+)
+select id, response_id, conversation_id, owner_id, origin, seq, type, role, call_id, payload, created_at
+from jsonb_to_recordset($1::jsonb) as t (
+    id text,
+    response_id text,
+    conversation_id text,
+    owner_id text,
+    origin smallint,
+    seq int,
+    type text,
+    role text,
+    call_id text,
+    payload jsonb,
+    created_at timestamptz
+)
+on conflict (id, created_at) do nothing
+returning id, response_id, conversation_id, owner_id, origin, seq, type, role, call_id, payload, created_at
+`
+
+// Batch path for a finished turn. A worker that appends output items and
+// then dies before its status update gets rescheduled and replays the same
+// batch; ON CONFLICT (id, created_at) DO NOTHING makes that a no-op instead
+// of duplicated history. A turn is a handful of items, never thousands, so a
+// multi-row insert costs nothing next to COPY and buys the conflict clause,
+// which the COPY protocol cannot express. RETURNING reports exactly the rows
+// that were actually written, so the caller can count metrics only for those.
+func (q *Queries) InsertItems(ctx context.Context, batch json.RawMessage) ([]Item, error) {
+	rows, err := q.db.Query(ctx, insertItems, batch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Item{}
+	for rows.Next() {
+		var i Item
+		if err := rows.Scan(
+			&i.ID,
+			&i.ResponseID,
+			&i.ConversationID,
+			&i.OwnerID,
+			&i.Origin,
+			&i.Seq,
+			&i.Type,
+			&i.Role,
+			&i.CallID,
+			&i.Payload,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listConversationItemsAsc = `-- name: ListConversationItemsAsc :many
@@ -363,15 +420,20 @@ from items
 where response_id = $1
   and owner_id = $2
   and origin = 0
-  and ($3::int is null or seq > $3::int)
-order by seq asc
-limit $4
+  and (
+      $3::int is null
+      or seq > $3::int
+      or (seq = $3::int and $4::text is not null and id > $4::text)
+  )
+order by seq asc, id asc
+limit $5
 `
 
 type ListResponseInputItemsAscParams struct {
 	ResponseID string
 	OwnerID    string
 	AfterSeq   *int32
+	AfterID    *string
 	RowLimit   int32
 }
 
@@ -380,6 +442,7 @@ func (q *Queries) ListResponseInputItemsAsc(ctx context.Context, arg ListRespons
 		arg.ResponseID,
 		arg.OwnerID,
 		arg.AfterSeq,
+		arg.AfterID,
 		arg.RowLimit,
 	)
 	if err != nil {
@@ -418,24 +481,41 @@ from items
 where response_id = $1
   and owner_id = $2
   and origin = 0
-  and ($3::int is null or seq < $3::int)
-order by seq desc
-limit $4
+  and (
+      $3::int is null
+      or seq < $3::int
+      or (seq = $3::int and $4::text is not null and id < $4::text)
+  )
+order by seq desc, id desc
+limit $5
 `
 
 type ListResponseInputItemsDescParams struct {
 	ResponseID string
 	OwnerID    string
 	AfterSeq   *int32
+	AfterID    *string
 	RowLimit   int32
 }
 
-// GET /v1/responses/{id}/input_items, default order desc, keyset on seq.
+// GET /v1/responses/{id}/input_items, default order desc, keyset on the
+// tuple (seq, id). seq alone is not a total order: two input items can share
+// a seq (no unique index enforces otherwise), so ordering and the boundary
+// both fall back to id as a tiebreak, matching items_response_idx plus id.
+// after_id is accepted so this query can express a fully correct, exclusive,
+// never-drops-a-row boundary when both halves of the cursor are supplied.
+// InputItemPage (internal/store/store.go) carries only AfterSeq today, so
+// the Go call site always passes after_id = null past page one; with
+// after_id null this degrades to the previous seq-only exclusive boundary,
+// which still cannot disambiguate two rows sharing the boundary seq. Closing
+// that gap for real callers needs InputItemPage to carry the id half of the
+// cursor, which is a contract change outside the scope of this query.
 func (q *Queries) ListResponseInputItemsDesc(ctx context.Context, arg ListResponseInputItemsDescParams) ([]Item, error) {
 	rows, err := q.db.Query(ctx, listResponseInputItemsDesc,
 		arg.ResponseID,
 		arg.OwnerID,
 		arg.AfterSeq,
+		arg.AfterID,
 		arg.RowLimit,
 	)
 	if err != nil {

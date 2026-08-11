@@ -6,6 +6,7 @@ package sqlcgen
 
 import (
 	"context"
+	"encoding/json"
 )
 
 type Querier interface {
@@ -45,8 +46,14 @@ type Querier interface {
 	GetResponse(ctx context.Context, arg GetResponseParams) (Response, error)
 	InsertConversation(ctx context.Context, arg InsertConversationParams) (Conversation, error)
 	InsertItem(ctx context.Context, arg InsertItemParams) error
-	// Batch path for a finished turn: COPY into a partitioned table routes rows itself.
-	InsertItems(ctx context.Context, arg []InsertItemsParams) (int64, error)
+	// Batch path for a finished turn. A worker that appends output items and
+	// then dies before its status update gets rescheduled and replays the same
+	// batch; ON CONFLICT (id, created_at) DO NOTHING makes that a no-op instead
+	// of duplicated history. A turn is a handful of items, never thousands, so a
+	// multi-row insert costs nothing next to COPY and buys the conflict clause,
+	// which the COPY protocol cannot express. RETURNING reports exactly the rows
+	// that were actually written, so the caller can count metrics only for those.
+	InsertItems(ctx context.Context, batch json.RawMessage) ([]Item, error)
 	InsertPrefixBlob(ctx context.Context, arg InsertPrefixBlobParams) error
 	// conversation_id is optional. When supplied, the insert proceeds only if a
 	// conversation with that id exists for this owner: a foreign key alone would
@@ -62,7 +69,18 @@ type Querier interface {
 	// History rebuild for a whole chain in one round trip.
 	ListItemsForResponses(ctx context.Context, arg ListItemsForResponsesParams) ([]Item, error)
 	ListResponseInputItemsAsc(ctx context.Context, arg ListResponseInputItemsAscParams) ([]Item, error)
-	// GET /v1/responses/{id}/input_items, default order desc, keyset on seq.
+	// GET /v1/responses/{id}/input_items, default order desc, keyset on the
+	// tuple (seq, id). seq alone is not a total order: two input items can share
+	// a seq (no unique index enforces otherwise), so ordering and the boundary
+	// both fall back to id as a tiebreak, matching items_response_idx plus id.
+	// after_id is accepted so this query can express a fully correct, exclusive,
+	// never-drops-a-row boundary when both halves of the cursor are supplied.
+	// InputItemPage (internal/store/store.go) carries only AfterSeq today, so
+	// the Go call site always passes after_id = null past page one; with
+	// after_id null this degrades to the previous seq-only exclusive boundary,
+	// which still cannot disambiguate two rows sharing the boundary seq. Closing
+	// that gap for real callers needs InputItemPage to carry the id half of the
+	// cursor, which is a contract change outside the scope of this query.
 	ListResponseInputItemsDesc(ctx context.Context, arg ListResponseInputItemsDescParams) ([]Item, error)
 	ListResponseItems(ctx context.Context, arg ListResponseItemsParams) ([]Item, error)
 	// Oldest queued job, for the queue-wait metric.
