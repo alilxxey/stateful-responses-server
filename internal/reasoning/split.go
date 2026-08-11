@@ -52,6 +52,16 @@ const (
 	// closing marker as thinking. With this mode selected, the first
 	// closing marker closes the implicit block that began before the
 	// stream did; everything before it is thinking.
+	//
+	// Select this only when the template pre-seeds the opening marker
+	// UNCONDITIONALLY, on every request: a backend that toggles thinking
+	// per request (the same model answering with or without a think block
+	// depending on a request-time argument) has no marker at all in a
+	// non-thinking response, so this mode would then read the entire
+	// answer as reasoning and hand the caller an empty visible response;
+	// there is no per-request signal in a delta to detect that case from,
+	// so this is a deployment-level choice the operator must get right,
+	// not something this package can guard against.
 	ModeInlineThinkPreseeded = "inline_think_preseeded"
 )
 

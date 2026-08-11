@@ -194,12 +194,62 @@ func TestSplit_StrayClosingMarker(t *testing.T) {
 	})
 }
 
+// TestSplit_ModeInlineThinkPreseeded_MarkerFreeAnswerIsFiledEntirelyAsReasoning
+// PINS INTENDED BEHAVIOUR, IT IS NOT A BUG. Round 2 fixed this package's own
+// guessing at whether a stream is pre-seeded; it did not, and cannot, fix a
+// mismatch between what an operator configures and what a backend actually
+// does per request. On the backend this service targets, thinking is
+// toggled per request (the same model answering with or without a think
+// block depending on a request-time argument), while ModeInlineThinkPreseeded
+// is a deployment-level choice, fixed for every request regardless of that
+// argument. If the operator selects this mode for a backend whose thinking
+// is not unconditional, a plain, non-thinking response - which never emits
+// a marker at all - is filed wholesale as reasoning here, exactly as it is
+// below, and the caller sees an empty answer. There is no way to tell that
+// case apart from a genuinely truncated thought (round 2's CRITICAL A/B)
+// from content alone, so this package does not try; see
+// ModeInlineThinkPreseeded's doc comment for the operator-facing warning.
+// This test exists so a future change "fixing" this filing, without first
+// confirming the backend it targets pre-seeds unconditionally, has to
+// delete or rewrite a test that says explicitly why the behaviour is
+// correct as configured.
+func TestSplit_ModeInlineThinkPreseeded_MarkerFreeAnswerIsFiledEntirelyAsReasoning(t *testing.T) {
+	full := "a complete, ordinary answer that the model produced with no thinking at all, and so contains no marker whatsoever"
+
+	s := NewSplitter(ModeInlineThinkPreseeded)
+	var content, reasoning string
+	for _, c := range splitEveryN(full, 1) {
+		d := s.Split(c, "")
+		content += d.Content
+		reasoning += d.Reasoning
+	}
+	f := s.Flush()
+	content += f.Content
+	reasoning += f.Reasoning
+
+	if content != "" {
+		t.Fatalf("content = %q, want empty: a marker-free stream under this mode never exits its initial block", content)
+	}
+	if reasoning != full {
+		t.Fatalf("reasoning = %q, want the entire answer %q", reasoning, full)
+	}
+}
+
 // TestSplit_NestedOpeningMarker_TracksDepth is CRITICAL 1: the inside
 // branch used to close on the first closing marker it saw, so a nested
 // opening marker was never counted and its own closing marker prematurely
 // ended the outer block, leaking the rest of the thinking (and a literal
-// closing marker) into the visible answer. Run at one byte per chunk,
-// since that is the chunking the bug hides behind.
+// closing marker) into the visible answer.
+//
+// Both a one-byte-per-chunk run (the chunking the original bug hides
+// behind) and a whole-string, single-call run are exercised: one byte at a
+// time, the nested opening marker and the outer block's own closing marker
+// are never both present in the pending buffer at once, since each is
+// consumed the moment it completes, so that chunking alone cannot exercise
+// earliestMarker's tie-break between a same-buffer open and close. The
+// whole-string run puts both in the buffer simultaneously and is what
+// actually proves the tie-break picks the earlier one (the nested open)
+// rather than always preferring whichever marker it is.
 func TestSplit_NestedOpeningMarker_TracksDepth(t *testing.T) {
 	full := "<think>outer1 <think>inner1 </think>outer2 </think>answer text"
 	wantContent := "answer text"
@@ -207,25 +257,32 @@ func TestSplit_NestedOpeningMarker_TracksDepth(t *testing.T) {
 
 	for _, mode := range []string{ModeInlineThink, ModeAuto} {
 		t.Run(mode, func(t *testing.T) {
-			s := NewSplitter(mode)
-			var content, reasoning string
-			for _, c := range splitEveryN(full, 1) {
-				d := s.Split(c, "")
-				content += d.Content
-				reasoning += d.Reasoning
-			}
-			f := s.Flush()
-			content += f.Content
-			reasoning += f.Reasoning
+			for chunkName, chunks := range map[string][]string{
+				"one_byte": splitEveryN(full, 1),
+				"whole":    {full},
+			} {
+				t.Run(chunkName, func(t *testing.T) {
+					s := NewSplitter(mode)
+					var content, reasoning string
+					for _, c := range chunks {
+						d := s.Split(c, "")
+						content += d.Content
+						reasoning += d.Reasoning
+					}
+					f := s.Flush()
+					content += f.Content
+					reasoning += f.Reasoning
 
-			if strings.Contains(content, closeTag) || strings.Contains(content, openTag) {
-				t.Fatalf("content leaked a raw marker: %q", content)
-			}
-			if content != wantContent {
-				t.Fatalf("content = %q, want %q", content, wantContent)
-			}
-			if reasoning != wantReasoning {
-				t.Fatalf("reasoning = %q, want %q", reasoning, wantReasoning)
+					if strings.Contains(content, closeTag) || strings.Contains(content, openTag) {
+						t.Fatalf("content leaked a raw marker: %q", content)
+					}
+					if content != wantContent {
+						t.Fatalf("content = %q, want %q", content, wantContent)
+					}
+					if reasoning != wantReasoning {
+						t.Fatalf("reasoning = %q, want %q", reasoning, wantReasoning)
+					}
+				})
 			}
 		})
 	}
@@ -258,16 +315,28 @@ func TestSplit_ErrIsStickyAfterFlushWithRealContent(t *testing.T) {
 	if d != (Delta{}) {
 		t.Fatalf("Split after Flush with real content = %+v, want a zero Delta", d)
 	}
-	if s.Err() == nil {
+
+	// Two reads back to back, nothing run in between: this is what
+	// actually proves Err stays set. Reading it, calling Split again,
+	// then reading it a second time would only prove the setter fires
+	// again on the next call, not that the value persists on its own -
+	// a getter that clears its state on read would still pass that
+	// version of the check.
+	first := s.Err()
+	second := s.Err()
+	if first == nil {
 		t.Fatal("Err() = nil, want a sticky error after Split was called with real content post-Flush")
 	}
+	if second == nil {
+		t.Fatal("Err() returned nil on a second read with no intervening call: it must stay set, not clear on read")
+	}
 
+	// A further Split call is refused too, a separate claim from
+	// stickiness above, checked with its own call rather than folded into
+	// the two reads.
 	d2 := s.Split("more", "")
 	if d2 != (Delta{}) {
 		t.Fatalf("second post-Flush Split = %+v, want a zero Delta", d2)
-	}
-	if s.Err() == nil {
-		t.Fatal("Err() cleared itself, want it to stay sticky")
 	}
 }
 
@@ -401,19 +470,60 @@ func TestSplit_Auto_AcceptsBothShapesInOneStream_TagThenField(t *testing.T) {
 	}
 }
 
+// TestSplit_ExplicitInlineIgnoresField covers both explicit inline modes,
+// not just ModeInlineThink: ModeInlineThinkPreseeded shares Split's
+// case-label with ModeInlineThink (case ModeInlineThink,
+// ModeInlineThinkPreseeded:), so a mutation that drops
+// ModeInlineThinkPreseeded from that label falls through to the auto
+// branch, which folds the field into Reasoning instead of dropping it -
+// and a test that only ever constructs ModeInlineThink can never observe
+// that, since it never reaches the mutated line.
 func TestSplit_ExplicitInlineIgnoresField(t *testing.T) {
-	s := NewSplitter(ModeInlineThink)
-
-	d := s.Split("visible <think>hidden</think> more", "should-be-dropped")
-
-	if s.Mode() != ModeInlineThink {
-		t.Fatalf("Mode() = %q, want %q", s.Mode(), ModeInlineThink)
+	cases := []struct {
+		name          string
+		mode          string
+		content       string
+		field         string
+		wantContent   string
+		wantReasoning string
+	}{
+		{
+			name:          "plain_inline",
+			mode:          ModeInlineThink,
+			content:       "visible <think>hidden</think> more",
+			field:         "should-be-dropped",
+			wantContent:   "visible  more",
+			wantReasoning: "hidden",
+		},
+		{
+			// Preseeded starts already inside a block (see NewSplitter),
+			// so this content has no opening marker of its own - the
+			// shape a preseeded backend actually streams.
+			name:          "preseeded",
+			mode:          ModeInlineThinkPreseeded,
+			content:       "hidden</think> more",
+			field:         "should-be-dropped",
+			wantContent:   " more",
+			wantReasoning: "hidden",
+		},
 	}
-	if d.Reasoning != "hidden" {
-		t.Fatalf("Reasoning = %q, want %q (field text must be dropped)", d.Reasoning, "hidden")
-	}
-	if d.Content != "visible  more" {
-		t.Fatalf("Content = %q, want %q", d.Content, "visible  more")
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSplitter(tc.mode)
+
+			d := s.Split(tc.content, tc.field)
+
+			if s.Mode() != tc.mode {
+				t.Fatalf("Mode() = %q, want %q", s.Mode(), tc.mode)
+			}
+			if d.Reasoning != tc.wantReasoning {
+				t.Fatalf("Reasoning = %q, want %q (field text must be dropped)", d.Reasoning, tc.wantReasoning)
+			}
+			if d.Content != tc.wantContent {
+				t.Fatalf("Content = %q, want %q", d.Content, tc.wantContent)
+			}
+		})
 	}
 }
 
