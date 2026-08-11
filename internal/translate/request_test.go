@@ -270,6 +270,11 @@ func TestBuildChatRequestCopiesTemperatureTopPParallelToolCallsAndUserThrough(t 
 // field vanishing when false. TopP is left unset here on purpose, so the
 // same assertion also proves an actually-absent field is still correctly
 // omitted alongside three present zero values, not just in isolation.
+// TopP's own explicit-zero case is pinned separately below, by
+// TestBuildChatRequestZeroTopPSurvives: a single fixture cannot prove both
+// "this field survives when explicitly zero" and "this field is absent
+// when unset" for the same field at once, so covering all four parameters
+// in both directions takes two fixtures for TopP, not one.
 func TestBuildChatRequestZeroTemperatureFalseParallelToolCallsAndEmptyUserSurvive(t *testing.T) {
 	request := &ResponseRequest{
 		Temperature:       ptr(0.0),
@@ -283,6 +288,28 @@ func TestBuildChatRequestZeroTemperatureFalseParallelToolCallsAndEmptyUserSurviv
 	}
 
 	want := `{"model":"m","messages":[],"stream":false,"temperature":0,"parallel_tool_calls":false,"user":""}`
+	if got := mustMarshalChatRequest(t, req); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// TopP's explicit zero must survive exactly like the other three
+// parameters: a pointer to 0.0 is a real, explicit client choice, not the
+// same wire shape as never setting top_p at all. This is deliberately its
+// own fixture rather than folded into the temperature/parallel_tool_calls/
+// user test above, which leaves TopP nil on purpose to prove the absence
+// direction for that field; a value-typed field with omitempty (the same
+// eaten-zero bug guarded against for the other three) would have made
+// this test fail by dropping the top_p key entirely.
+func TestBuildChatRequestZeroTopPSurvives(t *testing.T) {
+	request := &ResponseRequest{TopP: ptr(0.0)}
+
+	req, err := BuildChatRequest(BuildOptions{Model: "m", Request: request})
+	if err != nil {
+		t.Fatalf("BuildChatRequest: unexpected error: %v", err)
+	}
+
+	want := `{"model":"m","messages":[],"stream":false,"top_p":0}`
 	if got := mustMarshalChatRequest(t, req); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
