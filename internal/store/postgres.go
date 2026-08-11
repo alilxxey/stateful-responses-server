@@ -1,0 +1,288 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
+)
+
+// PostgresOptions configures the pool. It is declared here rather than taken
+// from internal/config so the persistence layer is importable from a test with
+// nothing but a DSN.
+type PostgresOptions struct {
+	DSN              string
+	MaxConns         int
+	MinConns         int
+	StatementTimeout time.Duration
+}
+
+// Postgres is the pgx-backed implementation of Store.
+type Postgres struct {
+	pool      *pgxpool.Pool
+	q         *sqlcgen.Queries
+	closeOnce sync.Once
+}
+
+var _ Store = (*Postgres)(nil)
+
+// OpenPostgres builds the pool and confirms it is reachable before returning,
+// so a pod that cannot see the database fails at startup rather than on the
+// first request.
+func OpenPostgres(ctx context.Context, opts PostgresOptions) (*Postgres, error) {
+	cfg, err := pgxpool.ParseConfig(opts.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("store: parse dsn: %w", err)
+	}
+
+	if opts.MaxConns > 0 {
+		cfg.MaxConns = clampInt32(opts.MaxConns)
+	}
+	if opts.MinConns > 0 {
+		cfg.MinConns = clampInt32(opts.MinConns)
+	}
+	if opts.StatementTimeout > 0 {
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(opts.StatementTimeout.Milliseconds(), 10)
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("store: open pool: %w", err)
+	}
+
+	p := &Postgres{pool: pool, q: sqlcgen.New(pool)}
+	if err := p.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("store: ping: %w", err)
+	}
+	return p, nil
+}
+
+// Pool exposes the underlying connection pool to callers that must bypass the
+// Store interface, such as the real-Postgres test harness.
+func (p *Postgres) Pool() *pgxpool.Pool { return p.pool }
+
+func (p *Postgres) Ping(ctx context.Context) error {
+	return p.pool.Ping(ctx)
+}
+
+// Close releases pooled connections. It runs through closeOnce because both a
+// deliberate shutdown path and test cleanup may call it on the same handle.
+func (p *Postgres) Close() {
+	p.closeOnce.Do(func() {
+		p.pool.Close()
+	})
+}
+
+// PublishPoolStats reads a snapshot of the pool and feeds it to the gauges. It
+// is pull-based and cheap, meant to be called on every metrics scrape.
+func (p *Postgres) PublishPoolStats() {
+	stat := p.pool.Stat()
+	obs.ObservePoolStats(stat.AcquiredConns(), stat.IdleConns(), stat.TotalConns(), stat.MaxConns())
+}
+
+// observe records one logical operation and maps pgx.ErrNoRows onto
+// ErrNotFound. The two are the same fact: the row is not visible to this owner.
+func observe(operation string, start time.Time, err error) error {
+	obs.ObserveDBQuery(operation, time.Since(start))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// affected turns "matched no row for this owner" into ErrNotFound rather than
+// reporting success on zero rows.
+func affected(operation string, start time.Time, rows int64, err error) error {
+	if err := observe(operation, start, err); err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// defaultObject normalizes a possibly-absent jsonb column to an empty object.
+// Only metadata carries this treatment: its NOT NULL DEFAULT '{}' column means
+// a nil value here is a defensive fallback, never a meaningful "unset" signal
+// the way a nil usage or error is.
+func defaultObject(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage("{}")
+	}
+	return raw
+}
+
+// clampInt32 bounds a config or request value to what pgxpool and the wire
+// protocol can carry, so a value larger than int32 caps rather than wraps
+// negative.
+func clampInt32(n int) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if n < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(n)
+}
+
+// timePtr turns the zero time into nil, so a NewResponse.CreatedAt the caller
+// never set reaches the query as sqlc.narg and the database clock supplies
+// created_at instead of a Go zero value.
+func timePtr(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func responseFromRow(r sqlcgen.Response) Response {
+	return Response{
+		ID:                 r.ID,
+		OwnerID:            r.OwnerID,
+		ConversationID:     r.ConversationID,
+		PreviousResponseID: r.PreviousResponseID,
+		Model:              r.Model,
+		Status:             Status(r.Status),
+		Background:         r.Background,
+		Usage:              r.Usage,
+		Error:              r.Error,
+		IncompleteDetails:  r.IncompleteDetails,
+		Metadata:           defaultObject(r.Metadata),
+		ToolsRaw:           r.ToolsRaw,
+		RequestRaw:         r.RequestRaw,
+		CreatedAt:          r.CreatedAt,
+		CompletedAt:        r.CompletedAt,
+	}
+}
+
+func (p *Postgres) CreateResponse(ctx context.Context, in NewResponse) (Response, error) {
+	start := time.Now()
+	row, err := p.q.InsertResponse(ctx, sqlcgen.InsertResponseParams{
+		ID:                 in.ID,
+		OwnerID:            in.OwnerID,
+		ConversationID:     in.ConversationID,
+		PreviousResponseID: in.PreviousResponseID,
+		Model:              in.Model,
+		Status:             string(in.Status),
+		Background:         in.Background,
+		Metadata:           in.Metadata,
+		ToolsRaw:           in.ToolsRaw,
+		RequestRaw:         in.RequestRaw,
+		CreatedAt:          timePtr(in.CreatedAt),
+	})
+	if err := observe("create_response", start, err); err != nil {
+		return Response{}, err
+	}
+	return responseFromRow(row), nil
+}
+
+func (p *Postgres) GetResponse(ctx context.Context, ownerID, id string) (Response, error) {
+	start := time.Now()
+	row, err := p.q.GetResponse(ctx, sqlcgen.GetResponseParams{ID: id, OwnerID: ownerID})
+	if err := observe("get_response", start, err); err != nil {
+		return Response{}, err
+	}
+	return responseFromRow(row), nil
+}
+
+func (p *Postgres) SetResponseStatus(ctx context.Context, ownerID, id string, upd StatusUpdate) error {
+	start := time.Now()
+	rows, err := p.q.UpdateResponseStatus(ctx, sqlcgen.UpdateResponseStatusParams{
+		Status:            string(upd.Status),
+		Error:             upd.Error,
+		IncompleteDetails: upd.IncompleteDetails,
+		CompletedAt:       upd.CompletedAt,
+		ID:                id,
+		OwnerID:           ownerID,
+	})
+	return affected("set_response_status", start, rows, err)
+}
+
+func (p *Postgres) SetResponseUsage(ctx context.Context, ownerID, id string, usage json.RawMessage) error {
+	start := time.Now()
+	rows, err := p.q.UpdateResponseUsage(ctx, sqlcgen.UpdateResponseUsageParams{
+		Usage:   usage,
+		ID:      id,
+		OwnerID: ownerID,
+	})
+	return affected("set_response_usage", start, rows, err)
+}
+
+func (p *Postgres) CancelResponse(ctx context.Context, ownerID, id string) error {
+	start := time.Now()
+	rows, err := p.q.CancelResponse(ctx, sqlcgen.CancelResponseParams{ID: id, OwnerID: ownerID})
+	return affected("cancel_response", start, rows, err)
+}
+
+func (p *Postgres) DeleteResponse(ctx context.Context, ownerID, id string) error {
+	start := time.Now()
+	rows, err := p.q.DeleteResponse(ctx, sqlcgen.DeleteResponseParams{ID: id, OwnerID: ownerID})
+	return affected("delete_response", start, rows, err)
+}
+
+// WalkResponseChain follows previous_response_id upward, owner-filtered at
+// every hop. The query already orders by depth ascending, so the head (depth 1,
+// the response the caller asked for) comes first and the root comes last; the
+// caller reverses this slice to replay history oldest first.
+func (p *Postgres) WalkResponseChain(ctx context.Context, ownerID, id string, maxDepth int) ([]ChainEntry, error) {
+	if maxDepth <= 0 {
+		return nil, fmt.Errorf("store: max depth must be positive, got %d", maxDepth)
+	}
+
+	start := time.Now()
+	rows, err := p.q.WalkResponseChain(ctx, sqlcgen.WalkResponseChainParams{
+		ResponseID: id,
+		OwnerID:    ownerID,
+		MaxDepth:   clampInt32(maxDepth),
+	})
+	if err := observe("walk_response_chain", start, err); err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+
+	out := make([]ChainEntry, len(rows))
+	for i, r := range rows {
+		out[i] = ChainEntry{
+			ID:                 r.ID,
+			OwnerID:            r.OwnerID,
+			ConversationID:     r.ConversationID,
+			PreviousResponseID: r.PreviousResponseID,
+			Model:              r.Model,
+			Status:             Status(r.Status),
+			CreatedAt:          r.CreatedAt,
+			Depth:              int(r.Depth),
+		}
+	}
+	return out, nil
+}
+
+func (p *Postgres) FailStaleResponses(ctx context.Context, olderThan time.Duration, cause json.RawMessage) ([]StaleResponse, error) {
+	start := time.Now()
+	rows, err := p.q.FailStaleResponses(ctx, sqlcgen.FailStaleResponsesParams{
+		Error:             cause,
+		StaleAfterSeconds: olderThan.Seconds(),
+	})
+	if err := observe("fail_stale_responses", start, err); err != nil {
+		return nil, err
+	}
+
+	out := make([]StaleResponse, len(rows))
+	for i, r := range rows {
+		out[i] = StaleResponse{ID: r.ID, OwnerID: r.OwnerID, CreatedAt: r.CreatedAt}
+	}
+	return out, nil
+}
