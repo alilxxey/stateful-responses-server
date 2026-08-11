@@ -121,19 +121,21 @@ type messageState struct {
 // Ingest reads one chunk. For each choice, in order: a non-empty (and only
 // non-empty; see EMPTY DELTAS below) FinishReason is recorded, replacing
 // whatever was recorded before. Then, if the choice carries a delta,
-// delta.Content plus whichever of ReasoningContent/Reasoning is non-nil
-// (ReasoningContent wins if a malformed chunk somehow sets both; this is an
-// arbitrary but deterministic tie-break, not a modelled upstream shape) are
-// fed through the one reasoningsplit.Splitter this Accumulator owns for its
-// entire life. The resulting Delta.Reasoning, if non-empty, is routed to
-// reasoningDelta; the resulting Delta.Content, if non-empty, is routed to
-// textDelta afterward, in that order, both within the SAME Ingest call when
-// the splitter's own scan produced both from one call (see TWO MARKERS IN
-// ONE BUFFER below for what that ordering can and cannot preserve). Usage is
-// recorded from any chunk carrying a non-nil Usage, replacing whatever was
-// recorded before; a chunk's own choices are independent of whether it also
-// carries usage, so a trailing usage-only chunk with no choices at all is
-// exactly as well formed as one with both.
+// delta.Content plus whichever of ReasoningContent/Reasoning is non-empty
+// (ReasoningContent wins only when BOTH are non-empty; either one alone is
+// used regardless of which field it came from — see EMPTY DELTAS for why a
+// merely-non-nil-but-empty field must never mask a real one) are fed
+// through the one reasoningsplit.Splitter this Accumulator owns for its
+// entire life. The resulting Delta.Reasoning and Delta.Content, whichever
+// are non-empty, are routed to reasoningDelta/textDelta in the order ROUTING
+// ORDER below specifies — NOT always reasoning first — when the splitter's
+// own scan produced both from one call. Usage is recorded from any chunk
+// carrying a non-nil Usage, replacing whatever was recorded before; a
+// chunk's own choices are independent of whether it also carries usage, so
+// a trailing usage-only chunk with no choices at all is exactly as well
+// formed as one with both, and a trailing chunk that carries NEITHER usage
+// nor choices must leave a prior real Usage() untouched, never reset it to
+// nothing.
 //
 // reasoningDelta(text), text always non-empty, closes whatever is open that
 // is not already a reasoning item (closeOpenExcept), then, only if nothing
@@ -148,15 +150,22 @@ type messageState struct {
 // once per open/close cycle, never once per fragment.
 //
 // OPENING A REASONING ITEM emits exactly two events, in order:
-// output_item.added carrying the freshly minted item with an EMPTY summary
-// paragraph and an EMPTY content fragment (status in_progress), then
-// reasoning_summary_part.added carrying an empty summary_text part. There is
-// no analogous "part added" event for the reasoning_text family: it has no
-// part layer of its own (see types_events.go), so it starts producing delta
+// output_item.added carrying the freshly minted item with a genuinely EMPTY
+// summary array (zero elements, not one empty element — the real API sends
+// the same, adding the paragraph only via the next event, and this file's
+// own item must not claim to already have one before that event fires) and
+// one EMPTY content fragment (status in_progress), then
+// reasoning_summary_part.added carrying an empty summary_text part; only
+// after building that added event does the item's own summary array grow to
+// hold the part it just announced (see newReasoningItem and openReasoning).
+// There is no analogous "part added" event for the reasoning_text family: it
+// has no part layer of its own (see types_events.go), so its one content
+// fragment is pre-filled from the start, and it starts producing delta
 // events directly once the item and the summary part are open.
 //
-// textDelta(content), content possibly empty (see REFUSAL below for why the
-// signature still has to run even then), mirrors reasoningDelta exactly:
+// textDelta(content) mirrors reasoningDelta, with one difference: an empty
+// content is a complete no-op (see EMPTY DELTAS), never reached by Ingest
+// today since Ingest only calls it when content is non-empty. Otherwise it
 // closes whatever is open that is not already a message, opens a fresh
 // msg_ item if nothing is now open (two events: output_item.added carrying
 // an item with one EMPTY output_text content part, then content_part.added
@@ -210,27 +219,88 @@ type messageState struct {
 // no public path that reaches it — this is a real gap between what this
 // file's brief describes and what ChatDelta models today, called out here
 // and in the task report rather than silently worked around by inventing an
-// unrequested field on a previous task's type.
+// unrequested field on a previous task's type. The refusal part itself is
+// appended with no content_part.added/done events of its own — it only ever
+// shows up embedded in the item snapshot output_item.done carries (see
+// closeMessage) — which is consistent with there being no refusal event
+// family declared in types_events.go at all, but is still owed work: a
+// client that streams a refusal token by token, rather than receiving it
+// only once the item closes, needs a delta event family this half does not
+// have and does not invent.
+//
+// Whoever wires a real refusal field into ChatDelta must NOT simply pass it
+// to textDelta's content parameter: textDelta's empty-content check (see
+// EMPTY DELTAS) makes a refusal-only fragment (content empty, refusal
+// non-empty) a complete no-op through that path, silently dropping the
+// refusal instead of opening a message item to hold it. That case needs its
+// own explicit call into whatever ensures a message is open, not a reuse of
+// textDelta's existing contract as-is.
 //
 // # EMPTY DELTAS AND CHUNKS THAT FIT NO RULE
 //
 // A chunk with no choices contributes nothing but its own Usage, if any: no
-// events, no error. A choice with a nil Delta (the synchronous
-// ChatChoice.Message shape) contributes only its FinishReason, if set: this
-// file drives item output from Delta alone, deliberately — see the
-// Accumulator's own doc note that this is a streaming accumulator, not a
-// dual-mode one, even though ChatChoice's shape happens to allow either. A
-// choice whose FinishReason pointer is non-nil but dereferences to the
-// empty string is treated as not having reported one: a malformed follow-up
-// chunk carrying that must not overwrite an already-recorded real reason. A
-// Delta whose Content and reasoning field are both empty is fed to Split
+// events, no error. A chunk whose Usage is nil leaves a.usage exactly as it
+// was — the guard is `if chunk.Usage != nil`, never an unconditional
+// assignment — specifically so a trailing content chunk arriving after the
+// real usage-bearing chunk cannot zero out token counts that already
+// arrived; this is pinned by a dedicated test, not left to be caught only by
+// the usage tests that happen never to send a second, usage-less chunk
+// afterward. A choice with a nil Delta (the synchronous ChatChoice.Message
+// shape) contributes only its FinishReason, if set: this file drives item
+// output from Delta alone, deliberately — see the Accumulator's own doc note
+// that this is a streaming accumulator, not a dual-mode one, even though
+// ChatChoice's shape happens to allow either. A choice whose FinishReason
+// pointer is non-nil but dereferences to the empty string is treated as not
+// having reported one: a malformed follow-up chunk carrying that must not
+// overwrite an already-recorded real reason.
+//
+// The field selection between ReasoningContent and Reasoning is BY VALUE,
+// not by nilness: a non-nil pointer to an empty string must never be chosen
+// over a non-nil pointer to a real one, in either field, or a chunk shaped
+// like ReasoningContent: ptr(""), Reasoning: ptr("real thinking") would
+// silently discard "real thinking" and produce zero reasoning events — this
+// is exactly the invisible-thinking failure class this whole component
+// exists to prevent, so it is guarded explicitly (see Ingest's field
+// selection) and pinned by a dedicated test, not left to the emptiness of
+// BOTH fields being the only case anything happened to test.
+//
+// A Delta whose Content and reasoning field are both empty is fed to Split
 // exactly like any other (Split defines this as a no-op that returns the
 // zero Delta, both in general and specifically for the trailing chunk shape
 // that carries only usage after finish_reason already arrived) rather than
 // special-cased here, which is what keeps this file from needing its own
-// second opinion about what an empty delta means. A Delta carrying
-// ToolCalls is not inspected at all by this half: routing those belongs to
-// the paired addition that also supplies closeCall.
+// second opinion about what an empty delta means. textDelta itself also
+// treats an empty content as a complete no-op, checked before any
+// close/open decision (see textDelta and REFUSAL): this is what keeps an
+// empty call from ever padding a turn with a synthetic item, regardless of
+// what calls it or when. A Delta carrying ToolCalls is not inspected at all
+// by this half: routing those belongs to the paired addition that also
+// supplies closeCall.
+//
+// # ROUTING ORDER
+//
+// When a single Split call yields BOTH a non-empty Delta.Content and a
+// non-empty Delta.Reasoning — which a coarsely chunked inline-marker stream
+// does routinely, any time one delivered fragment spans a marker, not just
+// in the pathological ONE BUFFER case below — the two spans are routed in
+// whichever order preserves whatever item was ALREADY open when this chunk
+// arrived, read once, before either routing call: if a reasoning item was
+// already open, reasoning is routed first (it is that item's own
+// continuation, and must close it before content can open anything new);
+// otherwise — nothing open, or a message already open — content is routed
+// first. This is not an arbitrary default: a message that was already
+// accumulating text did so because the model wrote that text before
+// whatever comes next in this same chunk, so its continuation must be
+// appended, and the item it belongs to must close, before a new reasoning
+// item can open and claim a lower position in the output than text that
+// chronologically preceded it. Getting this backwards renders a thinking
+// block ABOVE text the model wrote before it and, across the two message
+// items that straddle it, fuses their content together with nothing that
+// looks wrong in either single call's own event sequence — the defect is
+// only visible by comparing item ORDER against the source text, which is
+// exactly the kind of thing only a dedicated test catches (see
+// accumulator_test.go's ROUTING ORDER tests, and TWO MARKERS IN ONE BUFFER
+// below for the narrower case this rule does not, and cannot, fully repair).
 //
 // # TWO MARKERS IN ONE BUFFER
 //
@@ -238,21 +308,40 @@ type messageState struct {
 // within ONE Split call into that call's single Delta.Content /
 // Delta.Reasoning string, with no separator and no record of how many times
 // they alternated inside that one call (see internal/reasoning; this file
-// must not, and does not, re-derive or second-guess that). A chunk shaped
-// like "before<think>A</think>after" arriving as ONE upstream chunk
-// therefore produces ONE Delta{Content: "beforeafter", Reasoning: "A"} —
-// the true split point between "before" and "after" is not recoverable
-// once the splitter has collapsed them, because the splitter's own contract
-// does not preserve it past a single call. Two reasoning spans in one
-// buffer, "<think>A</think>x<think>B</think>", collapse the same way into
-// Reasoning: "AB" with one interleaved message in between rather than the
-// two-reasoning-items-and-a-message shape a byte-by-byte delivery of the
-// identical text would produce. This is a genuine, load-bearing property of
-// a leaf package this file must not modify, not a defect in this file: a
-// real upstream never delivers a whole multi-paragraph turn with embedded
-// markers in a single JSON chunk, so it does not arise in practice, but a
-// test in accumulator_test.go pins the collapsed shape explicitly so it is
-// documented behaviour rather than a surprise.
+// must not, and does not, re-derive or second-guess that). This has two
+// shapes, and only one of them is actually lossy:
+//
+//   - ONE marker pair in the buffer, e.g. "before<think>A</think>after":
+//     Delta{Content: "beforeafter", Reasoning: "A"}. The boundary between
+//     "before" and "after" is genuinely lost — nothing downstream can tell
+//     them apart once the splitter has merged them — but WHICH SPAN STARTED
+//     FIRST is not lost: "before" is unambiguously the text the model wrote
+//     before it started thinking, so ROUTING ORDER above still places the
+//     resulting message item ahead of the resulting reasoning item. The
+//     "after" portion is stuck inside that same, now-completed message item
+//     rather than a later one — reasoning has already closed the message by
+//     the time it opens, so nothing arriving after "A" can reopen it — which
+//     is the residual, unavoidable cost of the merge, not an ordering bug.
+//   - TWO OR MORE marker pairs in the buffer, e.g.
+//     "<think>A</think>x<think>B</think>": Delta{Content: "x",
+//     Reasoning: "AB"}, collapsing what a byte-by-byte delivery of the
+//     identical text would render as three items (reasoning, message,
+//     reasoning) into two. This case genuinely has no principled ordering
+//     answer available from inside this file: unlike the one-marker case,
+//     there is no leading content to anchor "this span started first" to
+//     when the buffer opens directly on a marker, and this file has no
+//     access to the splitter's internal depth to derive one. ROUTING
+//     ORDER's existing "nothing open → content first" default is applied
+//     here too, consistently, for lack of a better one, and is pinned as a
+//     documented default rather than presented as a considered answer.
+//
+// Both shapes require a delivered fragment to straddle a marker, which grows
+// less likely as delivered fragments grow larger, but a real upstream can
+// and does deliver arbitrarily large fragments in one chunk under load or
+// under a buffering proxy — this is not a theoretical edge dismissed as "does
+// not arise in practice"; accumulator_test.go's chunking-invariance tests
+// exercise a chunking that deliberately cuts inside spans, not just at
+// marker or byte boundaries, for exactly this reason.
 //
 // # Ordering and indices this file guarantees
 //
@@ -277,6 +366,48 @@ type messageState struct {
 // mid-thought — is a normal, complete result on its own terms: Items() must
 // never pad it with a synthetic empty message item to make it look like a
 // turn that also answered.
+//
+// # CLOSING THE STREAM (an obligation owed to the paired addition, NOT
+// fulfilled by anything in this file)
+//
+// Ingest never calls splitter.Flush, and nothing in this file closes an
+// item that is still open when the stream truly ends. Both are real,
+// present gaps, not future niceties, and this section exists so the paired
+// addition that supplies closeCall cannot land without also closing them:
+//
+//   - Held-back bytes. reasoningsplit.Splitter can hold back up to
+//     len(marker)-1 bytes between calls, waiting to see whether they
+//     complete a marker (see that package's own doc comments). Nothing
+//     drains that buffer except Flush. A stream that ends mid-marker — the
+//     last chunk's tail bytes still sitting in the splitter when the
+//     upstream connection closes — loses those bytes silently today: they
+//     are simply never asked for. Ingest itself cannot fix this: it runs
+//     once per chunk and has no way to know a given chunk is the LAST one,
+//     and calling Flush before that would end the splitter's lifecycle
+//     early and make every subsequent Split call an error (see
+//     reasoningsplit.Splitter's own single-use contract). The paired
+//     addition MUST call splitter.Flush() itself, exactly once, strictly
+//     after the true last chunk, and route its returned Delta through
+//     reasoningDelta/textDelta exactly like any other fragment, including
+//     ROUTING ORDER's rule for when Flush's Delta carries both spans.
+//   - An item left open forever. If the stream ends while a.open is
+//     openReasoning or openMessage (openCall, once it exists), nothing in
+//     THIS file ever closes it: Items() keeps reporting it in_progress
+//     indefinitely, correct for as long as the stream is still live and
+//     wrong the instant it is not. The paired addition must close whatever
+//     is left open when the stream ends, and it can reuse
+//     closeReasoning/closeMessage exactly as they are: both already take an
+//     explicit status argument for this. The status is NOT always
+//     ItemStatusCompleted — the brief's own contract states that a stream
+//     ending because the output cap was hit mid-thought is a normal
+//     outcome, not an error, and ItemStatusIncomplete exists precisely to
+//     represent that. FinishReason() == FinishLength is the signal: when
+//     the recorded finish reason is FinishLength, whatever item is still
+//     open when the stream ends must close with ItemStatusIncomplete, not
+//     ItemStatusCompleted; every other case (FinishStop, FinishToolCalls,
+//     FinishContentFilter, or the stream simply disconnecting with no
+//     finish reason at all) closes it with ItemStatusCompleted, the same
+//     status every mid-stream transition in this file already uses.
 type Accumulator struct {
 	opts     AccumulatorOptions
 	splitter *reasoningsplit.Splitter
@@ -332,22 +463,38 @@ func (a *Accumulator) Ingest(chunk *ChatChunk) ([]Event, error) {
 
 		field := ""
 		switch {
-		case choice.Delta.ReasoningContent != nil:
+		case choice.Delta.ReasoningContent != nil && *choice.Delta.ReasoningContent != "":
 			field = *choice.Delta.ReasoningContent
 		case choice.Delta.Reasoning != nil:
 			field = *choice.Delta.Reasoning
 		}
+
+		// wasReasoning is read BEFORE either routing call below touches
+		// a.open: it is what decides ROUTING ORDER when a single Split call
+		// yields both spans (see that doc section). Reading it after even
+		// one of the two calls below would already reflect that call's own
+		// close/open, not the state this chunk actually arrived in.
+		wasReasoning := a.open == openReasoning
 
 		split := a.splitter.Split(choice.Delta.Content, field)
 		if err := a.splitter.Err(); err != nil {
 			return events, err
 		}
 
-		if split.Reasoning != "" {
-			events = a.reasoningDelta(events, split.Reasoning)
-		}
-		if split.Content != "" {
-			events = a.textDelta(events, split.Content)
+		if wasReasoning {
+			if split.Reasoning != "" {
+				events = a.reasoningDelta(events, split.Reasoning)
+			}
+			if split.Content != "" {
+				events = a.textDelta(events, split.Content)
+			}
+		} else {
+			if split.Content != "" {
+				events = a.textDelta(events, split.Content)
+			}
+			if split.Reasoning != "" {
+				events = a.reasoningDelta(events, split.Reasoning)
+			}
 		}
 	}
 
@@ -390,11 +537,17 @@ func (a *Accumulator) closeOpenExcept(events []Event, keep openKind) []Event {
 	switch a.open {
 	case openReasoning:
 		if keep != openReasoning {
-			events = a.closeReasoning(events)
+			// Always ItemStatusCompleted here: every call site that reaches
+			// this is a live transition mid-stream (something else arrived
+			// to take over), never the stream ending, so the item being
+			// closed always genuinely finished being what it was. See the
+			// CLOSING THE STREAM section for the other case, which is not
+			// this file's to reach.
+			events = a.closeReasoning(events, ItemStatusCompleted)
 		}
 	case openMessage:
 		if keep != openMessage {
-			events = a.closeMessage(events)
+			events = a.closeMessage(events, ItemStatusCompleted)
 		}
 	case openCall:
 		if keep != openCall {
@@ -442,19 +595,33 @@ func (a *Accumulator) openReasoning(events []Event) []Event {
 	a.open = openReasoning
 	a.reasoning = &reasoningState{outputIndex: idx, item: a.items[idx].Reasoning}
 
-	return append(events,
+	events = append(events,
 		Event{Type: EventOutputItemAdded, Payload: OutputItemPayload{OutputIndex: idx, Item: snapshotItem(a.items[idx])}},
 		Event{Type: EventReasoningSummaryPartAdded, Payload: ReasoningSummaryPartPayload{
 			ItemID: id, OutputIndex: idx, SummaryIndex: 0, Part: SummaryPart{Type: PartTypeSummaryText, Text: ""},
 		}},
 	)
+
+	// The item's own summary array only grows to hold this part now, AFTER
+	// the added event above was already built from newReasoningItem's empty
+	// array: see that function's doc comment for why the two events differ
+	// in when they populate their respective arrays.
+	a.reasoning.item.Summary = append(a.reasoning.item.Summary, SummaryPart{Type: PartTypeSummaryText, Text: ""})
+	return events
 }
 
-// closeReasoning finalises and closes the open reasoning item. Callers must
-// only call this while a.open == openReasoning.
-func (a *Accumulator) closeReasoning(events []Event) []Event {
+// closeReasoning finalises and closes the open reasoning item with the
+// given status. Callers must only call this while a.open == openReasoning.
+// status is a parameter, not a hardcoded ItemStatusCompleted, specifically
+// so the paired addition that ends the stream can reuse this exact method
+// to close an item left open when the output cap was hit, passing
+// ItemStatusIncomplete instead — see the doc comment's CLOSING THE STREAM
+// section. Every call site inside THIS file always passes
+// ItemStatusCompleted, since every one of them is a live mid-stream
+// transition, never the stream ending.
+func (a *Accumulator) closeReasoning(events []Event, status string) []Event {
 	st := a.reasoning
-	st.item.Status = ItemStatusCompleted
+	st.item.Status = status
 	summary := st.summary.String()
 	text := st.text.String()
 
@@ -476,22 +643,27 @@ func (a *Accumulator) closeReasoning(events []Event) []Event {
 	return events
 }
 
-// textDelta routes one already-split fragment of visible content. content
-// may be empty on a call driven purely by a refusal fragment (see the
-// Accumulator doc comment's REFUSAL section) — Ingest as written today never
-// makes such a call, since nothing feeds it a refusal fragment, but the
-// method's own contract does not depend on content being non-empty: it only
-// skips emitting output_text.delta when there is nothing new to report.
+// textDelta routes one already-split fragment of visible content. An empty
+// content is a complete no-op — it neither closes whatever was open nor
+// opens a message of its own — checked FIRST, before any close/open
+// decision, so this method cannot be talked into padding a turn with an
+// empty message item no matter what calls it later: Ingest today only ever
+// calls this with a non-empty content, but that guarantee living in the
+// CALLER rather than the callee is exactly the shape that broke once before
+// in this file's own no-padding rule (see the doc comment's REFUSAL
+// section for why a future refusal-only call must not reuse this path
+// as-is).
 func (a *Accumulator) textDelta(events []Event, content string) []Event {
+	if content == "" {
+		return events
+	}
+
 	events = a.closeOpenExcept(events, openMessage)
 	if a.open != openMessage {
 		events = a.openMessage(events)
 	}
 
 	st := a.message
-	if content == "" {
-		return events
-	}
 	st.content.WriteString(content)
 	st.item.Content[0].Text = st.content.String()
 
@@ -517,18 +689,20 @@ func (a *Accumulator) openMessage(events []Event) []Event {
 	)
 }
 
-// closeMessage finalises and closes the open message item, appending a
-// refusal content part first when refusal text arrived (see the
-// Accumulator doc comment's REFUSAL section). Callers must only call this
-// while a.open == openMessage.
-func (a *Accumulator) closeMessage(events []Event) []Event {
+// closeMessage finalises and closes the open message item with the given
+// status, appending a refusal content part first when refusal text arrived
+// (see the Accumulator doc comment's REFUSAL section). Callers must only
+// call this while a.open == openMessage. status exists for the same reason
+// closeReasoning's does: see that method's doc comment and the CLOSING THE
+// STREAM section.
+func (a *Accumulator) closeMessage(events []Event, status string) []Event {
 	st := a.message
 	text := st.content.String()
 	st.item.Content[0].Text = text
 	if refusal := st.refusal.String(); refusal != "" {
 		st.item.Content = append(st.item.Content, ContentPart{Type: PartTypeRefusal, Refusal: refusal})
 	}
-	st.item.Status = ItemStatusCompleted
+	st.item.Status = status
 	part := st.item.Content[0]
 
 	events = append(events,
@@ -547,9 +721,18 @@ func (a *Accumulator) closeMessage(events []Event) []Event {
 }
 
 // newReasoningItem builds the item openReasoning stores at open time: an
-// in-progress reasoning item with exactly one empty summary paragraph and
-// one empty content fragment, the shape both event families' "added"
-// payloads are built from before any fragment has been written.
+// in-progress reasoning item with a genuinely EMPTY summary array and one
+// pre-filled empty content fragment. The two are deliberately shaped
+// differently, matching the two families' different event contracts: a
+// summary paragraph is announced by its own event
+// (reasoning_summary_part.added), so the item must not already show one
+// before that event fires — openReasoning grows this array itself, right
+// after building the output_item.added snapshot from this empty state, so
+// the "added" event and the item's own array agree with each other about
+// when the part started existing. The reasoning_text family has no
+// announcing event of its own (see the Transitions section), so its one
+// content fragment is pre-filled here instead, the same shape a message
+// item's output_text part gets from content_part.added.
 func newReasoningItem(id string) Item {
 	return Item{
 		Type: ItemTypeReasoning,
@@ -557,7 +740,7 @@ func newReasoningItem(id string) Item {
 			Type:    ItemTypeReasoning,
 			ID:      id,
 			Status:  ItemStatusInProgress,
-			Summary: []SummaryPart{{Type: PartTypeSummaryText, Text: ""}},
+			Summary: []SummaryPart{},
 			Content: []ReasoningText{{Type: PartTypeReasoningText, Text: ""}},
 		},
 	}
@@ -566,7 +749,14 @@ func newReasoningItem(id string) Item {
 // newMessageItem builds the item openMessage stores at open time: an
 // in-progress assistant message with exactly one empty output_text content
 // part, the shape content_part.added's payload is built from before any
-// fragment has been written.
+// fragment has been written. This MUST stay NewOutputText("") rather than a
+// raw ContentPart{Type: PartTypeOutputText, ...} literal: NewOutputText is
+// the only thing that sets Annotations to a non-nil empty slice, and
+// ContentPart's own MarshalJSON papering over a nil Annotations with []
+// hides a nil from the wire but not from a Go caller that reads
+// item.Message.Content[0].Annotations before anything marshals it — see
+// content_part.added and openMessage below, both of which rely on this
+// same guarantee for the identical reason.
 func newMessageItem(id string) Item {
 	return Item{
 		Type: ItemTypeMessage,

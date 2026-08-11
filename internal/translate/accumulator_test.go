@@ -129,7 +129,7 @@ func TestReasoningContentDeltaEmitsBothFamiliesInNestingOrder(t *testing.T) {
 
 	id := "rs_00000000000000000000000001"
 	assertEvents(t, events, []wantEvent{
-		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"reasoning","id":"` + id + `","summary":[{"type":"summary_text","text":""}],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"reasoning","id":"` + id + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
 		{EventReasoningSummaryPartAdded, `{"item_id":"` + id + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
 		{EventReasoningSummaryTextDelta, `{"item_id":"` + id + `","output_index":0,"summary_index":0,"delta":"Because X."}`},
 		{EventReasoningTextDelta, `{"item_id":"` + id + `","output_index":0,"content_index":0,"delta":"Because X."}`},
@@ -293,20 +293,99 @@ func TestTextContinuesWithoutReopening(t *testing.T) {
 
 // --- interleaving assigns ascending, dense output indices ---
 
+// payloadOutputIndex reads the OutputIndex field carried by every payload
+// type this file ever emits, for asserting it directly rather than only
+// inferring it from Items()'s final slice position. This distinction
+// matters: Items() is built from a.items, which openReasoning/openMessage
+// always append to with len(a.items) regardless of what output_index value
+// their own EVENT payloads happen to carry — a mutation that hardcodes or
+// miscomputes only the EVENT's own output_index (leaving the append correct)
+// would still leave Items() looking perfectly ordered while every client
+// reading the actual wire events slots the item at the wrong position, and
+// a client that keys its local item list by output_index (both major SDKs
+// do) would have the second item overwrite the first outright.
+func payloadOutputIndex(t *testing.T, payload any) int {
+	t.Helper()
+	switch p := payload.(type) {
+	case OutputItemPayload:
+		return p.OutputIndex
+	case ContentPartPayload:
+		return p.OutputIndex
+	case OutputTextDeltaPayload:
+		return p.OutputIndex
+	case OutputTextDonePayload:
+		return p.OutputIndex
+	case ReasoningSummaryPartPayload:
+		return p.OutputIndex
+	case ReasoningSummaryTextDeltaPayload:
+		return p.OutputIndex
+	case ReasoningSummaryTextDonePayload:
+		return p.OutputIndex
+	case ReasoningTextDeltaPayload:
+		return p.OutputIndex
+	case ReasoningTextDonePayload:
+		return p.OutputIndex
+	default:
+		t.Fatalf("payloadOutputIndex: unhandled payload type %T", payload)
+		return -1
+	}
+}
+
+// assertAllOutputIndices fails unless every event in got carries exactly
+// want as its output_index.
+func assertAllOutputIndices(t *testing.T, got []Event, want int) {
+	t.Helper()
+	for i, e := range got {
+		if idx := payloadOutputIndex(t, e.Payload); idx != want {
+			t.Errorf("event %d (%s) output_index = %d, want %d", i, e.Type, idx, want)
+		}
+	}
+}
+
 func TestInterleaveAssignsAscendingOutputIndices(t *testing.T) {
 	a, _ := newTestAccumulator("reasoning_content")
 
-	mustIngest := func(chunk *ChatChunk) {
-		t.Helper()
-		if _, err := a.Ingest(chunk); err != nil {
-			t.Fatalf("Ingest: unexpected error: %v", err)
-		}
+	// Each call's events are captured and checked individually: the CLOSE
+	// half of a transition still belongs to the item that is ending (the
+	// PREVIOUS index), and only the OPEN half belongs to the new one, so a
+	// single "this whole call's events share the new index" assertion would
+	// itself be wrong and would mask exactly the mutation this test exists
+	// to catch.
+	e1, err := a.Ingest(reasoningFieldChunk("R1"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	assertAllOutputIndices(t, e1, 0) // opens reasoning@0 only
+
+	e2, err := a.Ingest(contentChunk("C1"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	assertAllOutputIndices(t, e2[:4], 0) // closes reasoning@0
+	assertAllOutputIndices(t, e2[4:], 1) // opens message@1
+	if got := e2[3].Payload.(OutputItemPayload).Item.Reasoning.Content[0].Text; got != "R1" {
+		t.Errorf("reasoning@0's own output_item.done body = %q, want %q (must not have been overwritten by a later item sharing its slot)", got, "R1")
 	}
 
-	mustIngest(reasoningFieldChunk("R1"))
-	mustIngest(contentChunk("C1"))
-	mustIngest(reasoningFieldChunk("R2"))
-	mustIngest(contentChunk("C2")) // left open: the stream "ends" here
+	e3, err := a.Ingest(reasoningFieldChunk("R2"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	assertAllOutputIndices(t, e3[:3], 1) // closes message@1
+	assertAllOutputIndices(t, e3[3:], 2) // opens reasoning@2
+	if got := e3[2].Payload.(OutputItemPayload).Item.Message.Content[0].Text; got != "C1" {
+		t.Errorf("message@1's own output_item.done body = %q, want %q", got, "C1")
+	}
+
+	e4, err := a.Ingest(contentChunk("C2")) // left open: the stream "ends" here
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	assertAllOutputIndices(t, e4[:4], 2) // closes reasoning@2
+	assertAllOutputIndices(t, e4[4:], 3) // opens message@3
+	if got := e4[3].Payload.(OutputItemPayload).Item.Reasoning.Content[0].Text; got != "R2" {
+		t.Errorf("reasoning@2's own output_item.done body = %q, want %q (must be R2's own text, not R1's, even though both are reasoning items)", got, "R2")
+	}
 
 	items := a.Items()
 	if len(items) != 4 {
@@ -390,7 +469,10 @@ func TestOutputItemAddedSnapshotIsImmuneToLaterMutation(t *testing.T) {
 		t.Fatalf("Ingest: unexpected error: %v", err)
 	}
 	added := events[0].Payload.(OutputItemPayload)
-	if added.Item.Reasoning.Summary[0].Text != "" || added.Item.Reasoning.Content[0].Text != "" {
+	if len(added.Item.Reasoning.Summary) != 0 {
+		t.Fatalf("output_item.added captured a non-empty summary array at open time: %+v (want zero elements, the part is announced by its own event, not pre-filled)", added.Item.Reasoning.Summary)
+	}
+	if added.Item.Reasoning.Content[0].Text != "" {
 		t.Fatalf("output_item.added captured non-empty text at open time: %+v", added.Item.Reasoning)
 	}
 
@@ -403,8 +485,13 @@ func TestOutputItemAddedSnapshotIsImmuneToLaterMutation(t *testing.T) {
 		t.Fatalf("Ingest: unexpected error: %v", err)
 	}
 
-	if added.Item.Reasoning.Summary[0].Text != "" {
-		t.Errorf("output_item.added's captured item mutated after later fragments: Summary text = %q, want empty", added.Item.Reasoning.Summary[0].Text)
+	// The live item's OWN summary array grows from 0 to 1 element the
+	// moment reasoning_summary_part.added fires (see openReasoning): this
+	// checks that growth on the LIVE slice never retroactively appears on
+	// the independent copy this event payload already captured, which is a
+	// stricter aliasing check than an element's text changing underneath it.
+	if len(added.Item.Reasoning.Summary) != 0 {
+		t.Errorf("output_item.added's captured item grew a summary element after later fragments: %+v, want it to stay at zero elements", added.Item.Reasoning.Summary)
 	}
 	if added.Item.Reasoning.Content[0].Text != "" {
 		t.Errorf("output_item.added's captured item mutated after later fragments: Content text = %q, want empty", added.Item.Reasoning.Content[0].Text)
@@ -499,17 +586,28 @@ func TestClosedMessageAppendsRefusalPartWhenPresent(t *testing.T) {
 	}
 }
 
-// --- two markers in one buffer: a documented, inherited splitter behaviour ---
+// --- ROUTING ORDER: a single call yielding both spans, and the two shapes
+// TWO MARKERS IN ONE BUFFER separates (fix round 1: these were previously
+// conflated into one test that pinned the ordering bug C-1 described; they
+// are now two tests, on purpose, so a future edit cannot silently re-merge
+// the fixable case back into the genuinely-lost one) ---
 
-// TestSingleChunkCarryingBothReasoningAndContentEmitsReasoningFirst pins the
-// shape reasoning.Splitter hands back when ONE upstream chunk contains a
-// complete "content<think>reasoning</think>content" sequence: the splitter
-// concatenates same-family fragments within one Split call into one string
-// each (see internal/reasoning), so "before" and "after" collapse into one
-// Delta.Content with no record of the reasoning span that separated them.
-// This file must not, and does not, try to recover that split point; this
-// test documents the resulting shape rather than treating it as a defect.
-func TestSingleChunkCarryingBothReasoningAndContentEmitsReasoningFirst(t *testing.T) {
+// TestSingleChunkOneMarkerPairRoutesContentBeforeReasoning is the C-1
+// regression test: ONE upstream chunk contains a complete
+// "content<think>reasoning</think>content" sequence, with LEADING content
+// before the marker. Because nothing was open before this chunk arrived,
+// ROUTING ORDER's default (content first when nothing, or a message, was
+// already open) applies, and the resulting message item — carrying "before"
+// and "after" merged with no separator, which is the genuinely unavoidable
+// half of this shape (see TWO MARKERS IN ONE BUFFER) — is opened, and
+// closed, BEFORE the reasoning item opens: the model wrote "before" first,
+// so it gets the lower output_index. Before the fix, this exact input
+// produced a reasoning item at index 0 and the message at index 1, the
+// inverted order this test now guards against by construction, not just by
+// asserting the final item list (see TestReasoningSpanBeforeContentSpanWhenReasoningAlreadyOpen
+// and TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen below for the
+// two-call versions of the same rule, which the fix also had to preserve).
+func TestSingleChunkOneMarkerPairRoutesContentBeforeReasoning(t *testing.T) {
 	a, _ := newTestAccumulator("inline_think")
 
 	events, err := a.Ingest(contentChunk("before<think>THINK</think>after"))
@@ -517,27 +615,145 @@ func TestSingleChunkCarryingBothReasoningAndContentEmitsReasoningFirst(t *testin
 		t.Fatalf("Ingest: unexpected error: %v", err)
 	}
 
+	mID := "msg_00000000000000000000000001"
+	rID := "rs_00000000000000000000000002"
 	assertEvents(t, events, []wantEvent{
-		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"reasoning","id":"rs_00000000000000000000000001","summary":[{"type":"summary_text","text":""}],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
-		{EventReasoningSummaryPartAdded, `{"item_id":"rs_00000000000000000000000001","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
-		{EventReasoningSummaryTextDelta, `{"item_id":"rs_00000000000000000000000001","output_index":0,"summary_index":0,"delta":"THINK"}`},
-		{EventReasoningTextDelta, `{"item_id":"rs_00000000000000000000000001","output_index":0,"content_index":0,"delta":"THINK"}`},
-		{EventReasoningSummaryTextDone, `{"item_id":"rs_00000000000000000000000001","output_index":0,"summary_index":0,"text":"THINK"}`},
-		{EventReasoningSummaryPartDone, `{"item_id":"rs_00000000000000000000000001","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"THINK"}}`},
-		{EventReasoningTextDone, `{"item_id":"rs_00000000000000000000000001","output_index":0,"content_index":0,"text":"THINK"}`},
-		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"rs_00000000000000000000000001","summary":[{"type":"summary_text","text":"THINK"}],"content":[{"type":"reasoning_text","text":"THINK"}],"status":"completed"}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"msg_00000000000000000000000002","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
-		{EventContentPartAdded, `{"item_id":"msg_00000000000000000000000002","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
-		{EventOutputTextDelta, `{"item_id":"msg_00000000000000000000000002","output_index":1,"content_index":0,"delta":"beforeafter","logprobs":[]}`},
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"delta":"beforeafter","logprobs":[]}`},
+		{EventOutputTextDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"text":"beforeafter","logprobs":[]}`},
+		{EventContentPartDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"beforeafter","annotations":[]}}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"completed","content":[{"type":"output_text","text":"beforeafter","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
+		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"delta":"THINK"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":1,"content_index":0,"delta":"THINK"}`},
 	})
 
 	items := a.Items()
 	if len(items) != 2 {
 		t.Fatalf("len(Items()) = %d, want 2", len(items))
 	}
-	if items[1].Message.Content[0].Text != "beforeafter" {
-		t.Errorf("message text = %q, want %q (before/after collapsed with no separator, per the splitter's own contract)", items[1].Message.Content[0].Text, "beforeafter")
+	if items[0].Message == nil || items[0].Message.Content[0].Text != "beforeafter" || items[0].Message.Status != ItemStatusCompleted {
+		t.Errorf("item 0 = %+v, want a completed message %q (the model's own text belongs at the lower index, even merged)", items[0].Message, "beforeafter")
 	}
+	if items[1].Reasoning == nil || items[1].Reasoning.Content[0].Text != "THINK" || items[1].Reasoning.Status != ItemStatusInProgress {
+		t.Errorf("item 1 = %+v, want an in_progress reasoning item %q", items[1].Reasoning, "THINK")
+	}
+}
+
+// TestSingleChunkTwoMarkerPairsCollapseWithDefaultOrdering is the genuinely
+// lossy TWO MARKERS IN ONE BUFFER case, kept deliberately separate from the
+// one above: "<think>A</think>x<think>B</think>" has NO leading content
+// before the first marker, so there is no "this text came first" signal to
+// anchor an order to at all, unlike the one-marker case. ROUTING ORDER's
+// same "nothing open → content first" default still applies here — for
+// consistency, not because it is provably correct for this shape — and this
+// test pins that default explicitly rather than leaving the two shapes
+// conflated under one assertion.
+func TestSingleChunkTwoMarkerPairsCollapseWithDefaultOrdering(t *testing.T) {
+	a, _ := newTestAccumulator("inline_think")
+
+	events, err := a.Ingest(contentChunk("<think>A</think>x<think>B</think>"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	mID := "msg_00000000000000000000000001"
+	rID := "rs_00000000000000000000000002"
+	assertEvents(t, events, []wantEvent{
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"delta":"x","logprobs":[]}`},
+		{EventOutputTextDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"text":"x","logprobs":[]}`},
+		{EventContentPartDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"x","annotations":[]}}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"completed","content":[{"type":"output_text","text":"x","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
+		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"delta":"AB"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":1,"content_index":0,"delta":"AB"}`},
+	})
+
+	items := a.Items()
+	if len(items) != 2 {
+		t.Fatalf("len(Items()) = %d, want 2", len(items))
+	}
+	if items[0].Message == nil || items[0].Message.Content[0].Text != "x" {
+		t.Errorf("item 0 = %+v, want a message %q", items[0].Message, "x")
+	}
+	if items[1].Reasoning == nil || items[1].Reasoning.Content[0].Text != "AB" {
+		t.Errorf("item 1 = %+v, want reasoning %q (the two spans 'A' and 'B' concatenated, per the splitter's own contract)", items[1].Reasoning, "AB")
+	}
+}
+
+// TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen is C-1's other
+// half, and the primary reproduction: a message is ALREADY open from an
+// earlier chunk (the realistic multi-chunk shape, not the single-chunk edge
+// case above) when a later chunk arrives whose one Split call yields BOTH a
+// continuation of that message AND the start of a new reasoning span. The
+// continuation must append to, and close, the ALREADY-OPEN message before
+// the new reasoning item opens — opening reasoning first would close the
+// message using only the text it had BEFORE this chunk, dropping "world"
+// from it entirely and giving the new reasoning item a lower output_index
+// than text the model had already started writing.
+func TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen(t *testing.T) {
+	a, _ := newTestAccumulator("inline_think")
+
+	if _, err := a.Ingest(contentChunk("Hello ")); err != nil {
+		t.Fatalf("Ingest (opens message): unexpected error: %v", err)
+	}
+
+	events, err := a.Ingest(contentChunk("world<think>pondering"))
+	if err != nil {
+		t.Fatalf("Ingest (mixed): unexpected error: %v", err)
+	}
+
+	mID := "msg_00000000000000000000000001"
+	rID := "rs_00000000000000000000000002"
+	assertEvents(t, events, []wantEvent{
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"delta":"world","logprobs":[]}`},
+		{EventOutputTextDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"text":"Hello world","logprobs":[]}`},
+		{EventContentPartDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"Hello world","annotations":[]}}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello world","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
+		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"delta":"pondering"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":1,"content_index":0,"delta":"pondering"}`},
+	})
+}
+
+// TestReasoningSpanBeforeContentSpanWhenReasoningAlreadyOpen is the mirror
+// regression proof: a reasoning item is already open, and a later chunk's
+// one Split call yields both that item's continuation AND the start of new
+// content. Here reasoning must go first — it is the already-open item's own
+// continuation — exactly the direction this file always had right; this
+// test exists so the fix for the OTHER direction cannot silently break this
+// one.
+func TestReasoningSpanBeforeContentSpanWhenReasoningAlreadyOpen(t *testing.T) {
+	a, _ := newTestAccumulator("inline_think")
+
+	if _, err := a.Ingest(contentChunk("<think>partial ")); err != nil {
+		t.Fatalf("Ingest (opens reasoning): unexpected error: %v", err)
+	}
+
+	events, err := a.Ingest(contentChunk("thought</think>answer"))
+	if err != nil {
+		t.Fatalf("Ingest (mixed): unexpected error: %v", err)
+	}
+
+	rID := "rs_00000000000000000000000001"
+	mID := "msg_00000000000000000000000002"
+	assertEvents(t, events, []wantEvent{
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"delta":"thought"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"delta":"thought"}`},
+		{EventReasoningSummaryTextDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"text":"partial thought"}`},
+		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"partial thought"}}`},
+		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"partial thought"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"partial thought"}],"content":[{"type":"reasoning_text","text":"partial thought"}],"status":"completed"}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"answer","logprobs":[]}`},
+	})
 }
 
 // --- chunking invariance: same logical stream, fed several different ways ---
@@ -620,20 +836,45 @@ func TestReasoningAccumulationIdenticalWholeVsByteByByte(t *testing.T) {
 	}
 }
 
-// TestCoarseVsByteByByteInterleaveProducesIdenticalItems is the
-// multi-item-interleave version of the chunking-invariance check, using a
-// coarse (natural-upstream-sized) chunking that keeps each transition in
-// its own Ingest call rather than colliding two markers into one buffer
-// (see TestSingleChunkCarryingBothReasoningAndContentEmitsReasoningFirst
-// for the case where they do collide), compared against the fully
-// byte-by-byte extreme.
-func TestCoarseVsByteByByteInterleaveProducesIdenticalItems(t *testing.T) {
+// TestCoarseVsMiddleVsByteByByteInterleaveProducesIdenticalItems is the
+// multi-item-interleave chunking-invariance check, across THREE chunkings,
+// not two: coarse (splits exactly on marker boundaries, so no single Split
+// call in this arm ever sees both a content span and a reasoning span —
+// fix round 1 finding: this arm alone "exercises nothing the whole-string
+// case does not"), middle (deliberately cuts INSIDE both the leading word
+// and the marker itself, so at least two of its chunks DO yield both spans
+// from one Split call, the exact shape ROUTING ORDER exists for — this is
+// the genuinely adversarial granularity, not the two extremes), and
+// byte-by-byte (never yields both spans from one call at all, and is the
+// most adversarial granularity for a reopen-on-every-fragment bug instead).
+// The single-chunk collapse case, where a whole marker pair or more lands in
+// ONE buffer, is deliberately NOT part of this comparison — see
+// TestSingleChunkOneMarkerPairRoutesContentBeforeReasoning and
+// TestSingleChunkTwoMarkerPairsCollapseWithDefaultOrdering for that, which
+// is not expected to match this one (see TWO MARKERS IN ONE BUFFER).
+func TestCoarseVsMiddleVsByteByByteInterleaveProducesIdenticalItems(t *testing.T) {
 	full := "before<think>THINKING</think>after"
 
 	coarse, _ := newTestAccumulator("inline_think")
 	for _, piece := range []string{"before", "<think>THINKING</think>", "after"} {
 		if _, err := coarse.Ingest(contentChunk(piece)); err != nil {
 			t.Fatalf("Ingest (coarse %q): unexpected error: %v", piece, err)
+		}
+	}
+
+	// "befor"+"e<think>THINK"+"ING</think>af"+"ter" reassembles to `full`
+	// byte for byte, but the second and third chunks each cut INSIDE a
+	// span: "e<think>THINK" carries the tail of "before" AND the head of
+	// the reasoning span in one Split call (ROUTING ORDER's
+	// message-already-open direction); "ING</think>af" carries the tail of
+	// the reasoning span, its close, AND the head of "after" in one call
+	// (ROUTING ORDER's reasoning-already-open direction). Both directions
+	// of the rule this fix round added are exercised by construction, not
+	// by accident of where a coarser chunking happened to land.
+	middle, _ := newTestAccumulator("inline_think")
+	for _, piece := range []string{"befor", "e<think>THINK", "ING</think>af", "ter"} {
+		if _, err := middle.Ingest(contentChunk(piece)); err != nil {
+			t.Fatalf("Ingest (middle %q): unexpected error: %v", piece, err)
 		}
 	}
 
@@ -648,12 +889,14 @@ func TestCoarseVsByteByByteInterleaveProducesIdenticalItems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	gotJSON, err := json.Marshal(byByte.Items())
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if string(gotJSON) != string(wantJSON) {
-		t.Errorf("byte-by-byte Items() =\n%s\nwant (coarse chunking)\n%s", gotJSON, wantJSON)
+	for name, acc := range map[string]*Accumulator{"middle": middle, "byByte": byByte} {
+		gotJSON, err := json.Marshal(acc.Items())
+		if err != nil {
+			t.Fatalf("marshal (%s): %v", name, err)
+		}
+		if string(gotJSON) != string(wantJSON) {
+			t.Errorf("%s Items() =\n%s\nwant (coarse chunking)\n%s", name, gotJSON, wantJSON)
+		}
 	}
 
 	items := coarse.Items()
@@ -743,6 +986,33 @@ func TestReasoningContentFieldWinsWhenBothReasoningFieldsSet(t *testing.T) {
 	}
 }
 
+// TestEmptyReasoningContentDoesNotMaskNonEmptyReasoning guards the
+// invisible-thinking failure class this whole component exists to prevent:
+// a non-nil pointer to an EMPTY string in ReasoningContent must never win
+// over a non-nil pointer to a REAL string in Reasoning just because
+// ReasoningContent is checked first. Before this was fixed, this exact
+// input produced zero reasoning events and silently dropped the thinking,
+// with nothing anywhere reporting an error.
+func TestEmptyReasoningContentDoesNotMaskNonEmptyReasoning(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	events, err := a.Ingest(deltaChunk(ChatDelta{
+		ReasoningContent: strptr(""),
+		Reasoning:        strptr("real thinking"),
+	}))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	if len(events) == 0 {
+		t.Fatalf("Ingest produced zero events: the non-empty Reasoning field was masked by the empty ReasoningContent field")
+	}
+	delta := events[2].Payload.(ReasoningSummaryTextDeltaPayload)
+	if delta.Delta != "real thinking" {
+		t.Errorf("Delta = %q, want %q", delta.Delta, "real thinking")
+	}
+}
+
 // --- OnChunkCPU ---
 
 func TestOnChunkCPUReceivesOneDurationPerIngestCall(t *testing.T) {
@@ -822,7 +1092,7 @@ func TestNewReasoningItemShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	want := `{"type":"reasoning","id":"rs_x","summary":[{"type":"summary_text","text":""}],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}`
+	want := `{"type":"reasoning","id":"rs_x","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}`
 	if string(got) != want {
 		t.Errorf("newReasoningItem(\"rs_x\") =\n%s\nwant\n%s", got, want)
 	}
@@ -837,5 +1107,72 @@ func TestNewMessageItemShape(t *testing.T) {
 	want := `{"type":"message","id":"msg_x","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}`
 	if string(got) != want {
 		t.Errorf("newMessageItem(\"msg_x\") =\n%s\nwant\n%s", got, want)
+	}
+
+	// The JSON string above already proves the WIRE shows "annotations":[],
+	// but ContentPart.MarshalJSON papers over a nil Annotations with [] on
+	// its own, so that alone cannot tell "constructed non-nil" apart from
+	// "constructed nil, fixed only at marshal time." A Go consumer that
+	// reads item.Message.Content[0].Annotations before anything marshals it
+	// sees the nil either way this test's JSON comparison would pass; only
+	// this direct nil check catches a future edit that swaps NewOutputText
+	// for a raw ContentPart{} literal (see newMessageItem's own doc
+	// comment for why that matters).
+	if item.Message.Content[0].Annotations == nil {
+		t.Error("newMessageItem's content part has a nil Annotations at construction, not just an empty one; must use NewOutputText, never a raw ContentPart{} literal")
+	}
+}
+
+// TestTextDeltaWithEmptyContentIsFullNoOp guards the no-padding rule at the
+// method itself, not just at Ingest's own guard: calling textDelta("")
+// directly must not close whatever was open, must not open a message, and
+// must return the events slice completely unchanged, regardless of what
+// state the accumulator was in when called. Ingest never makes this call
+// today, but the method's OWN contract must not invite it — see the doc
+// comment's EMPTY DELTAS and REFUSAL sections.
+func TestTextDeltaWithEmptyContentIsFullNoOp(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(reasoningFieldChunk("open reasoning")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	if got := len(a.Items()); got != 1 {
+		t.Fatalf("len(Items()) before textDelta(\"\") = %d, want 1", got)
+	}
+
+	before := len(a.Items())
+	events := a.textDelta(nil, "")
+	if len(events) != 0 {
+		t.Errorf("textDelta(nil, \"\") returned %d events, want 0: %v", len(events), eventTypes(events))
+	}
+	if got := len(a.Items()); got != before {
+		t.Errorf("textDelta(\"\") changed Items() from %d to %d: it must not open a padding item nor close the one already open", before, got)
+	}
+	if a.open != openReasoning {
+		t.Errorf("a.open = %v after textDelta(\"\"), want it to stay openReasoning (untouched)", a.open)
+	}
+}
+
+// TestUsageSurvivesATrailingChunkWithNoUsage guards the usage guard itself,
+// not just the shape of a single usage-bearing chunk: a chunk carrying
+// content but no Usage object must never reset a previously recorded real
+// Usage() to nil or to zero counts. Nothing in the required-scenario tests
+// exercises a SECOND chunk after the usage-bearing one, so an unconditional
+// `a.usage = UsageFromChat(chunk.Usage)` (dropping the nil guard) would have
+// zeroed the counts here and gone uncaught by every other test in this file.
+func TestUsageSurvivesATrailingChunkWithNoUsage(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(usageOnlyChunk(10, 5, 15)); err != nil {
+		t.Fatalf("Ingest (usage): unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(contentChunk("more text, no usage on this chunk")); err != nil {
+		t.Fatalf("Ingest (no usage): unexpected error: %v", err)
+	}
+
+	want := UsageFromChat(&ChatUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15})
+	got := a.Usage()
+	if got == nil || *got != *want {
+		t.Errorf("Usage() after a trailing no-usage chunk = %+v, want unchanged %+v", got, want)
 	}
 }
