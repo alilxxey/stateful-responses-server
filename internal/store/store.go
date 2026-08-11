@@ -36,6 +36,10 @@ var (
 	// owner. Callers must not distinguish the two cases; see the package docs.
 	ErrNotFound = errors.New("store: not found")
 
+	// ErrConflict is returned when a write violates a uniqueness constraint,
+	// such as a re-used identifier.
+	ErrConflict = errors.New("store: conflict")
+
 	// ErrNoJob is returned by ClaimJob when no job is currently claimable. It is
 	// an ordinary idle signal, not a failure, and must not be logged as an error.
 	ErrNoJob = errors.New("store: no claimable job")
