@@ -1,0 +1,326 @@
+package translate
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A widely used client dereferences usage.input_tokens_details and
+// usage.output_tokens_details unconditionally, even when every number in
+// them is zero. UsageFromChat(nil) is the "upstream sent nothing at all"
+// case, and it must still produce a fully shaped object rather than nil.
+func TestUsageFromChatNilIsNonNilAndFullyPopulated(t *testing.T) {
+	usage := UsageFromChat(nil)
+	if usage == nil {
+		t.Fatal("UsageFromChat(nil) returned nil, want a zero-valued Usage")
+	}
+
+	got, err := json.Marshal(usage)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+
+	for _, key := range []string{
+		`"input_tokens":0`,
+		`"output_tokens":0`,
+		`"total_tokens":0`,
+		`"input_tokens_details":{"cached_tokens":0}`,
+		`"output_tokens_details":{"reasoning_tokens":0}`,
+	} {
+		if !strings.Contains(string(got), key) {
+			t.Errorf("marshalled usage missing %s: %s", key, got)
+		}
+	}
+}
+
+// cached_tokens and reasoning_tokens are the two numbers a client actually
+// reads out of a completed response to judge cache efficiency and
+// reasoning cost. Losing them in the chat->responses translation is silent
+// and would only show up as a wrong number on a dashboard.
+func TestUsageFromChatCarriesCachedAndReasoningTokensThrough(t *testing.T) {
+	chat := &ChatUsage{
+		PromptTokens:     100,
+		CompletionTokens: 40,
+		TotalTokens:      140,
+		PromptTokensDetails: &ChatPromptTokensDetails{
+			CachedTokens: 64,
+		},
+		CompletionTokensDetails: &ChatCompletionTokensDetails{
+			ReasoningTokens: 12,
+		},
+	}
+
+	usage := UsageFromChat(chat)
+	if usage.InputTokens != 100 {
+		t.Errorf("InputTokens = %d, want 100", usage.InputTokens)
+	}
+	if usage.OutputTokens != 40 {
+		t.Errorf("OutputTokens = %d, want 40", usage.OutputTokens)
+	}
+	if usage.TotalTokens != 140 {
+		t.Errorf("TotalTokens = %d, want 140", usage.TotalTokens)
+	}
+	if usage.InputTokensDetails.CachedTokens != 64 {
+		t.Errorf("InputTokensDetails.CachedTokens = %d, want 64", usage.InputTokensDetails.CachedTokens)
+	}
+	if usage.OutputTokensDetails.ReasoningTokens != 12 {
+		t.Errorf("OutputTokensDetails.ReasoningTokens = %d, want 12", usage.OutputTokensDetails.ReasoningTokens)
+	}
+}
+
+// Some upstreams report prompt_tokens and completion_tokens but omit the
+// total, leaving it at the Go zero value. UsageFromChat must not let a
+// client see total_tokens: 0 next to non-zero input/output tokens.
+func TestUsageFromChatFillsTotalFromSumWhenUpstreamOmitsIt(t *testing.T) {
+	chat := &ChatUsage{PromptTokens: 30, CompletionTokens: 10}
+
+	usage := UsageFromChat(chat)
+	if usage.TotalTokens != 40 {
+		t.Fatalf("TotalTokens = %d, want 40 (sum of input and output)", usage.TotalTokens)
+	}
+}
+
+// The Responses usage shape and the chat.completions usage shape name their
+// token counts differently on purpose (input_tokens/output_tokens vs
+// prompt_tokens/completion_tokens) and must stay two distinct types. If a
+// caller accidentally fed a Usage where a ChatUsage belongs (or vice
+// versa), a type-level mixup, this test's key names would immediately
+// betray it.
+func TestResponseUsageAndChatUsageAreDistinctShapes(t *testing.T) {
+	usage := Usage{InputTokens: 5, OutputTokens: 7, TotalTokens: 12}
+	got, err := json.Marshal(usage)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "prompt_tokens") || strings.Contains(string(got), "completion_tokens") {
+		t.Fatalf("Responses Usage leaked chat.completions field names: %s", got)
+	}
+
+	chatUsage := ChatUsage{PromptTokens: 5, CompletionTokens: 7, TotalTokens: 12}
+	gotChat, err := json.Marshal(chatUsage)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(gotChat), "input_tokens") || strings.Contains(string(gotChat), "output_tokens") {
+		t.Fatalf("ChatUsage leaked Responses field names: %s", gotChat)
+	}
+}
+
+// A zero-valued Usage (e.g. a response still in_progress if a caller
+// marshals one before completion) must still carry every key non-omitted:
+// omitempty on any of these five numbers or two nested objects would drop
+// exactly the field the client dereferences unconditionally.
+func TestUsageFieldsNeverOmitted(t *testing.T) {
+	got, err := json.Marshal(Usage{})
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	for _, key := range []string{
+		`"input_tokens"`, `"output_tokens"`, `"total_tokens"`,
+		`"input_tokens_details"`, `"output_tokens_details"`,
+		`"cached_tokens"`, `"reasoning_tokens"`,
+	} {
+		if !strings.Contains(string(got), key) {
+			t.Fatalf("zero-valued Usage dropped %s: %s", key, got)
+		}
+	}
+}
+
+// The synchronous create path returned 400 for every caller because Stream
+// was serialised as null or omitted against a typed upstream schema that
+// requires a literal boolean. This must never regress.
+func TestChatRequestAlwaysSerialisesStreamAndMessages(t *testing.T) {
+	req := &ChatRequest{Model: "fake-model", Messages: []ChatMessage{}}
+
+	got, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"stream":false`) {
+		t.Fatalf("ChatRequest did not serialise stream:false: %s", got)
+	}
+	if !strings.Contains(string(got), `"messages":[]`) {
+		t.Fatalf("ChatRequest did not serialise messages:[]: %s", got)
+	}
+}
+
+// chat_template_kwargs reaches the inference engine untouched: it must
+// survive as the exact bytes the caller supplied, not be decoded into a Go
+// map and re-encoded (which would reorder keys and can reformat numbers).
+func TestChatTemplateKwargsPassesThroughVerbatim(t *testing.T) {
+	raw := json.RawMessage(`{"enable_thinking":false,"top_k":20}`)
+	req := &ChatRequest{Model: "m", Messages: []ChatMessage{}, ChatTemplateKwargs: raw}
+
+	got, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"chat_template_kwargs":{"enable_thinking":false,"top_k":20}`) {
+		t.Fatalf("chat_template_kwargs did not pass through verbatim: %s", got)
+	}
+}
+
+// reasoning_content is a first-class field on an assistant message, not an
+// afterthought: it must survive an unmarshal/marshal round trip exactly,
+// because that round trip is how a prior turn's thinking is replayed back
+// upstream on the next turn.
+func TestChatMessageReasoningContentRoundTrips(t *testing.T) {
+	raw := []byte(`{"role":"assistant","content":"the answer","reasoning_content":"because x implies y"}`)
+
+	var msg ChatMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if msg.ReasoningContent != "because x implies y" {
+		t.Fatalf("ReasoningContent = %q, want %q", msg.ReasoningContent, "because x implies y")
+	}
+
+	got, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"reasoning_content":"because x implies y"`) {
+		t.Fatalf("reasoning_content did not survive the round trip: %s", got)
+	}
+}
+
+// ChatChoice must be able to drive either the streaming path (Delta set) or
+// the synchronous path (Message set) from the same fixture type, and the
+// two must not bleed into each other's JSON.
+func TestChatChoiceDrivesEitherDeltaOrMessagePath(t *testing.T) {
+	streamed := ChatChoice{Index: 0, Delta: &ChatDelta{Content: "hi"}}
+	got, err := json.Marshal(streamed)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"delta"`) || strings.Contains(string(got), `"message"`) {
+		t.Fatalf("streamed choice should carry delta only: %s", got)
+	}
+
+	synchronous := ChatChoice{Index: 0, Message: &ChatMessage{Role: ChatRoleAssistant, Content: json.RawMessage(`"hi"`)}}
+	got, err = json.Marshal(synchronous)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"message"`) || strings.Contains(string(got), `"delta"`) {
+		t.Fatalf("synchronous choice should carry message only: %s", got)
+	}
+}
+
+// The status set is closed and includes queued, which a background-work
+// caller depends on to distinguish "not started yet" from "running".
+func TestStatusConstantsMatchTheClosedSet(t *testing.T) {
+	tests := map[string]string{
+		StatusQueued:     "queued",
+		StatusInProgress: "in_progress",
+		StatusCompleted:  "completed",
+		StatusIncomplete: "incomplete",
+		StatusFailed:     "failed",
+		StatusCancelled:  "cancelled",
+	}
+	for got, want := range tests {
+		if got != want {
+			t.Errorf("status constant = %q, want %q", got, want)
+		}
+	}
+}
+
+// finish_reason: length is the one measured client behaviour this task
+// exists to model correctly: it means the output token cap was hit, and the
+// client-visible reason string must be exactly max_output_tokens.
+func TestIncompleteDetailsCarriesMaxOutputTokensReason(t *testing.T) {
+	if IncompleteReasonMaxOutputTokens != "max_output_tokens" {
+		t.Fatalf("IncompleteReasonMaxOutputTokens = %q, want %q", IncompleteReasonMaxOutputTokens, "max_output_tokens")
+	}
+
+	details := &IncompleteDetails{Reason: IncompleteReasonMaxOutputTokens}
+	got, err := json.Marshal(details)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if string(got) != `{"reason":"max_output_tokens"}` {
+		t.Fatalf("IncompleteDetails marshalled as %s, want {\"reason\":\"max_output_tokens\"}", got)
+	}
+}
+
+// Response leaves omitempty off the fields real clients dereference without
+// a nil guard. A zero-valued Response (as if freshly constructed, nothing
+// filled in yet) must still emit every one of them, store and
+// parallel_tool_calls included even though both are false at the zero
+// value.
+func TestResponseNeverOmitsClientDereferencedFields(t *testing.T) {
+	got, err := json.Marshal(Response{})
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	for _, key := range []string{
+		`"output"`, `"error"`, `"incomplete_details"`, `"usage"`,
+		`"tools"`, `"metadata"`, `"store"`, `"parallel_tool_calls"`,
+	} {
+		if !strings.Contains(string(got), key) {
+			t.Fatalf("zero-valued Response dropped %s: %s", key, got)
+		}
+	}
+	if !strings.Contains(string(got), `"store":false`) {
+		t.Fatalf("Response dropped store:false: %s", got)
+	}
+	if !strings.Contains(string(got), `"parallel_tool_calls":false`) {
+		t.Fatalf("Response dropped parallel_tool_calls:false: %s", got)
+	}
+}
+
+// error.code is a closed enum the upstream API defines; internal/api/errors.go
+// fixes that set for the HTTP layer. This layer must not transform, rename
+// or drop the code on its way into the response body.
+func TestResponseErrorCodePassesThroughVerbatim(t *testing.T) {
+	respErr := &ResponseError{Code: "server_error", Message: "boom"}
+	got, err := json.Marshal(respErr)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if string(got) != `{"code":"server_error","message":"boom"}` {
+		t.Fatalf("ResponseError marshalled as %s, want exact code/message pass-through", got)
+	}
+}
+
+// store defaults to true in the wire API; only an explicit false opts a
+// turn out of persistence. Getting this backwards would silently persist
+// every turn a client asked NOT to store, or the reverse.
+func TestResponseRequestStatefulDefaultsTrue(t *testing.T) {
+	var unset ResponseRequest
+	if !unset.Stateful() {
+		t.Fatal("Stateful() = false for an unset Store, want true (store defaults to true)")
+	}
+
+	falseVal := false
+	explicitFalse := ResponseRequest{Store: &falseVal}
+	if explicitFalse.Stateful() {
+		t.Fatal("Stateful() = true for an explicit store:false")
+	}
+
+	trueVal := true
+	explicitTrue := ResponseRequest{Store: &trueVal}
+	if !explicitTrue.Stateful() {
+		t.Fatal("Stateful() = false for an explicit store:true")
+	}
+}
+
+// unixSeconds must return 0 for a zero time rather than some plausible
+// looking epoch value (e.g. 1970 minus an offset, or -6795364578), so a
+// caller that forgot to stamp CreatedAt produces an obviously-wrong 0
+// instead of a silently plausible timestamp.
+func TestUnixSecondsZeroTimeIsZero(t *testing.T) {
+	if got := unixSeconds(time.Time{}); got != 0 {
+		t.Fatalf("unixSeconds(zero time) = %d, want 0", got)
+	}
+}
+
+func TestUnixSecondsKnownTime(t *testing.T) {
+	known := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+	want := known.Unix()
+	if got := unixSeconds(known); got != want {
+		t.Fatalf("unixSeconds(known) = %d, want %d", got, want)
+	}
+}
