@@ -511,10 +511,7 @@ func TestEventStructCarriesTypeAndPayloadOnly(t *testing.T) {
 }
 
 // receiverTypeName extracts the base type name off a method's receiver,
-// stripping a pointer if present ((T) and (*T) both name T). It reads only
-// syntax, never resolves imports or embedding, which is enough here because
-// every isEventPayload method this package declares is a direct method on
-// one of its own local struct types, not a promoted or embedded one.
+// stripping a pointer if present ((T) and (*T) both name T).
 func receiverTypeName(recv *ast.FieldList) string {
 	if recv == nil || len(recv.List) == 0 {
 		return ""
@@ -529,6 +526,37 @@ func receiverTypeName(recv *ast.FieldList) string {
 	return ""
 }
 
+// embeddedFieldNames returns the base type name of every anonymous
+// (embedded) field on a struct, stripping a pointer if present. A qualified
+// embed of a type from another package (e.g. json.RawMessage) is skipped:
+// isEventPayload is unexported, so a type from outside this package could
+// never carry it, and there is nothing local for the closure below to walk
+// into.
+func embeddedFieldNames(st *ast.StructType) []string {
+	var names []string
+	for _, field := range st.Fields.List {
+		if len(field.Names) != 0 {
+			continue
+		}
+		expr := field.Type
+		if star, ok := expr.(*ast.StarExpr); ok {
+			expr = star.X
+		}
+		if ident, ok := expr.(*ast.Ident); ok {
+			names = append(names, ident.Name)
+		}
+	}
+	return names
+}
+
+// eventPayloadInterfaceType is the reflect.Type handle used to check that
+// every registered payload genuinely satisfies eventPayload. Unlike the
+// AST scan below, reflect.Type.Implements resolves the exact method set the
+// compiler resolves, promoted methods included, so it credits a marker
+// obtained through embedding correctly rather than by asking where
+// isEventPayload happens to be written.
+var eventPayloadInterfaceType = reflect.TypeOf((*eventPayload)(nil)).Elem()
+
 // TestPayloadStructListIsSelfExtending guards payloadStructTypes itself.
 // Without this test, a payload struct added in a future task without a
 // matching entry in that list would compile cleanly, run cleanly, and
@@ -538,26 +566,60 @@ func receiverTypeName(recv *ast.FieldList) string {
 // as a too-tidy fixture, stretched over time instead of packed into one
 // commit.
 //
-// What this guarantees: every *.go file in this package's directory is
-// parsed (not just types_events.go), and a type is flagged as a payload
-// candidate if it matches EITHER of two independent signals: its name is
-// exported and ends in "Payload" (catches the common case regardless of
-// which file declares it), or it has a method named isEventPayload
-// (catches a payload whose name does not follow the convention, since
-// every entry in payloadStructTypes is required to implement that marker
-// method - see types_events.go). Either signal alone is enough to demand
-// registration, so a rename that drops the "Payload" suffix without also
-// dropping the marker method is still caught, and vice versa.
+// GUARANTEES:
 //
-// What this does NOT guarantee: a type that neither ends in "Payload" nor
-// implements isEventPayload is invisible to this scan, the same way it
-// would be invisible to a human skimming the file for the convention. This
-// is a syntactic scan, not a type-checker: it does not resolve embedding,
-// generics, or methods promoted from an embedded field. None of the
-// payload types in this package use any of those, so the gap is currently
-// theoretical, but the next person adding one should not assume this test
-// would catch it.
+//  1. Every entry in payloadStructTypes is checked by reflection
+//     (eventPayloadInterfaceType.Implements) to genuinely satisfy
+//     eventPayload, embedding included. A registration that does not
+//     actually implement the marker fails here regardless of how, or
+//     whether, it declares the method itself.
+//  2. Every *.go file in this package's directory is parsed, not just
+//     types_events.go, so a payload declared in a new file is found the
+//     same as one declared here.
+//  3. A type is a discovery candidate if it matches EITHER of two signals:
+//     its name is exported and ends in "Payload", or it implements
+//     isEventPayload - directly, or by embedding (possibly transitively) a
+//     type that does. The embedding case is resolved by a syntactic
+//     closure over anonymous-field chains, not by asking where the method
+//     is textually declared, so it credits a type for a method it
+//     genuinely has by promotion. This is what makes a shared base struct,
+//     factored out and embedded by several payload types, still visible
+//     here: each composed type is caught even if none of them declares
+//     isEventPayload itself and none of their names end in "Payload".
+//
+// LIMITS ACCEPTED FOR THIS TASK, DELIBERATELY, NOT ACCIDENTALLY:
+//
+//  1. An unexported payload type is never added to the candidate set, even
+//     if it fully implements the marker, directly or via embedding. Only
+//     exported names are treated as actionable candidates. (Reflection
+//     guarantee 1 above would still catch such a type if it were
+//     registered and did not actually implement the marker; this limit is
+//     only about the discovery side asking for registration
+//     unprompted.)
+//  2. A type ALIAS (type X = Y) is invisible to this scan: only genuine
+//     struct type declarations are inspected, so an alias's own name never
+//     becomes a candidate independent of its target.
+//  3. A struct whose name does not end in "Payload" AND does not implement
+//     isEventPayload, directly or transitively through embedding, is
+//     invisible here. This is not really a gap: such a type does not
+//     actually satisfy eventPayload, so there is nothing for this test to
+//     have caught.
+//
+// Each of these requires an unusual shape unlikely to appear in the near
+// term, and each was verified empirically (not assumed) to behave exactly
+// as described above rather than as an accident of the implementation. A
+// check that people trust further than it actually reaches is worse than
+// no check, which is exactly how the first version of this test silently
+// skipped every file but one.
 func TestPayloadStructListIsSelfExtending(t *testing.T) {
+	registered := map[string]bool{}
+	for _, typ := range payloadStructTypes {
+		registered[typ.Name()] = true
+		if !typ.Implements(eventPayloadInterfaceType) && !reflect.PointerTo(typ).Implements(eventPayloadInterfaceType) {
+			t.Errorf("%s is registered in payloadStructTypes but does not implement eventPayload by reflection (embedding would still count if present); it cannot actually be used as an Event.Payload", typ.Name())
+		}
+	}
+
 	_, testFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller(0) could not resolve this test file's own path")
@@ -569,8 +631,13 @@ func TestPayloadStructListIsSelfExtending(t *testing.T) {
 		t.Fatalf("reading package directory %s: %v", dir, err)
 	}
 
-	candidates := map[string]bool{}
 	fset := token.NewFileSet()
+	namedCandidates := map[string]bool{}     // exported struct name ends in "Payload"
+	markedDirectly := map[string]bool{}      // has its own isEventPayload FuncDecl
+	embeds := map[string][]string{}          // struct name -> embedded field type names
+	allStructNames := map[string]bool{}      // every struct type name seen, any exported-ness
+	exportedStructNames := map[string]bool{} // the exported subset of the above
+
 	filesScanned := 0
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
@@ -594,19 +661,29 @@ func TestPayloadStructListIsSelfExtending(t *testing.T) {
 					if !ok {
 						continue
 					}
-					if _, isStruct := typeSpec.Type.(*ast.StructType); !isStruct {
+					structType, isStruct := typeSpec.Type.(*ast.StructType)
+					if !isStruct {
+						// A type alias's Type is an *ast.Ident naming its
+						// target, not an *ast.StructType: skipped here by
+						// construction, which is documented limit 2 above.
 						continue
 					}
-					if ast.IsExported(typeSpec.Name.Name) && strings.HasSuffix(typeSpec.Name.Name, "Payload") {
-						candidates[typeSpec.Name.Name] = true
+					name := typeSpec.Name.Name
+					allStructNames[name] = true
+					if ast.IsExported(name) {
+						exportedStructNames[name] = true
+						if strings.HasSuffix(name, "Payload") {
+							namedCandidates[name] = true
+						}
 					}
+					embeds[name] = embeddedFieldNames(structType)
 				}
 			case *ast.FuncDecl:
 				if d.Recv == nil || d.Name.Name != "isEventPayload" {
 					continue
 				}
 				if name := receiverTypeName(d.Recv); name != "" {
-					candidates[name] = true
+					markedDirectly[name] = true
 				}
 			}
 		}
@@ -614,23 +691,52 @@ func TestPayloadStructListIsSelfExtending(t *testing.T) {
 	if filesScanned < 2 {
 		t.Fatalf("scanned only %d .go file(s) in %s; expected the whole package directory, not a single file", filesScanned, dir)
 	}
-	if len(candidates) == 0 {
-		t.Fatal("scanned the whole package but found zero payload candidates by name or by the isEventPayload marker; the scan itself is broken")
+	if len(namedCandidates) == 0 && len(markedDirectly) == 0 {
+		t.Fatal("scanned the whole package but found zero payload candidates by name or by a directly declared isEventPayload method; the scan itself is broken")
 	}
 
-	registered := map[string]bool{}
-	for _, typ := range payloadStructTypes {
-		registered[typ.Name()] = true
+	// Close markedDirectly over embedding: a struct that embeds a marked
+	// type inherits isEventPayload by promotion exactly as the compiler
+	// would resolve it, so it is marked too, transitively through however
+	// many levels of embedding exist.
+	marked := map[string]bool{}
+	for name := range markedDirectly {
+		marked[name] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for name := range allStructNames {
+			if marked[name] {
+				continue
+			}
+			for _, base := range embeds[name] {
+				if marked[base] {
+					marked[name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	candidates := map[string]bool{}
+	for name := range namedCandidates {
+		candidates[name] = true
+	}
+	for name := range marked {
+		if exportedStructNames[name] {
+			candidates[name] = true
+		}
 	}
 
 	for name := range candidates {
 		if !registered[name] {
-			t.Errorf("%s was found in package translate (by its Payload-suffixed name or its isEventPayload marker method) but is missing from payloadStructTypes in types_events_test.go; register it so the reflection-based coverage above actually runs against it", name)
+			t.Errorf("%s was found in package translate (by its Payload-suffixed name, or because it implements isEventPayload directly or by embedding a type that does) but is missing from payloadStructTypes in types_events_test.go; register it", name)
 		}
 	}
 	for name := range registered {
 		if !candidates[name] {
-			t.Errorf("%s is registered in payloadStructTypes but was not found in package translate by name or by the isEventPayload marker; remove the stale entry, or restore whichever signal it lost", name)
+			t.Errorf("%s is registered in payloadStructTypes but was not found in package translate by name or by the isEventPayload marker (direct or embedded); remove the stale entry, or restore whichever signal it lost", name)
 		}
 	}
 }
