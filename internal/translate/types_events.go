@@ -197,3 +197,27 @@ type ErrorPayload struct {
 	Message string  `json:"message"`
 	Param   *string `json:"param"`
 }
+
+// eventPayload is implemented by every payload type this package declares.
+// It exists so a future payload can be found by TestPayloadStructListIsSelfExtending
+// even if it is declared in a different file than this one, or given a name
+// that does not end in "Payload": that test's whole-package scan looks for
+// this method, not just the naming convention, so a payload only has to
+// satisfy one of the two to be caught as unregistered coverage.
+type eventPayload interface {
+	isEventPayload()
+}
+
+func (ResponseSnapshotPayload) isEventPayload()           {}
+func (OutputItemPayload) isEventPayload()                 {}
+func (ContentPartPayload) isEventPayload()                {}
+func (OutputTextDeltaPayload) isEventPayload()            {}
+func (OutputTextDonePayload) isEventPayload()             {}
+func (FunctionCallArgumentsDeltaPayload) isEventPayload() {}
+func (FunctionCallArgumentsDonePayload) isEventPayload()  {}
+func (ReasoningSummaryPartPayload) isEventPayload()       {}
+func (ReasoningSummaryTextDeltaPayload) isEventPayload()  {}
+func (ReasoningSummaryTextDonePayload) isEventPayload()   {}
+func (ReasoningTextDeltaPayload) isEventPayload()         {}
+func (ReasoningTextDonePayload) isEventPayload()          {}
+func (ErrorPayload) isEventPayload()                      {}

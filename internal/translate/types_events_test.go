@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -16,8 +17,9 @@ import (
 // TestNoPayloadFieldShadowsFrameKeys and the function_call/index-family
 // checks below both walk this list directly rather than duplicating it.
 // TestPayloadStructListIsSelfExtending is what keeps this list itself
-// honest: without it, a payload struct added to types_events.go without a
-// matching entry here would be a silent gap rather than a visible omission.
+// honest: without it, a payload struct added anywhere in this package,
+// in this file or a new one, without a matching entry here would be a
+// silent gap rather than a visible omission.
 var payloadStructTypes = []reflect.Type{
 	reflect.TypeOf(ResponseSnapshotPayload{}),
 	reflect.TypeOf(OutputItemPayload{}),
@@ -317,6 +319,32 @@ func TestIndexFieldsPinBothZeroAndNonZeroValues(t *testing.T) {
 		}
 	})
 
+	// This is the field the previous round's fix mislabelled: the escaped
+	// mutation was omitempty on SummaryIndex, not OutputIndex, and a
+	// fixture that only ever varied OutputIndex left SummaryIndex pinned at
+	// a non-zero 2 in every case, so the mutation still went undetected.
+	// Both fields get their own zero/non-zero pair here so neither can hide
+	// behind the other again.
+	t.Run("reasoning_summary_text.delta summary_index at zero and non-zero", func(t *testing.T) {
+		got, err := json.Marshal(ReasoningSummaryTextDeltaPayload{ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 0, Delta: "because"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want := `{"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"because"}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+
+		got, err = json.Marshal(ReasoningSummaryTextDeltaPayload{ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 2, Delta: "because"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want = `{"item_id":"rs_1","output_index":0,"summary_index":2,"delta":"because"}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
 	t.Run("reasoning_summary_text.delta output_index at zero and non-zero", func(t *testing.T) {
 		got, err := json.Marshal(ReasoningSummaryTextDeltaPayload{ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 2, Delta: "because"})
 		if err != nil {
@@ -482,53 +510,112 @@ func TestEventStructCarriesTypeAndPayloadOnly(t *testing.T) {
 	}
 }
 
+// receiverTypeName extracts the base type name off a method's receiver,
+// stripping a pointer if present ((T) and (*T) both name T). It reads only
+// syntax, never resolves imports or embedding, which is enough here because
+// every isEventPayload method this package declares is a direct method on
+// one of its own local struct types, not a promoted or embedded one.
+func receiverTypeName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	expr := recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	if ident, ok := expr.(*ast.Ident); ok {
+		return ident.Name
+	}
+	return ""
+}
+
 // TestPayloadStructListIsSelfExtending guards payloadStructTypes itself.
-// Without this test, a payload struct added to types_events.go in a future
-// task without a matching entry in that list would compile cleanly, run
-// cleanly, and simply never be walked by TestNoPayloadFieldShadowsFrameKeys
-// or the function_call/content_index/summary_index checks above: an
-// omission that looks identical to full coverage from the outside, the same
-// failure mode as a too-tidy fixture, stretched over time instead of
-// packed into one commit. This parses types_events.go's own source and
-// collects every exported struct type whose name ends in "Payload", then
-// diffs that set against payloadStructTypes by name in both directions: a
-// struct declared but not registered, or registered but no longer
-// declared, fails the test by name rather than passing silently.
+// Without this test, a payload struct added in a future task without a
+// matching entry in that list would compile cleanly, run cleanly, and
+// simply never be walked by TestNoPayloadFieldShadowsFrameKeys or the
+// function_call/content_index/summary_index checks above: an omission that
+// looks identical to full coverage from the outside, the same failure mode
+// as a too-tidy fixture, stretched over time instead of packed into one
+// commit.
+//
+// What this guarantees: every *.go file in this package's directory is
+// parsed (not just types_events.go), and a type is flagged as a payload
+// candidate if it matches EITHER of two independent signals: its name is
+// exported and ends in "Payload" (catches the common case regardless of
+// which file declares it), or it has a method named isEventPayload
+// (catches a payload whose name does not follow the convention, since
+// every entry in payloadStructTypes is required to implement that marker
+// method - see types_events.go). Either signal alone is enough to demand
+// registration, so a rename that drops the "Payload" suffix without also
+// dropping the marker method is still caught, and vice versa.
+//
+// What this does NOT guarantee: a type that neither ends in "Payload" nor
+// implements isEventPayload is invisible to this scan, the same way it
+// would be invisible to a human skimming the file for the convention. This
+// is a syntactic scan, not a type-checker: it does not resolve embedding,
+// generics, or methods promoted from an embedded field. None of the
+// payload types in this package use any of those, so the gap is currently
+// theoretical, but the next person adding one should not assume this test
+// would catch it.
 func TestPayloadStructListIsSelfExtending(t *testing.T) {
 	_, testFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller(0) could not resolve this test file's own path")
 	}
-	srcPath := filepath.Join(filepath.Dir(testFile), "types_events.go")
+	dir := filepath.Dir(testFile)
 
-	fset := token.NewFileSet()
-	astFile, err := parser.ParseFile(fset, srcPath, nil, 0)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("parsing %s: %v", srcPath, err)
+		t.Fatalf("reading package directory %s: %v", dir, err)
 	}
 
-	declared := map[string]bool{}
-	for _, decl := range astFile.Decls {
-		genDecl, ok := decl.(*ast.GenDecl)
-		if !ok || genDecl.Tok != token.TYPE {
+	candidates := map[string]bool{}
+	fset := token.NewFileSet()
+	filesScanned := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
 			continue
 		}
-		for _, spec := range genDecl.Specs {
-			typeSpec, ok := spec.(*ast.TypeSpec)
-			if !ok {
-				continue
-			}
-			if _, isStruct := typeSpec.Type.(*ast.StructType); !isStruct {
-				continue
-			}
-			name := typeSpec.Name.Name
-			if ast.IsExported(name) && strings.HasSuffix(name, "Payload") {
-				declared[name] = true
+		path := filepath.Join(dir, entry.Name())
+		astFile, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", path, err)
+		}
+		filesScanned++
+
+		for _, decl := range astFile.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range d.Specs {
+					typeSpec, ok := spec.(*ast.TypeSpec)
+					if !ok {
+						continue
+					}
+					if _, isStruct := typeSpec.Type.(*ast.StructType); !isStruct {
+						continue
+					}
+					if ast.IsExported(typeSpec.Name.Name) && strings.HasSuffix(typeSpec.Name.Name, "Payload") {
+						candidates[typeSpec.Name.Name] = true
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv == nil || d.Name.Name != "isEventPayload" {
+					continue
+				}
+				if name := receiverTypeName(d.Recv); name != "" {
+					candidates[name] = true
+				}
 			}
 		}
 	}
-	if len(declared) == 0 {
-		t.Fatal("parsed types_events.go but found zero exported *Payload structs; the scan itself is broken")
+	if filesScanned < 2 {
+		t.Fatalf("scanned only %d .go file(s) in %s; expected the whole package directory, not a single file", filesScanned, dir)
+	}
+	if len(candidates) == 0 {
+		t.Fatal("scanned the whole package but found zero payload candidates by name or by the isEventPayload marker; the scan itself is broken")
 	}
 
 	registered := map[string]bool{}
@@ -536,14 +623,14 @@ func TestPayloadStructListIsSelfExtending(t *testing.T) {
 		registered[typ.Name()] = true
 	}
 
-	for name := range declared {
+	for name := range candidates {
 		if !registered[name] {
-			t.Errorf("%s is declared in types_events.go but missing from payloadStructTypes in types_events_test.go; register it so the reflection-based coverage above actually runs against it", name)
+			t.Errorf("%s was found in package translate (by its Payload-suffixed name or its isEventPayload marker method) but is missing from payloadStructTypes in types_events_test.go; register it so the reflection-based coverage above actually runs against it", name)
 		}
 	}
 	for name := range registered {
-		if !declared[name] {
-			t.Errorf("%s is registered in payloadStructTypes but no longer declared in types_events.go as an exported *Payload struct; remove the stale entry", name)
+		if !candidates[name] {
+			t.Errorf("%s is registered in payloadStructTypes but was not found in package translate by name or by the isEventPayload marker; remove the stale entry, or restore whichever signal it lost", name)
 		}
 	}
 }
