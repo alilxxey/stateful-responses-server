@@ -146,19 +146,26 @@ insert into responses (
     tools_raw,
     request_raw,
     created_at
-) values (
+)
+select
     $1,
     $2,
-    $3,
-    $4,
+    $3::text,
+    $4::text,
     $5,
     $6,
     $7,
     $8,
-    $9,
-    $10,
+    $9::bytea,
+    $10::bytea,
     coalesce($11::timestamptz, now())
-)
+where $3::text is null
+   or exists (
+       select 1
+       from conversations c
+       where c.id = $3::text
+         and c.owner_id = $2
+   )
 returning id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at
 `
 
@@ -176,6 +183,12 @@ type InsertResponseParams struct {
 	CreatedAt          *time.Time
 }
 
+// conversation_id is optional. When supplied, the insert proceeds only if a
+// conversation with that id exists for this owner: a foreign key alone would
+// let the insert succeed against someone else's conversation (the row exists,
+// so the constraint is satisfied), and would fail distinctly for a missing id
+// versus succeed for a foreign one. That asymmetry is an existence oracle over
+// another tenant's identifiers, so both cases collapse here into zero rows.
 func (q *Queries) InsertResponse(ctx context.Context, arg InsertResponseParams) (Response, error) {
 	row := q.db.QueryRow(ctx, insertResponse,
 		arg.ID,
@@ -269,17 +282,23 @@ func (q *Queries) UpdateResponseUsage(ctx context.Context, arg UpdateResponseUsa
 const walkResponseChain = `-- name: WalkResponseChain :many
 with recursive chain as (
     select
-        r.id,
-        r.owner_id,
-        r.conversation_id,
-        r.previous_response_id,
-        r.model,
-        r.status,
-        r.created_at,
-        1::int as depth
-    from responses r
-    where r.id = $1
-      and r.owner_id = $2
+        head.id,
+        head.owner_id,
+        head.conversation_id,
+        head.previous_response_id,
+        head.model,
+        head.status,
+        head.created_at,
+        1::int as depth,
+        array[head.id]::text[] as visited
+    from (
+        select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at
+        from responses r
+        where r.id = $1
+          and r.owner_id = $2
+        order by r.created_at desc
+        limit 1
+    ) head
     union all
     select
         parent.id,
@@ -289,11 +308,19 @@ with recursive chain as (
         parent.model,
         parent.status,
         parent.created_at,
-        child.depth + 1
-    from responses parent
-    join chain child on parent.id = child.previous_response_id
-    where parent.owner_id = $2
-      and child.depth < $3::int
+        child.depth + 1,
+        child.visited || parent.id
+    from chain child
+    join lateral (
+        select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at
+        from responses r2
+        where r2.id = child.previous_response_id
+          and r2.owner_id = $2
+        order by r2.created_at desc
+        limit 1
+    ) parent on true
+    where child.depth < $3::int
+      and not (parent.id = any (child.visited))
 )
 select
     id,
@@ -327,6 +354,17 @@ type WalkResponseChainRow struct {
 
 // Walks the previous_response_id chain upward. The owner filter is applied to every
 // level, not only the head, so a chain may never cross a tenant boundary.
+//
+// previous_response_id carries no foreign key, so nothing stops it from
+// pointing into a cycle; visited carries every id seen so far and the
+// recursive term refuses to step onto one of them again, so a cycle
+// terminates instead of alternating rows until max_depth is exhausted.
+//
+// The table's primary key is (id, created_at), not id alone, so a plain join
+// on id could in principle match more than one physical row per hop and fan
+// the recursion out. Both the anchor and the recursive term resolve a hop
+// through a LATERAL subquery ordered by created_at desc limit 1, the same
+// tie-break GetResponse itself uses, so every hop is exactly one row.
 func (q *Queries) WalkResponseChain(ctx context.Context, arg WalkResponseChainParams) ([]WalkResponseChainRow, error) {
 	rows, err := q.db.Query(ctx, walkResponseChain, arg.ResponseID, arg.OwnerID, arg.MaxDepth)
 	if err != nil {

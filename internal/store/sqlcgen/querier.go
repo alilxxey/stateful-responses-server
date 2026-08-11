@@ -48,6 +48,12 @@ type Querier interface {
 	// Batch path for a finished turn: COPY into a partitioned table routes rows itself.
 	InsertItems(ctx context.Context, arg []InsertItemsParams) (int64, error)
 	InsertPrefixBlob(ctx context.Context, arg InsertPrefixBlobParams) error
+	// conversation_id is optional. When supplied, the insert proceeds only if a
+	// conversation with that id exists for this owner: a foreign key alone would
+	// let the insert succeed against someone else's conversation (the row exists,
+	// so the constraint is satisfied), and would fail distinctly for a missing id
+	// versus succeed for a foreign one. That asymmetry is an existence oracle over
+	// another tenant's identifiers, so both cases collapse here into zero rows.
 	InsertResponse(ctx context.Context, arg InsertResponseParams) (Response, error)
 	ListConversationItemsAsc(ctx context.Context, arg ListConversationItemsAscParams) ([]Item, error)
 	// Keyset pagination over (created_at, id), matching items_conversation_idx.
@@ -75,6 +81,17 @@ type Querier interface {
 	WalkPrefixChain(ctx context.Context, arg WalkPrefixChainParams) ([]WalkPrefixChainRow, error)
 	// Walks the previous_response_id chain upward. The owner filter is applied to every
 	// level, not only the head, so a chain may never cross a tenant boundary.
+	//
+	// previous_response_id carries no foreign key, so nothing stops it from
+	// pointing into a cycle; visited carries every id seen so far and the
+	// recursive term refuses to step onto one of them again, so a cycle
+	// terminates instead of alternating rows until max_depth is exhausted.
+	//
+	// The table's primary key is (id, created_at), not id alone, so a plain join
+	// on id could in principle match more than one physical row per hop and fan
+	// the recursion out. Both the anchor and the recursive term resolve a hop
+	// through a LATERAL subquery ordered by created_at desc limit 1, the same
+	// tie-break GetResponse itself uses, so every hop is exactly one row.
 	WalkResponseChain(ctx context.Context, arg WalkResponseChainParams) ([]WalkResponseChainRow, error)
 }
 
