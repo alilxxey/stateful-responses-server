@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -63,6 +65,28 @@ func TestAffectedMapsNoRowsErrorToNotFoundEvenWithRows(t *testing.T) {
 	err := affected("op", time.Now(), 1, pgx.ErrNoRows)
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("affected(pgx.ErrNoRows) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestObserveMapsUniqueViolationToConflict(t *testing.T) {
+	pgErr := &pgconn.PgError{Code: sqlStateUniqueViolation, Message: "duplicate key value violates unique constraint"}
+	err := observe("op", time.Now(), pgErr)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("observe(unique violation) = %v, want ErrConflict", err)
+	}
+}
+
+func TestObservePassesThroughOtherPgErrorCodes(t *testing.T) {
+	// Foreign key violation (23503): not mapped to any sentinel, since Finding 2
+	// (conversation_id ownership check in the SQL itself) means the store layer
+	// should never see one on the write paths that used to raise it.
+	pgErr := &pgconn.PgError{Code: "23503", Message: "foreign key violation"}
+	err := observe("op", time.Now(), pgErr)
+	if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("observe(fk violation) = %v, want neither ErrConflict nor ErrNotFound", err)
+	}
+	if !errors.Is(err, pgErr) {
+		t.Fatalf("observe(fk violation) = %v, want the original *pgconn.PgError preserved", err)
 	}
 }
 
@@ -156,6 +180,134 @@ func TestResponseFromRowDefaultsOnlyMetadata(t *testing.T) {
 	}
 	if got.CompletedAt != nil {
 		t.Fatalf("responseFromRow(CompletedAt) = %v, want nil", got.CompletedAt)
+	}
+}
+
+func TestInsertResponseParamsDefaultsNilMetadata(t *testing.T) {
+	in := NewResponse{
+		ID:      "resp_1",
+		OwnerID: "owner_1",
+		Model:   "gpt",
+		Status:  StatusInProgress,
+		// Metadata intentionally left nil, the ordinary case of a caller that
+		// never set it.
+	}
+
+	got := insertResponseParams(in)
+
+	if got.Metadata == nil || string(got.Metadata) != "{}" {
+		t.Fatalf("insertResponseParams(nil metadata).Metadata = %q, want {} rather than nil, since the column is NOT NULL", got.Metadata)
+	}
+}
+
+func TestInsertResponseParamsPassesThroughNonNilMetadata(t *testing.T) {
+	in := NewResponse{
+		ID:       "resp_1",
+		OwnerID:  "owner_1",
+		Model:    "gpt",
+		Status:   StatusInProgress,
+		Metadata: json.RawMessage(`{"a":1}`),
+	}
+
+	got := insertResponseParams(in)
+
+	if string(got.Metadata) != `{"a":1}` {
+		t.Fatalf("insertResponseParams(metadata).Metadata = %q, want passthrough", got.Metadata)
+	}
+}
+
+func TestInsertResponseParamsCarriesOtherFieldsUnchanged(t *testing.T) {
+	convID := "conv_1"
+	createdAt := time.Date(2026, 8, 11, 0, 0, 0, 0, time.UTC)
+	in := NewResponse{
+		ID:                 "resp_1",
+		OwnerID:            "owner_1",
+		ConversationID:     &convID,
+		PreviousResponseID: nil,
+		Model:              "gpt",
+		Status:             StatusQueued,
+		Background:         true,
+		Metadata:           nil,
+		ToolsRaw:           []byte(`[]`),
+		RequestRaw:         []byte(`{}`),
+		CreatedAt:          createdAt,
+	}
+
+	got := insertResponseParams(in)
+
+	if got.ID != in.ID || got.OwnerID != in.OwnerID || got.Model != in.Model {
+		t.Fatalf("insertResponseParams identity fields mismatch: %+v", got)
+	}
+	if got.ConversationID != in.ConversationID {
+		t.Fatalf("insertResponseParams(ConversationID) = %v, want pointer passthrough %v", got.ConversationID, in.ConversationID)
+	}
+	if got.Status != string(StatusQueued) {
+		t.Fatalf("insertResponseParams(Status) = %q, want %q", got.Status, StatusQueued)
+	}
+	if !got.Background {
+		t.Fatal("insertResponseParams(Background) = false, want true")
+	}
+	if got.CreatedAt == nil || !got.CreatedAt.Equal(createdAt) {
+		t.Fatalf("insertResponseParams(CreatedAt) = %v, want a pointer to %v", got.CreatedAt, createdAt)
+	}
+}
+
+func TestChainEntriesFromRowsCapsAtMaxDepth(t *testing.T) {
+	rows := make([]sqlcgen.WalkResponseChainRow, 0, 10)
+	for i := 0; i < 10; i++ {
+		rows = append(rows, sqlcgen.WalkResponseChainRow{
+			ID:      fmt.Sprintf("resp_%d", i),
+			OwnerID: "owner_1",
+			Model:   "gpt",
+			Status:  "completed",
+			Depth:   int32(i + 1),
+		})
+	}
+
+	got := chainEntriesFromRows(rows, 3)
+
+	if len(got) != 3 {
+		t.Fatalf("chainEntriesFromRows returned %d entries, want 3 (capped at maxDepth)", len(got))
+	}
+	for i, entry := range got {
+		if entry.ID != rows[i].ID {
+			t.Errorf("entry %d = %q, want %q: truncation must keep the head, not the tail", i, entry.ID, rows[i].ID)
+		}
+	}
+}
+
+func TestChainEntriesFromRowsDropsRevisitedIdentifiers(t *testing.T) {
+	// Simulates what an unprotected recursive walk over a two-node cycle
+	// (resp_a -> resp_b -> resp_a -> ...) would hand back: the same two
+	// identifiers alternating until the depth bound cuts it off. The SQL now
+	// breaks the cycle itself (see queries/responses.sql), but this is the
+	// independent Go-side guarantee that a repeated identifier never reaches
+	// the caller as duplicated history even so.
+	rows := []sqlcgen.WalkResponseChainRow{
+		{ID: "resp_a", Depth: 1},
+		{ID: "resp_b", Depth: 2},
+		{ID: "resp_a", Depth: 3},
+		{ID: "resp_b", Depth: 4},
+		{ID: "resp_a", Depth: 5},
+	}
+
+	got := chainEntriesFromRows(rows, 5)
+
+	if len(got) != 2 {
+		t.Fatalf("chainEntriesFromRows returned %d entries, want 2: each identifier at most once", len(got))
+	}
+	if got[0].ID != "resp_a" || got[1].ID != "resp_b" {
+		t.Fatalf("chainEntriesFromRows = %v, want [resp_a, resp_b] in first-seen order", got)
+	}
+}
+
+func TestChainEntriesFromRowsEmptyInputYieldsEmptyNotNil(t *testing.T) {
+	got := chainEntriesFromRows(nil, 5)
+	if got == nil {
+		t.Fatal("chainEntriesFromRows(nil) = nil, want an empty non-nil slice")
+	}
+	if len(got) != 0 {
+		t.Fatalf("chainEntriesFromRows(nil) = %v, want empty", got)
 	}
 }
 

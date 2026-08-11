@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
@@ -91,12 +92,25 @@ func (p *Postgres) PublishPoolStats() {
 	obs.ObservePoolStats(stat.AcquiredConns(), stat.IdleConns(), stat.TotalConns(), stat.MaxConns())
 }
 
-// observe records one logical operation and maps pgx.ErrNoRows onto
-// ErrNotFound. The two are the same fact: the row is not visible to this owner.
+// sqlStateUniqueViolation is Postgres error code 23505. Named locally rather
+// than pulled from a constants package, since this is the only SQLSTATE the
+// store layer needs to recognize.
+const sqlStateUniqueViolation = "23505"
+
+// observe records one logical operation and maps driver errors onto the store
+// sentinels the HTTP layer knows how to render. pgx.ErrNoRows becomes
+// ErrNotFound: the row is not visible to this owner. A unique violation
+// becomes ErrConflict: the write collided with an identifier that already
+// exists, most often a retried request replaying its own id. Every other
+// error, including a foreign key violation, propagates unchanged.
 func observe(operation string, start time.Time, err error) error {
 	obs.ObserveDBQuery(operation, time.Since(start))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == sqlStateUniqueViolation {
+		return ErrConflict
 	}
 	return err
 }
@@ -167,9 +181,15 @@ func responseFromRow(r sqlcgen.Response) Response {
 	}
 }
 
-func (p *Postgres) CreateResponse(ctx context.Context, in NewResponse) (Response, error) {
-	start := time.Now()
-	row, err := p.q.InsertResponse(ctx, sqlcgen.InsertResponseParams{
+// insertResponseParams builds the query parameters for CreateResponse.
+// Metadata is the one column with a NOT NULL constraint
+// (migrations/00001_core_schema.sql), so a nil NewResponse.Metadata must
+// become an empty object here, on the write path, or the insert raises
+// SQLSTATE 23502 for the ordinary case of a caller that never set metadata at
+// all. Usage, error and incomplete_details are not this task's job: those
+// columns are nullable and are not part of NewResponse in the first place.
+func insertResponseParams(in NewResponse) sqlcgen.InsertResponseParams {
+	return sqlcgen.InsertResponseParams{
 		ID:                 in.ID,
 		OwnerID:            in.OwnerID,
 		ConversationID:     in.ConversationID,
@@ -177,11 +197,20 @@ func (p *Postgres) CreateResponse(ctx context.Context, in NewResponse) (Response
 		Model:              in.Model,
 		Status:             string(in.Status),
 		Background:         in.Background,
-		Metadata:           in.Metadata,
+		Metadata:           defaultObject(in.Metadata),
 		ToolsRaw:           in.ToolsRaw,
 		RequestRaw:         in.RequestRaw,
 		CreatedAt:          timePtr(in.CreatedAt),
-	})
+	}
+}
+
+func (p *Postgres) CreateResponse(ctx context.Context, in NewResponse) (Response, error) {
+	start := time.Now()
+	row, err := p.q.InsertResponse(ctx, insertResponseParams(in))
+	// A conversation_id that does not resolve to one of this owner's
+	// conversations reaches here as zero rows, not as a foreign key error: the
+	// query itself refuses to attempt the insert (see queries/responses.sql),
+	// so this is the same pgx.ErrNoRows -> ErrNotFound path GetResponse uses.
 	if err := observe("create_response", start, err); err != nil {
 		return Response{}, err
 	}
@@ -236,6 +265,14 @@ func (p *Postgres) DeleteResponse(ctx context.Context, ownerID, id string) error
 // every hop. The query already orders by depth ascending, so the head (depth 1,
 // the response the caller asked for) comes first and the root comes last; the
 // caller reverses this slice to replay history oldest first.
+//
+// previous_response_id carries no foreign key, so nothing at the schema level
+// stops a cycle or a self-reference from existing. The SQL itself now breaks
+// cycles and resolves every hop to exactly one row (see the comment on
+// WalkResponseChain in queries/responses.sql); chainEntriesFromRows is a second,
+// independent line of defense that caps the slice and drops any identifier
+// already seen, so a defect in either layer cannot alone corrupt the replayed
+// history or allocate without bound.
 func (p *Postgres) WalkResponseChain(ctx context.Context, ownerID, id string, maxDepth int) ([]ChainEntry, error) {
 	if maxDepth <= 0 {
 		return nil, fmt.Errorf("store: max depth must be positive, got %d", maxDepth)
@@ -253,10 +290,28 @@ func (p *Postgres) WalkResponseChain(ctx context.Context, ownerID, id string, ma
 	if len(rows) == 0 {
 		return nil, ErrNotFound
 	}
+	return chainEntriesFromRows(rows, maxDepth), nil
+}
 
-	out := make([]ChainEntry, len(rows))
-	for i, r := range rows {
-		out[i] = ChainEntry{
+// chainEntriesFromRows caps rows at maxDepth before allocating the result, so
+// a pathological table cannot force an unbounded allocation here even if the
+// query's own bound were ever defeated, and drops any row whose id repeats an
+// earlier one so a cycle in previous_response_id cannot replay as duplicated
+// history. The first occurrence of an id wins, preserving the head-first order
+// the caller depends on.
+func chainEntriesFromRows(rows []sqlcgen.WalkResponseChainRow, maxDepth int) []ChainEntry {
+	if len(rows) > maxDepth {
+		rows = rows[:maxDepth]
+	}
+
+	out := make([]ChainEntry, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		if seen[r.ID] {
+			continue
+		}
+		seen[r.ID] = true
+		out = append(out, ChainEntry{
 			ID:                 r.ID,
 			OwnerID:            r.OwnerID,
 			ConversationID:     r.ConversationID,
@@ -265,9 +320,9 @@ func (p *Postgres) WalkResponseChain(ctx context.Context, ownerID, id string, ma
 			Status:             Status(r.Status),
 			CreatedAt:          r.CreatedAt,
 			Depth:              int(r.Depth),
-		}
+		})
 	}
-	return out, nil
+	return out
 }
 
 func (p *Postgres) FailStaleResponses(ctx context.Context, olderThan time.Duration, cause json.RawMessage) ([]StaleResponse, error) {
