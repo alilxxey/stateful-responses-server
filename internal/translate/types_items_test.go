@@ -93,14 +93,15 @@ func TestUnknownItemWithNoTypeDefaultsLabel(t *testing.T) {
 
 func TestItemReferenceBareObjectWithoutTypeField(t *testing.T) {
 	var item Item
-	if err := json.Unmarshal([]byte(`{"id":"msg_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`), &item); err != nil {
+	const wantID = "msg_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	if err := json.Unmarshal([]byte(`{"id":"`+wantID+`"}`), &item); err != nil {
 		t.Fatalf("Unmarshal: unexpected error: %v", err)
 	}
 	if item.Reference == nil {
 		t.Fatalf("bare {id} object did not route to ItemReference: %+v", item)
 	}
-	if item.Reference.ID != "msg_01ARZ3NDEKTSV4RRFFQ69G5FAV" {
-		t.Errorf("Reference.ID = %q", item.Reference.ID)
+	if item.Reference.ID != wantID {
+		t.Errorf("Reference.ID = %q, want %q", item.Reference.ID, wantID)
 	}
 	if item.Type != ItemTypeItemReference {
 		t.Errorf("Type = %q, want %q", item.Type, ItemTypeItemReference)
@@ -110,8 +111,59 @@ func TestItemReferenceBareObjectWithoutTypeField(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal: unexpected error: %v", err)
 	}
-	if !strings.Contains(string(got), `"type":"item_reference"`) {
-		t.Errorf("marshaled item_reference missing explicit type: %s", got)
+
+	// A reviewer-caught survivor: asserting only that the type key is
+	// present let ref.ID be silently zeroed in MarshalJSON and every test
+	// still passed. The id is the whole point of a reference, so its VALUE
+	// must survive the full round trip, not just the discriminator.
+	var roundTripped struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+	}
+	if err := json.Unmarshal(got, &roundTripped); err != nil {
+		t.Fatalf("Unmarshal of marshalled output: unexpected error: %v", err)
+	}
+	if roundTripped.Type != ItemTypeItemReference {
+		t.Errorf("marshalled type = %q, want %q", roundTripped.Type, ItemTypeItemReference)
+	}
+	if roundTripped.ID != wantID {
+		t.Fatalf("marshalled id = %q, want %q: a client that spliced in an earlier turn by id would silently lose it", roundTripped.ID, wantID)
+	}
+}
+
+func TestMessageItemIncomingIDRoundTrips(t *testing.T) {
+	const wantID = "msg_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	raw := []byte(`{"type":"message","id":"` + wantID + `","role":"user","content":[{"type":"input_text","text":"hi"}]}`)
+
+	var item Item
+	if err := json.Unmarshal(raw, &item); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if item.Message == nil {
+		t.Fatalf("did not route to MessageItem: %+v", item)
+	}
+	// A reviewer-caught survivor: nothing asserted that an incoming id
+	// survives UnmarshalJSON. A client resending a message it already has an
+	// id for relies on this for id-based lookup and dedup.
+	if item.Message.ID != wantID {
+		t.Fatalf("Message.ID = %q, want %q (an incoming id must survive unmarshal)", item.Message.ID, wantID)
+	}
+	if item.ID() != wantID {
+		t.Fatalf("ID() = %q, want %q", item.ID(), wantID)
+	}
+
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	var roundTripped struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(got, &roundTripped); err != nil {
+		t.Fatalf("Unmarshal of marshalled output: unexpected error: %v", err)
+	}
+	if roundTripped.ID != wantID {
+		t.Fatalf("marshalled id = %q, want %q", roundTripped.ID, wantID)
 	}
 }
 
@@ -241,7 +293,9 @@ func TestSetIDStampsWhicheverVariantIsSet(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			item := tc.item
-			item.SetID("stamped_1")
+			if applied := item.SetID("stamped_1"); !applied {
+				t.Fatalf("SetID reported false for a modelled variant: %+v", item)
+			}
 			if got := item.ID(); got != "stamped_1" {
 				t.Errorf("ID() after SetID = %q, want %q", got, "stamped_1")
 			}
@@ -253,7 +307,12 @@ func TestSetIDIsNoOpForUnknownItems(t *testing.T) {
 	raw := []byte(`{"type":"mcp_call","id":"mcp_1","name":"weather"}`)
 	item := Item{Type: "mcp_call", Unknown: append(json.RawMessage(nil), raw...)}
 
-	item.SetID("stamped_1")
+	// The bool return is the signal a caller must not ignore: silence alone
+	// (no error, no panic) previously let a persistence caller believe an
+	// Unknown item had been given an id when it had not.
+	if applied := item.SetID("stamped_1"); applied {
+		t.Fatal("SetID reported true for an Unknown item, which it must never mutate")
+	}
 
 	got, err := json.Marshal(item)
 	if err != nil {

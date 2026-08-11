@@ -256,9 +256,13 @@ func (i Item) ID() string {
 }
 
 // SetID stamps an id onto whichever variant is set, for an item that arrived
-// without one. It is deliberately a no-op on an Unknown item, for the same
-// reason ID() reports empty for one: rewriting its raw bytes is not safe.
-func (i *Item) SetID(id string) {
+// without one, and reports whether it actually stamped one. It is
+// deliberately a no-op on an Unknown item, for the same reason ID() reports
+// empty for one: rewriting its raw bytes is not safe. The bool return is the
+// signal: a caller that must guarantee every item it persists has an id
+// (SetID(id) fine to ignore for a modelled item, not fine to ignore blindly)
+// is forced to look at it instead of finding the no-op by reading this body.
+func (i *Item) SetID(id string) bool {
 	switch {
 	case i.Message != nil:
 		i.Message.ID = id
@@ -270,7 +274,10 @@ func (i *Item) SetID(id string) {
 		i.Reasoning.ID = id
 	case i.Reference != nil:
 		i.Reference.ID = id
+	default:
+		return false
 	}
+	return true
 }
 
 // CallID reads the call correlation id from a function call or its output.
