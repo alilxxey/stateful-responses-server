@@ -235,6 +235,74 @@ func TestBuildChatRequestNoTextAndNilRequestOmitResponseFormat(t *testing.T) {
 	}
 }
 
+// Temperature, TopP, ParallelToolCalls and User are real chat.completions
+// parameters, not Responses-only bookkeeping: dropping them here would let
+// the response object this service later builds assert a value that was
+// never actually applied to generation. Asserted against the full
+// marshalled body, not a per-key presence check, and with non-default,
+// distinguishable values so a swapped assignment (e.g. TopP written into
+// Temperature) would also be caught.
+func TestBuildChatRequestCopiesTemperatureTopPParallelToolCallsAndUserThrough(t *testing.T) {
+	request := &ResponseRequest{
+		Temperature:       ptr(0.7),
+		TopP:              ptr(0.9),
+		ParallelToolCalls: ptr(true),
+		User:              ptr("user-123"),
+	}
+
+	req, err := BuildChatRequest(BuildOptions{Model: "m", Request: request})
+	if err != nil {
+		t.Fatalf("BuildChatRequest: unexpected error: %v", err)
+	}
+
+	want := `{"model":"m","messages":[],"stream":false,"temperature":0.7,"top_p":0.9,"parallel_tool_calls":true,"user":"user-123"}`
+	if got := mustMarshalChatRequest(t, req); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// A zero temperature, a false parallel_tool_calls and an empty user are
+// all legitimate, explicit choices a client can make, distinct from never
+// setting the field at all. Each must still appear on the wire as its
+// literal zero value: an omitempty tag on a plain (non-pointer) field
+// would conflate "explicitly zero" with "never sent" and silently drop
+// exactly these three keys, which is the same class of bug as the stream
+// field vanishing when false. TopP is left unset here on purpose, so the
+// same assertion also proves an actually-absent field is still correctly
+// omitted alongside three present zero values, not just in isolation.
+func TestBuildChatRequestZeroTemperatureFalseParallelToolCallsAndEmptyUserSurvive(t *testing.T) {
+	request := &ResponseRequest{
+		Temperature:       ptr(0.0),
+		ParallelToolCalls: ptr(false),
+		User:              ptr(""),
+	}
+
+	req, err := BuildChatRequest(BuildOptions{Model: "m", Request: request})
+	if err != nil {
+		t.Fatalf("BuildChatRequest: unexpected error: %v", err)
+	}
+
+	want := `{"model":"m","messages":[],"stream":false,"temperature":0,"parallel_tool_calls":false,"user":""}`
+	if got := mustMarshalChatRequest(t, req); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// None of the four fields were set by the client (all nil pointers on
+// ResponseRequest): all four keys must be absent from the wire body, not
+// merely absent from a substring check on one of them.
+func TestBuildChatRequestUnsetTemperatureTopPParallelToolCallsUserOmitAllFour(t *testing.T) {
+	req, err := BuildChatRequest(BuildOptions{Model: "m", Request: &ResponseRequest{Model: "m"}})
+	if err != nil {
+		t.Fatalf("BuildChatRequest: unexpected error: %v", err)
+	}
+
+	want := `{"model":"m","messages":[],"stream":false}`
+	if got := mustMarshalChatRequest(t, req); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 // A missing model is an error, and the message a caller passes on
 // BuildOptions.Model is the one and only source: this fixture sets
 // Request.Model to a real value while leaving opts.Model empty, so a

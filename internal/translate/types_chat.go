@@ -119,6 +119,24 @@ type ChatRequest struct {
 	MaxCompletionTokens *int    `json:"max_completion_tokens,omitempty"`
 	ReasoningEffort     *string `json:"reasoning_effort,omitempty"`
 
+	// Temperature, TopP, ParallelToolCalls and User are all real
+	// chat.completions parameters the client can set on the Responses
+	// request; dropping them here would be an active misrepresentation, not
+	// merely a missing feature, because the response object built from this
+	// same request echoes the caller's requested values back regardless of
+	// whether generation ever saw them. omitempty is safe on all four
+	// despite that: these are pointers, and encoding/json's omitempty on a
+	// pointer field checks nilness, not the pointed-to value, so an
+	// explicit zero (Temperature: 0, ParallelToolCalls: false, ...) still
+	// serialises as the literal zero while a caller who never set the
+	// field at all still omits the key. Only a plain (non-pointer) field
+	// with omitempty would conflate "unset" with "explicitly zero"; that
+	// distinction is exactly what a zero temperature needs to survive.
+	Temperature       *float64 `json:"temperature,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	ParallelToolCalls *bool    `json:"parallel_tool_calls,omitempty"`
+	User              *string  `json:"user,omitempty"`
+
 	ToolChoice json.RawMessage `json:"tool_choice,omitempty"`
 	Tools      json.RawMessage `json:"tools,omitempty"`
 

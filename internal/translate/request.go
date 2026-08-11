@@ -31,12 +31,19 @@ type BuildOptions struct {
 // Every ResponseRequest field falls into one of three buckets, and which
 // bucket is deliberate, not an oversight:
 //   - Copied through as-is: MaxOutputTokens, Reasoning.Effort,
-//     ChatTemplateKwargs, ToolChoice, and text.format (see textFormat).
-//     ChatTemplateKwargs and ToolChoice are forwarded as the caller's exact
-//     bytes, never decoded into a Go value and re-encoded, for the same
-//     reason ToolsRaw is: a map round trip can reorder keys or reformat a
-//     number, and chat_template_kwargs in particular is known to change
-//     model behaviour, so its bytes must reach the engine exactly as sent.
+//     ChatTemplateKwargs, ToolChoice, Temperature, TopP, ParallelToolCalls,
+//     User, and text.format (see textFormat). ChatTemplateKwargs and
+//     ToolChoice are forwarded as the caller's exact bytes, never decoded
+//     into a Go value and re-encoded, for the same reason ToolsRaw is: a
+//     map round trip can reorder keys or reformat a number, and
+//     chat_template_kwargs in particular is known to change model
+//     behaviour, so its bytes must reach the engine exactly as sent.
+//     Temperature, TopP, ParallelToolCalls and User are real
+//     chat.completions parameters, not Responses-only bookkeeping: the
+//     response object this service later builds echoes whatever the
+//     caller asked for on these regardless of whether generation ever saw
+//     them, so silently dropping them here would leave a response
+//     asserting a value that was never actually applied upstream.
 //   - Already spent before this call: Input and Instructions are the
 //     source material the history renderer already turned into Messages;
 //     forwarding them again here would resend the same content under a
@@ -96,6 +103,16 @@ func BuildChatRequest(opts BuildOptions) (*ChatRequest, error) {
 		}
 		req.ChatTemplateKwargs = opts.Request.ChatTemplateKwargs
 		req.ToolChoice = opts.Request.ToolChoice
+		// Pointers copied directly, never dereferenced and reassigned: a
+		// nil pointer (never sent) must stay nil (omitted on the wire) and
+		// a non-nil pointer to a zero value (Temperature: 0, User: "",
+		// ParallelToolCalls: false — all legitimate, explicit choices) must
+		// stay non-nil, so it is still sent as that literal zero rather
+		// than collapsing into the same wire shape as "never sent".
+		req.Temperature = opts.Request.Temperature
+		req.TopP = opts.Request.TopP
+		req.ParallelToolCalls = opts.Request.ParallelToolCalls
+		req.User = opts.Request.User
 		if format, ok := textFormat(opts.Request.Text); ok {
 			req.ResponseFormat = format
 		}
@@ -147,14 +164,15 @@ func MarshalChatRequest(req *ChatRequest) ([]byte, error) {
 // space for no one who ever reads request_raw to answer "what did input
 // contain", which the parsed items already answer.
 //
-// UseNumber matters here for the same reason ToolsRaw is never rebuilt
-// elsewhere in this package: decoding a number into a plain Go value and
-// re-encoding it can silently reformat it (trailing zeros, exponent form),
-// so every value is instead captured as raw, unparsed bytes and replayed
-// unchanged rather than round-tripped through any typed representation.
+// Every remaining value is captured as json.RawMessage, never decoded into
+// a typed Go value at all, so nothing here ever gets the chance to
+// reformat a number or reorder a nested object's keys in the first place;
+// this is stricter than merely preserving number precision through a
+// number-preserving decode mode, since no decode of the value's contents
+// happens at all. Only the object's own keys and delimiters pass through
+// dec.Token().
 func StripInput(data []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
 
 	tok, err := dec.Token()
 	if err != nil {
