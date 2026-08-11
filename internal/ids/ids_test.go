@@ -120,3 +120,25 @@ func TestValidAcceptsValidIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestMintPanicsBreachy(t *testing.T) {
+	longPrefix := strings.Repeat("x", 39)
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("Mint() should panic for prefix that exceeds MaxLen, but did not")
+		}
+	}()
+	Mint(longPrefix)
+}
+
+func TestMintDoesNotPanicLongestPrefix(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("Mint() should not panic for longest declared prefix, but got panic: %v", r)
+		}
+	}()
+	id := Mint(PrefixResponse)
+	if len(id) > MaxLen {
+		t.Errorf("longest declared prefix produced id of length %d, exceeds MaxLen %d", len(id), MaxLen)
+	}
+}

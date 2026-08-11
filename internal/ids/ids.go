@@ -5,6 +5,7 @@ package ids
 
 import (
 	"crypto/rand"
+	"fmt"
 	"strings"
 
 	"github.com/oklog/ulid/v2"
@@ -24,11 +25,17 @@ const (
 // headroom and no caller may pack state into an id.
 const MaxLen = 64
 
-func Mint(prefix string) string { return prefix + ulid.MustNew(ulid.Now(), rand.Reader).String() }
+func Mint(prefix string) string {
+	ulidStr := ulid.MustNew(ulid.Now(), rand.Reader).String()
+	id := prefix + ulidStr
+	if len(id) > MaxLen {
+		panic(fmt.Sprintf("id minting: prefix %q produces id of length %d, exceeds MaxLen %d", prefix, len(id), MaxLen))
+	}
+	return id
+}
 
-// Valid guards the request path: a value that cannot have come from Mint cannot
-// match a row, so rejecting it early saves a query and keeps hostile input out
-// of the log.
+// Valid is a cheap pre-filter: it rejects malformed and hostile input before
+// sending it to the query path and log, saving a database roundtrip on invalid ids.
 func Valid(id string) bool {
 	if id == "" || len(id) > MaxLen || strings.ContainsAny(id, " \t\r\n\x00") {
 		return false
