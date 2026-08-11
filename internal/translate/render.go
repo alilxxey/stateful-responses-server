@@ -33,6 +33,19 @@ type RenderOptions struct {
 	// "sent empty on purpose".
 	Instructions *string
 
+	// OpenCallIDs seeds a run before the walk begins: call ids the caller
+	// already knows are open (issued, not yet answered) from context this
+	// render does not itself contain. AppendMessages is the ordinary
+	// source, seeding it from whatever calls its prefix argument leaves
+	// unanswered — the standard shape in the Responses API, where a call
+	// lives in one turn's output and its answer arrives as the NEXT turn's
+	// input, so the render of that next turn never contains the call
+	// itself at all. A direct RenderMessages call passes this only if it
+	// has its own reason to know a call is open. See the Turn boundary
+	// rules on RenderMessages for exactly how this interacts with a run
+	// this render opens on its own.
+	OpenCallIDs []string
+
 	// OnUnknownRole fires once per item dropped because its role is none of
 	// user, system or developer (assistant items never reach this path; see
 	// RenderMessages). The chat template has no branch for any other role
@@ -49,13 +62,11 @@ type RenderOptions struct {
 	// truncation of what a client believes it sent.
 	OnUnknownItem func(string)
 
-	// OnUnknownCallID fires once per function_call_output whose call_id was
-	// never issued by the assistant turn it is replayed against (or was
-	// already matched by an earlier output in the same run) — a "ghost"
-	// output, the ordinary shape of a cancelled parallel tool call or a
-	// user interjection spliced into edited or branched history. It is
+	// OnUnknownCallID fires once per function_call_output whose call_id is
+	// not open — not in OpenCallIDs, and not issued by a tool-calling
+	// assistant turn this render itself flushed — a "ghost" output. It is
 	// dropped rather than rendered: matching is positional, so letting a
-	// ghost occupy a slot in the tool-result run would shift every result
+	// ghost occupy a slot in a tool-result run would shift every result
 	// after it onto the wrong call, which is worse than simply losing the
 	// ghost's own content.
 	OnUnknownCallID func(string)
@@ -76,9 +87,9 @@ type pendingAssistant struct {
 
 // flush emits the accumulated turn as one ChatMessage, if anything was
 // accumulated at all, and resets the accumulator for the next turn. It
-// returns the tool calls the flushed message carried (nil if none): exactly
-// the set of call ids a subsequent run of function_call_output items is
-// expected to answer, tracked by RenderMessages as expectedCallIDs.
+// returns the tool calls the flushed message carried (nil if none): the
+// set of call ids that MAY open a new run, if none is already open; see
+// the Turn boundary rules on RenderMessages.
 func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, []ChatToolCall) {
 	if !p.open {
 		return out, nil
@@ -100,66 +111,83 @@ func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, []ChatToolCa
 
 // RenderMessages walks a conversation's stored items in order and renders
 // them into the chat.completions message array the upstream chat template
-// expects. One assistant turn, however many Responses items it arrived as,
-// collapses into exactly one ChatMessage: a pending assistant message stays
-// open across a reasoning item and any run of function_call items, and is
-// flushed the moment a non-assistant item arrives or the walk ends. Neither
-// a reasoning item that contributes no text (Content empty, only Summary
-// set — the standard shape when the engine does not expose thinking text)
-// nor an assistant message whose text is entirely whitespace opens or
-// extends the pending message: the chat template renders both as nothing,
-// so counting either as "this turn has content" would flush a message that
-// is pure noise on the wire (bare {"role":"assistant"}, or one turn split
-// into two). Padding around REAL text is a different case and is kept
-// byte-for-byte; see PromptHash for where that padding is meant to be
-// stripped instead.
+// expects.
 //
-// N parallel function calls must be replayed as N consecutive tool-role
-// messages in the same order the calls themselves were made, with nothing
-// else interleaved between them: the chat template matches a tool result to
-// its call positionally, by counting tool messages after an assistant turn,
-// never by id, so RenderMessages never sorts or otherwise reorders
-// function_call_output items — the order they arrive in is the order they
-// render in. That run must also never be split by something else arriving
-// between two of its outputs (a stray reasoning item replayed out of order,
-// say): once a tool-call-carrying assistant message is flushed,
-// RenderMessages holds back anything that is not itself a
-// function_call_output — deferring it rather than opening a new pending
-// assistant or rendering it early — until every call the turn actually
-// issued has been answered, then replays the held-back items in their own
-// original order.
+// # Turn boundary rules
 //
-// A function_call_output is matched to that expected set by its own
-// call_id, not merely counted: an output whose call_id was never issued (or
-// was already matched by an earlier output in the same run) is a ghost —
-// ordinary in a cancelled parallel tool call or a user interjection
-// spliced into edited or branched history — and is dropped and reported
-// through OnUnknownCallID rather than rendered. Rendering it anyway would
-// still occupy a position in the run even though matching is positional at
-// the wire level, silently shifting every later real result onto the wrong
-// call; counting outputs instead of matching call ids has the same failure
-// mode, since a ghost would then complete the count one output early and
-// let the run be split after all.
+// Three rounds of fixes to this function each solved one symptom of the
+// same underlying gap: nowhere had the rules of this state machine been
+// written down, so each fix reasoned from a test rather than from a model.
+// These are that model, stated once so a future change has something to
+// check itself against instead of another test to satisfy by accident:
 //
-// Two invariants hold for every item RenderMessages consumes, checked by
-// the tests for the specific scenarios above: first, every item this
-// function discards — an unknown role, an unknown item, a ghost output —
-// is reported through exactly one of OnUnknownRole, OnUnknownItem or
-// OnUnknownCallID; nothing is ever dropped silently. Second, no path
-// through this function may return with items still sitting in the
-// held-back queue: if the input ends while a run is still incomplete (the
-// stored history is truncated, or the run's remaining calls were simply
-// never answered), the wait is abandoned and every held-back item is
-// still rendered, in its original relative order, rather than lost.
+//   - A pending assistant turn accumulates reasoning, tool calls and final
+//     text across however many items it arrives as, and is flushed as
+//     exactly one ChatMessage. A reasoning item (with actual text — see
+//     below) and a function_call item always extend it; an assistant-role
+//     message item extends it only if its text has any non-whitespace
+//     content; every other kind of item flushes it first. A reasoning item
+//     whose Content is empty (only Summary set — the standard shape when
+//     the upstream engine does not expose its raw thinking) and an
+//     assistant message whose text is entirely whitespace both contribute
+//     nothing and do not extend (or open) the pending turn on their own:
+//     the chat template renders both as nothing, so treating either as
+//     real content would flush a message that is pure noise on the wire.
+//   - A run is the state where one or more function_call_output items are
+//     still owed an answer, tracked as expectedCallIDs, a set of call ids.
+//   - A run OPENS in exactly two ways, and only these two: (1)
+//     opts.OpenCallIDs seeds it before the walk begins — call ids the
+//     caller already knows are open from context this render does not
+//     itself contain (see AppendMessages, which seeds it from whatever its
+//     prefix argument leaves unanswered: the ordinary shape in the
+//     Responses API, where a call lives in one turn's OUTPUT and its
+//     answer arrives as the NEXT turn's INPUT, so the render of that next
+//     turn never contains the call itself at all); or (2) a
+//     function_call_output item arrives while no run is open, and flushing
+//     the pending assistant turn at that point yields one or more tool
+//     calls — those become the newly open run.
+//   - While a run is open, only a function_call_output item renders
+//     immediately. Everything else — reasoning, function_call, message,
+//     an unrecognised item — is held back (deferred) in arrival order,
+//     never rendered and never used to open or extend a pending assistant
+//     turn while the run is open.
+//   - A function_call_output's call_id must be a member of the open run
+//     (or, if no run is open at all, must open one by matching a call this
+//     render just flushed) to render as a tool message. One that is not —
+//     a ghost, whether its id appears nowhere in this render, nowhere in
+//     opts.OpenCallIDs, or was already matched earlier in the same run —
+//     is dropped and reported through OnUnknownCallID rather than
+//     rendered, never sorted, never matched by any means other than this
+//     membership check: the chat template matches a tool result to its
+//     call positionally, by counting tool messages after an assistant
+//     turn, never by id, so a ghost rendered inline would occupy a
+//     position and shift every real result after it onto the wrong call —
+//     worse than simply losing the ghost's own content.
+//   - A run CLOSES the instant every id it opened with has been matched.
+//     At that instant, anything held back while it was open is replayed
+//     immediately — spliced back to the front of the remaining walk, ahead
+//     of whatever item comes next — not merely "eventually" and not
+//     reordered to the end of the walk: replaying late instead of at
+//     closure would let a later item (a new user message, say) land ahead
+//     of an item that was actually held back earlier, moving every byte
+//     after it.
+//   - If the walk runs out of items entirely while a run is still open —
+//     the stored history is truncated, or the run's remaining calls simply
+//     have no answer in this render at all — the run is abandoned rather
+//     than left open forever: whatever was held back for it is still
+//     rendered, in its original order, rather than silently lost. This is
+//     the only case in which a run closes without every id it opened with
+//     having been matched.
+//   - Every item this function discards outright — an unknown role, an
+//     unknown item, a ghost output — is reported through exactly one of
+//     OnUnknownRole, OnUnknownItem or OnUnknownCallID; nothing is ever
+//     dropped silently. No path through this function may return with
+//     items still sitting in the held-back queue; the two rules above
+//     (replay at closure, abandon and render at end of input) are jointly
+//     what guarantees that.
 //
-// Callers split a conversation across RenderMessages/AppendMessages calls
-// only at turn boundaries: one response's items (its inputs plus the whole
-// assistant turn it produced) must never be split across two calls. Doing
-// so anyway is not a supported input shape — RenderMessages's per-call
-// pending-turn accumulator has no memory of a still-open turn from an
-// earlier call, so a turn split that way renders as more than one assistant
-// message where an unsplit render of the same items would merge them into
-// one. See AppendMessages for the corresponding prefix contract.
+// See AppendMessages for the corresponding rule about splitting a
+// conversation across more than one RenderMessages/AppendMessages call.
 func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 	var out []ChatMessage
 	if opts.Instructions != nil {
@@ -167,12 +195,19 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 	}
 
 	var pending pendingAssistant
-	// expectedCallIDs is the set of call ids the last flushed tool-calling
-	// assistant turn issued and has not yet been answered for. While it is
-	// non-empty, only a function_call_output may render; everything else is
-	// held in deferred, in arrival order, and replayed once the set empties
-	// (or, failing that, once input runs out — see the forced drain below).
+	// expectedCallIDs is the open run's membership; see the Turn boundary
+	// rules above. It starts seeded from opts.OpenCallIDs rather than nil,
+	// so a run opened by an earlier, separately rendered turn behaves
+	// exactly like a run this render opens itself: the same deferral,
+	// matching, ghost-reporting and replay-at-closure logic applies either
+	// way, with no special case for which one seeded it.
 	var expectedCallIDs map[string]struct{}
+	if len(opts.OpenCallIDs) > 0 {
+		expectedCallIDs = make(map[string]struct{}, len(opts.OpenCallIDs))
+		for _, id := range opts.OpenCallIDs {
+			expectedCallIDs[id] = struct{}{}
+		}
+	}
 	var deferred []HistoryItem
 
 	flushAndTrack := func(out []ChatMessage) []ChatMessage {
@@ -190,11 +225,11 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 	queue := append([]HistoryItem(nil), items...)
 	for len(queue) > 0 || len(deferred) > 0 {
 		if len(queue) == 0 {
-			// The run expectedCallIDs describes can never complete: input
-			// ran out before every call it issued was answered. Abandon the
-			// wait and render whatever was held back instead of leaving it
-			// stranded in deferred, which is the one outcome this function
-			// must never reach; see the invariant in the doc comment above.
+			// The open run can never complete: input ran out before every
+			// call it opened with was answered. Abandon it and render
+			// whatever was held back instead of leaving it stranded in
+			// deferred, which is the one outcome this function must never
+			// reach; see the Turn boundary rules above.
 			expectedCallIDs = nil
 			queue, deferred = deferred, nil
 		}
@@ -262,7 +297,7 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			out = flushAndTrack(out)
 
 			callID := item.FunctionCallOutput.CallID
-			if _, expected := expectedCallIDs[callID]; !expected {
+			if _, open := expectedCallIDs[callID]; !open {
 				// A ghost: dropped and reported rather than rendered, so it
 				// cannot occupy a position in the run and shift everything
 				// after it onto the wrong call.
@@ -284,6 +319,10 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			})
 
 			if len(expectedCallIDs) == 0 && len(deferred) > 0 {
+				// The run just closed: replay what it held back immediately,
+				// ahead of whatever this render's own remaining items are,
+				// rather than waiting for input to run out. See the Turn
+				// boundary rules above for why the timing matters.
 				queue = append(append([]HistoryItem(nil), deferred...), queue...)
 				deferred = nil
 			}
@@ -374,6 +413,20 @@ func unknownItemLabel(item Item) string {
 // response's items are always a whole assistant turn plus its inputs, never
 // half of one on either side of prefix.
 //
+// A turn boundary is not the same thing as a closed run, though. In the
+// Responses API a tool call's own function_call item is emitted as part of
+// the turn that MADE the call, but the matching function_call_output is
+// input to the NEXT turn — so a perfectly ordinary, contract-compliant
+// prefix/delta split routinely lands with an open run straddling the
+// boundary: the call in prefix, its answer at the very start of items.
+// AppendMessages accounts for that by scanning prefix for exactly the call
+// ids it leaves unanswered (an assistant message's tool_calls not yet
+// matched by a following tool message) and seeding RenderMessages'
+// opts.OpenCallIDs with them, so those outputs are recognised as answering
+// an already-open run rather than being treated as ghosts with nothing to
+// match. See RenderMessages's Turn boundary rules for what OpenCallIDs
+// does from there.
+//
 // Instructions render as the leading message of the very first turn only.
 // The call that starts a conversation from nothing passes an empty prefix,
 // and AppendMessages honours opts.Instructions in exactly that case, the
@@ -386,7 +439,46 @@ func AppendMessages(prefix []ChatMessage, items []HistoryItem, opts RenderOption
 	if len(prefix) > 0 {
 		opts.Instructions = nil
 	}
+	opts.OpenCallIDs = unansweredCallIDs(prefix)
 	return ConcatMessages(prefix, RenderMessages(items, opts))
+}
+
+// unansweredCallIDs scans prefix in order and returns the call ids of every
+// assistant tool_calls entry that no later tool message in prefix answers.
+// Given turn-boundary-compliant history this is always just the most recent
+// assistant message's own calls (an earlier turn cannot have ended without
+// answering its own), but the scan itself does not assume that: it walks
+// the whole slice so a caller that violates the turn-boundary contract
+// still gets a real answer rather than one correct only by construction.
+func unansweredCallIDs(prefix []ChatMessage) []string {
+	open := make(map[string]struct{})
+	var order []string
+	for _, m := range prefix {
+		switch m.Role {
+		case ChatRoleAssistant:
+			for _, c := range m.ToolCalls {
+				if c.ID == "" {
+					continue
+				}
+				if _, seen := open[c.ID]; !seen {
+					order = append(order, c.ID)
+				}
+				open[c.ID] = struct{}{}
+			}
+		case ChatRoleTool:
+			delete(open, m.ToolCallID)
+		}
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(open))
+	for _, id := range order {
+		if _, still := open[id]; still {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // ConcatMessages joins prefix and messages into a new slice. It never

@@ -234,18 +234,21 @@ func TestRenderMessagesIsByteDeterministicAcrossRuns(t *testing.T) {
 // half of the same determinism property: rendering a conversation from a
 // snapshot plus a delta must produce bytes identical to rendering it from
 // scratch, or a prefix-cache lookup keyed on one would silently miss the
-// other.
+// other. The fixture splits a tool call across the boundary the way the
+// Responses API actually shapes it — turn1's OUTPUT makes the call, turn2's
+// INPUT carries the answer — rather than keeping the call and its result
+// inside one turn's own items, which is the ordinary shape this property
+// exists to protect and the one earlier versions of this fixture never
+// actually exercised.
 func TestAppendMessagesFromSnapshotMatchesFromScratchByteForByte(t *testing.T) {
 	turn1 := []HistoryItem{
 		hist("resp_1", 0, 0, msg(ChatRoleUser, "first question")),
-		hist("resp_1", 1, 0, msg(ChatRoleAssistant, "first answer")),
+		hist("resp_1", 1, 0, reasoning("thinking")),
+		hist("resp_1", 1, 1, call("call_x", "lookup", `{"q":"y"}`)),
 	}
 	turn2 := []HistoryItem{
-		hist("resp_2", 0, 0, msg(ChatRoleUser, "second question")),
-		hist("resp_2", 1, 0, reasoning("thinking again")),
-		hist("resp_2", 1, 1, call("call_x", "lookup", `{"q":"y"}`)),
-		hist("resp_2", 1, 2, callOut("call_x", "42")),
-		hist("resp_2", 1, 3, msg(ChatRoleAssistant, "second answer")),
+		hist("resp_2", 0, 0, callOut("call_x", "42")),
+		hist("resp_2", 1, 0, msg(ChatRoleAssistant, "second answer")),
 	}
 
 	allItems := append(append([]HistoryItem{}, turn1...), turn2...)
@@ -259,9 +262,16 @@ func TestAppendMessagesFromSnapshotMatchesFromScratchByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalMessages: unexpected error: %v", err)
 	}
+	t.Logf("from scratch:    %s", fromScratch)
+	t.Logf("from snapshot:   %s", fromSnapshot)
 
 	if !bytes.Equal(fromScratch, fromSnapshot) {
 		t.Fatalf("snapshot+delta rendering diverged from from-scratch rendering:\nscratch  %s\nsnapshot %s", fromScratch, fromSnapshot)
+	}
+
+	want := `[{"role":"user","content":"first question"},{"role":"assistant","reasoning_content":"thinking","tool_calls":[{"id":"call_x","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"y\"}"}}]},{"role":"tool","content":"42","tool_call_id":"call_x"},{"role":"assistant","content":"second answer"}]`
+	if string(fromScratch) != want {
+		t.Fatalf("rendering mismatch:\n got  %s\n want %s", fromScratch, want)
 	}
 }
 
@@ -544,23 +554,29 @@ func TestToolResultsPreserveArrivalOrderNotCallIDOrder(t *testing.T) {
 // TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary is
 // fix round 1's Minor 7. AppendMessages's own contract (documented on the
 // function) says callers split only at turn boundaries: one response's
-// items are never divided across a prefix/delta boundary. This test
-// deliberately violates that contract and pins the documented consequence —
-// snapshot+delta splits the turn into two assistant messages where a
-// from-scratch render of the same items merges them into one — as an
-// asserted fact instead of an untested blind spot in the byte-equality
-// property the sibling test (...FromSnapshotMatchesFromScratchByteForByte)
-// guarantees only for contract-compliant splits.
+// items are never divided across a prefix/delta boundary — a stronger
+// condition than merely "an open run may straddle the boundary", which is
+// the normal, supported shape AppendMessages's OpenCallIDs seeding exists
+// for (see TestAppendMessagesRendersANormalTwoTurnToolConversation...).
+// Here call_a and call_b are ONE assistant turn's two parallel calls, split
+// so that call_a lands alone in part1 and call_b lands with BOTH outputs in
+// part2: no single response's own items land intact on either side. This
+// test deliberately violates that stronger contract and pins the
+// documented consequence — snapshot+delta renders call_a and call_b as two
+// separate assistant turns where a from-scratch render of the same items
+// merges them into one — as an asserted fact instead of an untested blind
+// spot in the byte-equality property the sibling test
+// (...FromSnapshotMatchesFromScratchByteForByte) guarantees only for
+// contract-compliant splits.
 //
-// Fix round 2 changed WHICH bytes this test pins, not whether it passes:
-// call_a's own function_call item lands in part1, so when part2 is
-// rendered on its own (as AppendMessages does), call_a's output looks
-// exactly like a ghost — a call_id that render call never saw issued — and
-// is now correctly dropped and reported rather than rendered. That is a
-// second, independent consequence of violating the split-at-turn-boundaries
-// contract, not a regression: call_a's output was never going to be
-// matched correctly once its call and its output were rendered by two
-// different calls with no shared state.
+// Fix round 3 changed WHICH bytes this test pins, again: call_a's output
+// no longer looks like a ghost. AppendMessages now seeds OpenCallIDs from
+// whatever part1 (the snapshot) leaves unanswered, which is exactly
+// call_a, so call_a's output in part2 is recognised as answering that open
+// call rather than being dropped. Round 2's version of this test asserted
+// the opposite (call_a's output silently lost, reported as a ghost) — that
+// was the exact bug fix round 3 exists to fix, reproduced by this very
+// fixture, not a coincidence.
 func TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary(t *testing.T) {
 	part1 := []HistoryItem{hist("resp_1", 1, 0, call("call_a", "lookup", `{}`))}
 	part2 := []HistoryItem{
@@ -593,14 +609,16 @@ func TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary(t *t
 		t.Fatalf("from-scratch render mismatch:\n got  %s\n want %s", fromScratch, wantScratch)
 	}
 
-	// call_a's output is gone (a ghost from part2's own point of view) and
-	// reported; only call_b's real output survives.
-	wantSnapshot := `[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"assistant","tool_calls":[{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"b-out","tool_call_id":"call_b"}]`
+	// call_a's output is recognised (it answers part1's own open call) and
+	// renders right after it; call_b opens and closes its own separate run
+	// inside part2. Two assistant turns instead of from-scratch's one, but
+	// no ghost, no lost result.
+	wantSnapshot := `[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"a-out","tool_call_id":"call_a"},{"role":"assistant","tool_calls":[{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"b-out","tool_call_id":"call_b"}]`
 	if string(fromSnapshot) != wantSnapshot {
 		t.Fatalf("snapshot+delta render mismatch:\n got  %s\n want %s", fromSnapshot, wantSnapshot)
 	}
-	if len(ghosts) != 1 || ghosts[0] != "call_a" {
-		t.Fatalf("OnUnknownCallID = %v, want [call_a]", ghosts)
+	if len(ghosts) != 0 {
+		t.Fatalf("OnUnknownCallID = %v, want none: call_a's output legitimately answers part1's open call", ghosts)
 	}
 }
 
@@ -775,5 +793,133 @@ func TestOrphanOutputWithNoPrecedingCallIsDroppedAndReported(t *testing.T) {
 	}
 	if len(ghosts) != 1 || ghosts[0] != "call_orphan" {
 		t.Fatalf("OnUnknownCallID = %v, want [call_orphan]", ghosts)
+	}
+}
+
+// TestAppendMessagesRendersATwoCallToolConversationIdenticallyFromScratchAndIncrementally
+// is fix round 3's new Critical finding, and the exact shape the reviewer
+// measured: in the Responses API a tool call's function_call item is part
+// of the turn that MADE the call, but its function_call_output is INPUT to
+// the NEXT turn, so the ordinary incremental render of turn two is a run of
+// outputs with no function_call anywhere in that render at all. Before this
+// fix, both outputs were misclassified as ghosts and dropped; the model
+// would have seen two calls it was never shown an answer to.
+func TestAppendMessagesRendersATwoCallToolConversationIdenticallyFromScratchAndIncrementally(t *testing.T) {
+	turn1 := []HistoryItem{
+		hist("resp_1", 0, 0, msg(ChatRoleUser, "checking weather")),
+		hist("resp_1", 1, 0, reasoning("thinking about two cities")),
+		hist("resp_1", 1, 1, call("call_a", "get_weather", `{"city":"nyc"}`)),
+		hist("resp_1", 1, 2, call("call_b", "get_weather", `{"city":"sf"}`)),
+	}
+	// turn2's own items contain no function_call at all: both outputs
+	// answer calls made by turn1, already sitting in the prefix by the time
+	// this turn is rendered.
+	turn2 := []HistoryItem{
+		hist("resp_2", 0, 0, callOut("call_a", "72F")),
+		hist("resp_2", 0, 1, callOut("call_b", "61F")),
+		hist("resp_2", 1, 0, msg(ChatRoleAssistant, "it's 72F in nyc and 61F in sf")),
+	}
+
+	allItems := append(append([]HistoryItem{}, turn1...), turn2...)
+	fromScratch, err := MarshalMessages(RenderMessages(allItems, RenderOptions{}))
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+
+	var ghosts []string
+	snapshot := RenderMessages(turn1, RenderOptions{})
+	fromSnapshot, err := MarshalMessages(AppendMessages(snapshot, turn2, RenderOptions{
+		OnUnknownCallID: func(callID string) { ghosts = append(ghosts, callID) },
+	}))
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+	t.Logf("from scratch:  %s", fromScratch)
+	t.Logf("incremental:   %s", fromSnapshot)
+
+	want := `[{"role":"user","content":"checking weather"},{"role":"assistant","reasoning_content":"thinking about two cities","tool_calls":[{"id":"call_a","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"nyc\"}"}},{"id":"call_b","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"sf\"}"}}]},{"role":"tool","content":"72F","tool_call_id":"call_a"},{"role":"tool","content":"61F","tool_call_id":"call_b"},{"role":"assistant","content":"it's 72F in nyc and 61F in sf"}]`
+	if string(fromScratch) != want {
+		t.Fatalf("from-scratch render mismatch:\n got  %s\n want %s", fromScratch, want)
+	}
+	if string(fromSnapshot) != want {
+		t.Fatalf("incremental render mismatch:\n got  %s\n want %s", fromSnapshot, want)
+	}
+	if !bytes.Equal(fromScratch, fromSnapshot) {
+		t.Fatalf("from-scratch and incremental renders of a normal two-turn tool conversation must be byte-identical:\nscratch %s\nincr    %s", fromScratch, fromSnapshot)
+	}
+	if len(ghosts) != 0 {
+		t.Fatalf("OnUnknownCallID = %v, want none: both outputs answer calls open in the prefix", ghosts)
+	}
+}
+
+// TestAppendMessagesAcceptsAPrefixCallAnswerButDropsAGenuineOrphan is fix
+// round 3's required proof for the orphan/prefix distinction: a call
+// answered entirely within the prefix (fully closed, nothing left open)
+// establishes there is no ambient "anything goes" mode — an output for a
+// call id that appears in neither this render nor the prefix is still a
+// genuine orphan, dropped and reported, exactly as it always was. The
+// earlier version of this coverage (TestOrphanOutputWithNoPrecedingCallIs...)
+// never went through AppendMessages or a real prefix at all, so it could
+// not by itself distinguish "no run open anywhere" from "a run is open in
+// the prefix, but this id is not it".
+func TestAppendMessagesAcceptsAPrefixCallAnswerButDropsAGenuineOrphan(t *testing.T) {
+	// The prefix's own call is already fully answered inside the prefix
+	// itself: unansweredCallIDs(prefix) must come back empty, not "call_x".
+	prefix := RenderMessages([]HistoryItem{
+		hist("resp_0", 1, 0, call("call_x", "lookup", `{}`)),
+		hist("resp_0", 1, 1, callOut("call_x", "x-out")),
+	}, RenderOptions{})
+
+	items := []HistoryItem{hist("resp_1", 0, 0, callOut("call_orphan", "nothing to match"))}
+	var ghosts []string
+	got, err := MarshalMessages(AppendMessages(prefix, items, RenderOptions{
+		OnUnknownCallID: func(callID string) { ghosts = append(ghosts, callID) },
+	}))
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+
+	want, err := MarshalMessages(prefix)
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("a genuine orphan must render nothing at all:\n got  %s\n want %s", got, want)
+	}
+	if len(ghosts) != 1 || ghosts[0] != "call_orphan" {
+		t.Fatalf("OnUnknownCallID = %v, want [call_orphan]: an id in neither the render nor the (fully-answered) prefix is still an orphan", ghosts)
+	}
+}
+
+// TestDeferredItemsReplayAtRunClosureNotAtEndOfInput is fix round 3's
+// Important finding: round 1's own mutation table caught a mutant that
+// removed the early replay (at the instant a run closes) and left only the
+// end-of-input fallback, but round 2's rewrite of the fixture happened to
+// put nothing after the run's natural completion point, so that mutant
+// silently stopped being caught. Here a user message follows the run's
+// completion within the SAME render: replaying late (only once the whole
+// walk is exhausted) would let that user message render BEFORE the held
+// reasoning item instead of after it, reordering the prefix.
+func TestDeferredItemsReplayAtRunClosureNotAtEndOfInput(t *testing.T) {
+	items := []HistoryItem{
+		hist("resp_1", 1, 0, call("call_a", "lookup", `{}`)),
+		hist("resp_1", 1, 1, call("call_b", "lookup", `{}`)),
+		hist("resp_1", 1, 2, callOut("call_a", "a-out")),
+		hist("resp_1", 1, 3, reasoning("stray thought")),
+		hist("resp_1", 1, 4, callOut("call_b", "b-out")),
+		hist("resp_1", 0, 5, msg(ChatRoleUser, "next question")),
+	}
+
+	got, err := MarshalMessages(RenderMessages(items, RenderOptions{}))
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+
+	// The reasoning item, held back while the run was open, must reappear
+	// the instant the run closes (right after tool(b), still ahead of the
+	// user message that arrived later in the walk) rather than after it.
+	want := `[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"a-out","tool_call_id":"call_a"},{"role":"tool","content":"b-out","tool_call_id":"call_b"},{"role":"assistant","reasoning_content":"stray thought"},{"role":"user","content":"next question"}]`
+	if string(got) != want {
+		t.Fatalf("held item did not replay at run closure:\n got  %s\n want %s", got, want)
 	}
 }
