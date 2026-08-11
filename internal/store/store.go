@@ -43,6 +43,12 @@ var (
 	// ErrNoJob is returned by ClaimJob when no job is currently claimable. It is
 	// an ordinary idle signal, not a failure, and must not be logged as an error.
 	ErrNoJob = errors.New("store: no claimable job")
+
+	// ErrUnreachable marks a well-formed target that could not be reached, as
+	// opposed to a malformed DSN or pool configuration. Callers use errors.Is
+	// against this to tell an outage, worth retrying, from a misconfiguration
+	// that will never fix itself.
+	ErrUnreachable = errors.New("store: unreachable")
 )
 
 // Status is the lifecycle state of a response. The set is closed and mirrors the

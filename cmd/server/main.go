@@ -30,7 +30,8 @@ var (
 
 // openStore is supplied by the build that links a concrete persistence backend.
 // While it is nil the server still serves the store:false path in full, which is
-// the same degradation the design requires when Postgres is unreachable.
+// the same degradation attachStore applies when a configured Postgres exists
+// but cannot be reached: only a DSN that cannot be parsed is treated as fatal.
 var openStore func(ctx context.Context, opts config.Postgres) (store.Store, error)
 
 func main() {
@@ -82,20 +83,11 @@ func run() error {
 
 	readiness := obs.NewReadiness()
 
-	var persistence store.Store
-	switch {
-	case !cfg.Postgres.Configured():
-		log.Warn("no postgres dsn configured, stateful request paths are unavailable")
-	case openStore == nil:
-		log.Warn("postgres dsn configured but no persistence backend is linked in this build")
-	default:
-		persistence, err = openStore(ctx, cfg.Postgres)
-		if err != nil {
-			return fmt.Errorf("store: %w", err)
-		}
-		defer persistence.Close()
-		readiness.AddCheck("postgres", persistence.Ping)
+	persistence, closeStore, err := attachStore(ctx, log, readiness, cfg.Postgres)
+	if err != nil {
+		return err
 	}
+	defer closeStore()
 
 	var hot *cache.Cache
 	if cfg.Redis.Configured() {

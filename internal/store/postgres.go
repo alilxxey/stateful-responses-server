@@ -38,8 +38,11 @@ type Postgres struct {
 var _ Store = (*Postgres)(nil)
 
 // OpenPostgres builds the pool and confirms it is reachable before returning,
-// so a pod that cannot see the database fails at startup rather than on the
-// first request.
+// so a caller learns about a bad database at startup rather than on the first
+// request. A ping failure is wrapped in ErrUnreachable so the caller can tell
+// an outage on an otherwise well-formed target apart from a DSN or pool
+// configuration that will never resolve itself; what to do about each is the
+// caller's policy, not this function's.
 func OpenPostgres(ctx context.Context, opts PostgresOptions) (*Postgres, error) {
 	cfg, err := pgxpool.ParseConfig(opts.DSN)
 	if err != nil {
@@ -64,7 +67,7 @@ func OpenPostgres(ctx context.Context, opts PostgresOptions) (*Postgres, error) 
 	p := &Postgres{pool: pool, q: sqlcgen.New(pool)}
 	if err := p.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("store: ping: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrUnreachable, err)
 	}
 	return p, nil
 }

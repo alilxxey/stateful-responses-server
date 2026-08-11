@@ -328,6 +328,11 @@ func TestOpenPostgresRejectsInvalidDSN(t *testing.T) {
 	if err == nil {
 		t.Fatal("OpenPostgres(invalid dsn) = nil error, want a parse failure")
 	}
+	// A malformed DSN is a misconfiguration, not an outage: a caller retrying
+	// it would spin forever, so it must never classify as ErrUnreachable.
+	if errors.Is(err, ErrUnreachable) {
+		t.Fatalf("OpenPostgres(invalid dsn) = %v, want an error NOT matching ErrUnreachable", err)
+	}
 }
 
 func TestOpenPostgresFailsOnUnreachableHost(t *testing.T) {
@@ -345,6 +350,11 @@ func TestOpenPostgresFailsOnUnreachableHost(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("OpenPostgres(unreachable host) = nil error, want a ping failure")
+	}
+	// A well-formed but unreachable target is an outage a caller may choose to
+	// retry, which is exactly what errors.Is against ErrUnreachable is for.
+	if !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("OpenPostgres(unreachable host) = %v, want an error matching ErrUnreachable", err)
 	}
 }
 
