@@ -1,0 +1,190 @@
+// Package testpg is the one place in this tree that opens a real database
+// for tests. Every storage and API integration test runs against actual
+// Postgres, never a mock: an earlier version of this service shipped 197
+// green tests with two critical bugs live in production because its history
+// resolver was a mock that agreed with whatever the test expected rather
+// than with what a real recursive query returns. A skip here must show up
+// as a skip in the run's output, because a green run that quietly tested
+// nothing is exactly that same failure under a different name.
+package testpg
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	// database/sql needs a driver registered under the "pgx" name for goose,
+	// which drives migrations through database/sql rather than through pgx's
+	// own pool interface.
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+	"github.com/testcontainers/testcontainers-go"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/migrations"
+)
+
+// envDSN names the escape hatch that lets a developer or CI point at a
+// database that already exists, instead of paying for a container on every
+// run. It is also the name this package tells the reader to set when
+// neither a URL nor Docker is available.
+const envDSN = "TEST_DATABASE_URL"
+
+// DB is the shared handle every test in the binary reuses.
+type DB struct {
+	Store *store.Postgres
+	Pool  *pgxpool.Pool
+	DSN   string
+}
+
+var (
+	once       sync.Once
+	shared     *DB
+	skipReason string
+	setupErr   error
+)
+
+// Open returns the database handle shared by the whole test binary,
+// bootstrapping it on the first call. It truncates every table before this
+// test runs and again once it finishes via t.Cleanup, so tests never depend
+// on execution order or on what a previous test happened to leave behind.
+//
+// Resolution order: TEST_DATABASE_URL when set, a testcontainers-managed
+// Postgres when Docker is reachable, or a skip naming both escape hatches
+// when neither is available. The third case is not a failure: a machine
+// with no reachable database and no Docker cannot run this suite, and
+// forcing a hard failure there would make an environment fact look like a
+// defect in the code. It is also not silently passing: t.Skip leaves an
+// unmistakable mark in the test output.
+func Open(t *testing.T) *DB {
+	t.Helper()
+
+	once.Do(func() {
+		shared, skipReason, setupErr = bootstrap()
+	})
+
+	if skipReason != "" {
+		t.Skip(skipReason)
+	}
+	if setupErr != nil {
+		t.Fatalf("testpg: %v", setupErr)
+	}
+
+	shared.Truncate(t)
+	t.Cleanup(func() { shared.Truncate(t) })
+	return shared
+}
+
+// bootstrap resolves a DSN, applies migrations from the embedded filesystem
+// and opens the store the whole binary shares. sync.Once in Open runs this
+// at most once per binary, so whatever it decides - a handle, a skip, or an
+// error - is final for the run.
+func bootstrap() (*DB, string, error) {
+	ctx := context.Background()
+
+	dsn := os.Getenv(envDSN)
+	if dsn == "" {
+		if !dockerAvailable(ctx) {
+			return nil, fmt.Sprintf(
+				"testpg: no database available for this run; set %s=postgres://user:pass@host:port/db?sslmode=disable to point at a running Postgres, or make Docker reachable so testcontainers-go can start one",
+				envDSN,
+			), nil
+		}
+
+		started, err := startContainer(ctx)
+		if err != nil {
+			return nil, "", fmt.Errorf("testpg: start postgres container: %w", err)
+		}
+		dsn = started
+	}
+
+	if err := migrate(ctx, dsn); err != nil {
+		return nil, "", err
+	}
+
+	pg, err := store.OpenPostgres(ctx, store.PostgresOptions{DSN: dsn})
+	if err != nil {
+		return nil, "", fmt.Errorf("testpg: open store: %w", err)
+	}
+
+	return &DB{Store: pg, Pool: pg.Pool(), DSN: dsn}, "", nil
+}
+
+// dockerAvailable reports whether a container can plausibly be started. It
+// mirrors testcontainers.SkipIfProviderIsNotHealthy but is not itself tied
+// to a *testing.T, since the caller is a package-level bootstrap shared by
+// every test rather than one test function; the recover matches that
+// helper's own doc comment, which warns that the provider lookup can panic
+// outright when Docker is entirely absent rather than return an error.
+func dockerAvailable(ctx context.Context) (available bool) {
+	defer func() {
+		if recover() != nil {
+			available = false
+		}
+	}()
+
+	provider, err := testcontainers.ProviderDocker.GetProvider()
+	if err != nil {
+		return false
+	}
+	return provider.Health(ctx) == nil
+}
+
+// startContainer runs a disposable Postgres and returns a DSN for it.
+// wait.ForListeningPort is the only readiness check needed here: goose and
+// the pool each retry their own first connection, so the container only
+// has to prove its port is open before this function hands back a
+// connection string.
+func startContainer(ctx context.Context) (string, error) {
+	ctr, err := tcpostgres.Run(ctx, "postgres:17-alpine",
+		testcontainers.WithWaitStrategy(wait.ForListeningPort("5432/tcp")),
+	)
+	if err != nil {
+		return "", err
+	}
+	return ctr.ConnectionString(ctx, "sslmode=disable")
+}
+
+// migrate applies every migration under migrations.FS to dsn using the
+// embedded filesystem rather than a path on disk, so this runs the same way
+// no matter which package's test invoked it. It is idempotent: goose
+// records the applied set inside the target database, so pointing this at
+// an already-migrated database - TEST_DATABASE_URL in particular - is a
+// no-op rather than an error.
+func migrate(ctx context.Context, dsn string) error {
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return fmt.Errorf("testpg: open migration connection: %w", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	goose.SetBaseFS(migrations.FS)
+	goose.SetLogger(goose.NopLogger())
+	if err := goose.SetDialect("postgres"); err != nil {
+		return fmt.Errorf("testpg: goose dialect: %w", err)
+	}
+	if err := goose.UpContext(ctx, sqlDB, migrations.Dir); err != nil {
+		return fmt.Errorf("testpg: apply migrations: %w", err)
+	}
+	return nil
+}
+
+// Truncate clears every table the store touches. Truncating a partitioned
+// parent cascades to its monthly children, so the current partition list
+// never needs to appear here, and CASCADE follows the foreign keys that
+// items, prefix_blobs and jobs hold onto responses so a fixed truncation
+// order is unnecessary. Open calls this before and after every test.
+func (d *DB) Truncate(t *testing.T) {
+	t.Helper()
+
+	const stmt = "truncate table items, prefix_blobs, jobs, responses, conversations restart identity cascade"
+	if _, err := d.Pool.Exec(context.Background(), stmt); err != nil {
+		t.Fatalf("testpg: truncate: %v", err)
+	}
+}
