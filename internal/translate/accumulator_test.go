@@ -592,66 +592,64 @@ func TestClosedMessageAppendsRefusalPartWhenPresent(t *testing.T) {
 // are now two tests, on purpose, so a future edit cannot silently re-merge
 // the fixable case back into the genuinely-lost one) ---
 
-// TestSingleChunkOneMarkerPairRoutesContentBeforeReasoning is the C-1
-// regression test: ONE upstream chunk contains a complete
-// "content<think>reasoning</think>content" sequence, with LEADING content
-// before the marker. Because nothing was open before this chunk arrived,
-// ROUTING ORDER's default (content first when nothing, or a message, was
-// already open) applies, and the resulting message item — carrying "before"
-// and "after" merged with no separator, which is the genuinely unavoidable
-// half of this shape (see TWO MARKERS IN ONE BUFFER) — is opened, and
-// closed, BEFORE the reasoning item opens: the model wrote "before" first,
-// so it gets the lower output_index. Before the fix, this exact input
-// produced a reasoning item at index 0 and the message at index 1, the
-// inverted order this test now guards against by construction, not just by
-// asserting the final item list (see TestReasoningSpanBeforeContentSpanWhenReasoningAlreadyOpen
-// and TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen below for the
-// two-call versions of the same rule, which the fix also had to preserve).
-func TestSingleChunkOneMarkerPairRoutesContentBeforeReasoning(t *testing.T) {
+// TestSingleChunkMarkerLeadingOnePairRoutesReasoningFirst is fix round 2's
+// required regression test: ONE upstream chunk, nothing open beforehand,
+// containing a complete "<think>reasoning</think>content" sequence with NO
+// leading content before the marker — the normal shape of the FIRST chunk
+// of an inline-think turn, since a reasoning model thinks before it
+// answers. Round 1's fix made this emit the message FIRST and reasoning
+// second, exactly the failure this component exists to prevent: a client
+// that finalises a turn on the message's own done event would render the
+// answer complete with the thinking demoted to trailing junk it may not
+// even render. This test's absence in round 1 is why that shipped — the
+// only marker-leading case tested then was the two-pair one below, and it
+// happened to look identical in event-count and structure regardless of
+// which span went first, so nothing forced the ordering itself to be
+// checked against the source text's own shape.
+func TestSingleChunkMarkerLeadingOnePairRoutesReasoningFirst(t *testing.T) {
 	a, _ := newTestAccumulator("inline_think")
 
-	events, err := a.Ingest(contentChunk("before<think>THINK</think>after"))
+	events, err := a.Ingest(contentChunk("<think>thinking</think>answer"))
 	if err != nil {
 		t.Fatalf("Ingest: unexpected error: %v", err)
 	}
 
-	mID := "msg_00000000000000000000000001"
-	rID := "rs_00000000000000000000000002"
+	rID := "rs_00000000000000000000000001"
+	mID := "msg_00000000000000000000000002"
 	assertEvents(t, events, []wantEvent{
-		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
-		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
-		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"delta":"beforeafter","logprobs":[]}`},
-		{EventOutputTextDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"text":"beforeafter","logprobs":[]}`},
-		{EventContentPartDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"beforeafter","annotations":[]}}`},
-		{EventOutputItemDone, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"completed","content":[{"type":"output_text","text":"beforeafter","annotations":[]}]}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
-		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
-		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"delta":"THINK"}`},
-		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":1,"content_index":0,"delta":"THINK"}`},
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
+		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"delta":"thinking"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"delta":"thinking"}`},
+		{EventReasoningSummaryTextDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"text":"thinking"}`},
+		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"thinking"}}`},
+		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"thinking"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"thinking"}],"content":[{"type":"reasoning_text","text":"thinking"}],"status":"completed"}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"answer","logprobs":[]}`},
 	})
 
 	items := a.Items()
 	if len(items) != 2 {
 		t.Fatalf("len(Items()) = %d, want 2", len(items))
 	}
-	if items[0].Message == nil || items[0].Message.Content[0].Text != "beforeafter" || items[0].Message.Status != ItemStatusCompleted {
-		t.Errorf("item 0 = %+v, want a completed message %q (the model's own text belongs at the lower index, even merged)", items[0].Message, "beforeafter")
+	if items[0].Reasoning == nil || items[0].Reasoning.Content[0].Text != "thinking" || items[0].Reasoning.Status != ItemStatusCompleted {
+		t.Errorf("item 0 = %+v, want a completed reasoning item %q at the LOWER index: the model thought before it answered", items[0].Reasoning, "thinking")
 	}
-	if items[1].Reasoning == nil || items[1].Reasoning.Content[0].Text != "THINK" || items[1].Reasoning.Status != ItemStatusInProgress {
-		t.Errorf("item 1 = %+v, want an in_progress reasoning item %q", items[1].Reasoning, "THINK")
+	if items[1].Message == nil || items[1].Message.Content[0].Text != "answer" || items[1].Message.Status != ItemStatusInProgress {
+		t.Errorf("item 1 = %+v, want an in_progress message %q", items[1].Message, "answer")
 	}
 }
 
-// TestSingleChunkTwoMarkerPairsCollapseWithDefaultOrdering is the genuinely
-// lossy TWO MARKERS IN ONE BUFFER case, kept deliberately separate from the
-// one above: "<think>A</think>x<think>B</think>" has NO leading content
-// before the first marker, so there is no "this text came first" signal to
-// anchor an order to at all, unlike the one-marker case. ROUTING ORDER's
-// same "nothing open → content first" default still applies here — for
-// consistency, not because it is provably correct for this shape — and this
-// test pins that default explicitly rather than leaving the two shapes
-// conflated under one assertion.
-func TestSingleChunkTwoMarkerPairsCollapseWithDefaultOrdering(t *testing.T) {
+// TestSingleChunkMarkerLeadingTwoPairsRoutesReasoningFirst is the same
+// marker-leading shape with a SECOND reasoning span later in the same
+// buffer: "<think>A</think>x<think>B</think>" has no leading content either,
+// so reasoning-first is correct here for the same positive reason as the
+// test above, not merely a default — see TWO MARKERS IN ONE BUFFER for why
+// the two spans "A" and "B" still concatenate into one reasoning item
+// regardless.
+func TestSingleChunkMarkerLeadingTwoPairsRoutesReasoningFirst(t *testing.T) {
 	a, _ := newTestAccumulator("inline_think")
 
 	events, err := a.Ingest(contentChunk("<think>A</think>x<think>B</think>"))
@@ -659,30 +657,78 @@ func TestSingleChunkTwoMarkerPairsCollapseWithDefaultOrdering(t *testing.T) {
 		t.Fatalf("Ingest: unexpected error: %v", err)
 	}
 
-	mID := "msg_00000000000000000000000001"
-	rID := "rs_00000000000000000000000002"
+	rID := "rs_00000000000000000000000001"
+	mID := "msg_00000000000000000000000002"
 	assertEvents(t, events, []wantEvent{
-		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
-		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
-		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"delta":"x","logprobs":[]}`},
-		{EventOutputTextDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"text":"x","logprobs":[]}`},
-		{EventContentPartDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"x","annotations":[]}}`},
-		{EventOutputItemDone, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"completed","content":[{"type":"output_text","text":"x","annotations":[]}]}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
-		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
-		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"delta":"AB"}`},
-		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":1,"content_index":0,"delta":"AB"}`},
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
+		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"delta":"AB"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"delta":"AB"}`},
+		{EventReasoningSummaryTextDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"text":"AB"}`},
+		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"AB"}}`},
+		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"AB"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"AB"}],"content":[{"type":"reasoning_text","text":"AB"}],"status":"completed"}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"x","logprobs":[]}`},
 	})
 
 	items := a.Items()
 	if len(items) != 2 {
 		t.Fatalf("len(Items()) = %d, want 2", len(items))
 	}
-	if items[0].Message == nil || items[0].Message.Content[0].Text != "x" {
-		t.Errorf("item 0 = %+v, want a message %q", items[0].Message, "x")
+	if items[0].Reasoning == nil || items[0].Reasoning.Content[0].Text != "AB" {
+		t.Errorf("item 0 = %+v, want reasoning %q (the two spans 'A' and 'B' concatenated, per the splitter's own contract)", items[0].Reasoning, "AB")
 	}
-	if items[1].Reasoning == nil || items[1].Reasoning.Content[0].Text != "AB" {
-		t.Errorf("item 1 = %+v, want reasoning %q (the two spans 'A' and 'B' concatenated, per the splitter's own contract)", items[1].Reasoning, "AB")
+	if items[1].Message == nil || items[1].Message.Content[0].Text != "x" {
+		t.Errorf("item 1 = %+v, want a message %q", items[1].Message, "x")
+	}
+}
+
+// TestSingleChunkLeadingContentStillRoutesReasoningFirstWhenNothingOpen pins
+// the ACCEPTED cost of ROUTING ORDER's "nothing open" branch: even when the
+// buffer genuinely does have leading content before its marker
+// ("before<think>THINK</think>after"), this file cannot tell that apart
+// from the marker-leading shape above — both produce a non-empty
+// Delta.Content — so reasoning STILL goes first here, and "before" ends up
+// merged into the message that opens second rather than getting the lower
+// index its own chronology would deserve. This is deliberate, documented,
+// and pinned explicitly so a future edit cannot "fix" this case back to
+// content-first without also breaking the two tests above, which is exactly
+// the mistake fix round 1 made in the other direction.
+func TestSingleChunkLeadingContentStillRoutesReasoningFirstWhenNothingOpen(t *testing.T) {
+	a, _ := newTestAccumulator("inline_think")
+
+	events, err := a.Ingest(contentChunk("before<think>THINK</think>after"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	rID := "rs_00000000000000000000000001"
+	mID := "msg_00000000000000000000000002"
+	assertEvents(t, events, []wantEvent{
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[],"content":[{"type":"reasoning_text","text":""}],"status":"in_progress"}}`},
+		{EventReasoningSummaryPartAdded, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`},
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"delta":"THINK"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"delta":"THINK"}`},
+		{EventReasoningSummaryTextDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"text":"THINK"}`},
+		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"THINK"}}`},
+		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"THINK"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"THINK"}],"content":[{"type":"reasoning_text","text":"THINK"}],"status":"completed"}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"beforeafter","logprobs":[]}`},
+	})
+
+	items := a.Items()
+	if len(items) != 2 {
+		t.Fatalf("len(Items()) = %d, want 2", len(items))
+	}
+	if items[0].Reasoning == nil || items[0].Reasoning.Content[0].Text != "THINK" || items[0].Reasoning.Status != ItemStatusCompleted {
+		t.Errorf("item 0 = %+v, want a completed reasoning item %q", items[0].Reasoning, "THINK")
+	}
+	if items[1].Message == nil || items[1].Message.Content[0].Text != "beforeafter" || items[1].Message.Status != ItemStatusInProgress {
+		t.Errorf("item 1 = %+v, want an in_progress message %q", items[1].Message, "beforeafter")
 	}
 }
 
@@ -848,10 +894,12 @@ func TestReasoningAccumulationIdenticalWholeVsByteByByte(t *testing.T) {
 // byte-by-byte (never yields both spans from one call at all, and is the
 // most adversarial granularity for a reopen-on-every-fragment bug instead).
 // The single-chunk collapse case, where a whole marker pair or more lands in
-// ONE buffer, is deliberately NOT part of this comparison — see
-// TestSingleChunkOneMarkerPairRoutesContentBeforeReasoning and
-// TestSingleChunkTwoMarkerPairsCollapseWithDefaultOrdering for that, which
-// is not expected to match this one (see TWO MARKERS IN ONE BUFFER).
+// ONE buffer with nothing open beforehand, is deliberately NOT part of this
+// comparison — see TestSingleChunkMarkerLeadingOnePairRoutesReasoningFirst,
+// TestSingleChunkMarkerLeadingTwoPairsRoutesReasoningFirst and
+// TestSingleChunkLeadingContentStillRoutesReasoningFirstWhenNothingOpen for
+// that, none of which is expected to match this one (see TWO MARKERS IN ONE
+// BUFFER).
 func TestCoarseVsMiddleVsByteByByteInterleaveProducesIdenticalItems(t *testing.T) {
 	full := "before<think>THINKING</think>after"
 

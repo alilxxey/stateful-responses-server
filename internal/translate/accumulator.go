@@ -282,25 +282,50 @@ type messageState struct {
 // When a single Split call yields BOTH a non-empty Delta.Content and a
 // non-empty Delta.Reasoning — which a coarsely chunked inline-marker stream
 // does routinely, any time one delivered fragment spans a marker, not just
-// in the pathological ONE BUFFER case below — the two spans are routed in
-// whichever order preserves whatever item was ALREADY open when this chunk
-// arrived, read once, before either routing call: if a reasoning item was
-// already open, reasoning is routed first (it is that item's own
-// continuation, and must close it before content can open anything new);
-// otherwise — nothing open, or a message already open — content is routed
-// first. This is not an arbitrary default: a message that was already
-// accumulating text did so because the model wrote that text before
-// whatever comes next in this same chunk, so its continuation must be
-// appended, and the item it belongs to must close, before a new reasoning
-// item can open and claim a lower position in the output than text that
-// chronologically preceded it. Getting this backwards renders a thinking
-// block ABOVE text the model wrote before it and, across the two message
-// items that straddle it, fuses their content together with nothing that
-// looks wrong in either single call's own event sequence — the defect is
-// only visible by comparing item ORDER against the source text, which is
-// exactly the kind of thing only a dedicated test catches (see
-// accumulator_test.go's ROUTING ORDER tests, and TWO MARKERS IN ONE BUFFER
-// below for the narrower case this rule does not, and cannot, fully repair).
+// in the pathological BUFFER shapes below — the two spans are routed in an
+// order that depends on exactly ONE thing, read once before either routing
+// call touches a.open: whether a MESSAGE item was already open when this
+// chunk arrived. There are three states this reads, and each gets its own
+// argument below; none of them is entitled to borrow another's:
+//
+//   - A message was already open: content is routed FIRST. This is the
+//     only branch with a genuine, positive argument, not a default: the
+//     model wrote whatever this chunk's content continuation is BEFORE
+//     whatever comes next in the same chunk, because that continuation
+//     belongs to an item that was already accumulating text before this
+//     chunk even arrived. Its continuation must be appended, and the item
+//     it belongs to must close, before a new reasoning item can open and
+//     claim a lower position in the output than text that chronologically
+//     preceded it. Getting this backwards renders a thinking block ABOVE
+//     text the model wrote before it and fuses two message spans together
+//     with nothing that looks wrong in either single call's own event
+//     sequence — this was fix round 1's Critical, reproduced with
+//     TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen.
+//   - A reasoning item was already open: reasoning is routed FIRST. This
+//     mirrors the branch above exactly, for exactly the same reason: it is
+//     that item's OWN continuation, and it must close before content can
+//     open anything new. Equally well-argued, not an afterthought.
+//   - NOTHING was open: reasoning is routed FIRST, and this branch has NO
+//     positive argument the way the two above do — say so plainly rather
+//     than letting it borrow either neighbour's reasoning. A Split call
+//     that opens fresh and yields both spans could mean either "the model
+//     wrote real prose, then started thinking" (content genuinely came
+//     first) or "the model started directly with a marker, and everything
+//     Delta.Content carries arrived AFTER the reasoning closed" (reasoning
+//     genuinely came first) — and Delta{} carries no positional information
+//     that tells these two shapes apart; both produce a non-empty Content
+//     string. Reasoning-first is chosen because it matches the shape that
+//     is actually common for an inline-think deployment — a turn begins
+//     with the model thinking, not with unprompted prose before its first
+//     marker — and because getting the common shape right matters more
+//     than getting the rare one right: fix round 1 got this branch backwards
+//     by treating it as an extension of the message-already-open argument,
+//     which does not apply here, and the measured consequence was the
+//     opposite failure this component exists to prevent — the message's
+//     own done event firing before a single reasoning event, so a client
+//     that finalises a turn on that event renders the answer complete and
+//     the thinking as trailing junk it never shows. See TWO MARKERS IN ONE
+//     BUFFER below for exactly what this branch does and does not preserve.
 //
 // # TWO MARKERS IN ONE BUFFER
 //
@@ -308,32 +333,29 @@ type messageState struct {
 // within ONE Split call into that call's single Delta.Content /
 // Delta.Reasoning string, with no separator and no record of how many times
 // they alternated inside that one call (see internal/reasoning; this file
-// must not, and does not, re-derive or second-guess that). This has two
-// shapes, and only one of them is actually lossy:
+// must not, and does not, re-derive or second-guess that). Both shapes below
+// fall under ROUTING ORDER's "nothing open" branch, and neither is a case
+// this file can recover a true order for — that branch's own argument above
+// is a default, not a claim that the order below is provably correct:
 //
 //   - ONE marker pair in the buffer, e.g. "before<think>A</think>after":
-//     Delta{Content: "beforeafter", Reasoning: "A"}. The boundary between
-//     "before" and "after" is genuinely lost — nothing downstream can tell
-//     them apart once the splitter has merged them — but WHICH SPAN STARTED
-//     FIRST is not lost: "before" is unambiguously the text the model wrote
-//     before it started thinking, so ROUTING ORDER above still places the
-//     resulting message item ahead of the resulting reasoning item. The
-//     "after" portion is stuck inside that same, now-completed message item
-//     rather than a later one — reasoning has already closed the message by
-//     the time it opens, so nothing arriving after "A" can reopen it — which
-//     is the residual, unavoidable cost of the merge, not an ordering bug.
-//   - TWO OR MORE marker pairs in the buffer, e.g.
-//     "<think>A</think>x<think>B</think>": Delta{Content: "x",
-//     Reasoning: "AB"}, collapsing what a byte-by-byte delivery of the
-//     identical text would render as three items (reasoning, message,
-//     reasoning) into two. This case genuinely has no principled ordering
-//     answer available from inside this file: unlike the one-marker case,
-//     there is no leading content to anchor "this span started first" to
-//     when the buffer opens directly on a marker, and this file has no
-//     access to the splitter's internal depth to derive one. ROUTING
-//     ORDER's existing "nothing open → content first" default is applied
-//     here too, consistently, for lack of a better one, and is pinned as a
-//     documented default rather than presented as a considered answer.
+//     Delta{Content: "beforeafter", Reasoning: "A"}. If "before" is
+//     genuine leading prose, the boundary between it and "after" is
+//     already lost — nothing downstream can tell them apart once the
+//     splitter has merged them — AND, since this file cannot tell "before"
+//     apart from the marker-leading shape below, the reasoning item still
+//     opens first, ahead of the merged message: the rare cost of this
+//     default. The "after" portion also ends up stuck inside that same
+//     message rather than a later one, since reasoning has already closed
+//     it by the time reasoning opens.
+//   - Marker-leading, ZERO OR MORE further pairs, e.g.
+//     "<think>A</think>x<think>B</think>" or the simpler
+//     "<think>A</think>answer": Delta{Content: "x"/"answer",
+//     Reasoning: "AB"/"A"}, collapsing what a byte-by-byte delivery of the
+//     identical text would render as three (or two) separate items into
+//     two. Reasoning-first is CORRECT here, not merely consistent: nothing
+//     preceded the first marker, so there is no leading content to place
+//     ahead of it, and the model's own turn genuinely began with thinking.
 //
 // Both shapes require a delivered fragment to straddle a marker, which grows
 // less likely as delivered fragments grow larger, but a real upstream can
@@ -367,13 +389,19 @@ type messageState struct {
 // never pad it with a synthetic empty message item to make it look like a
 // turn that also answered.
 //
-// # CLOSING THE STREAM (an obligation owed to the paired addition, NOT
-// fulfilled by anything in this file)
+// # CLOSING THE STREAM — STATUS: NOT IMPLEMENTED IN THIS FILE, OWED BY THE
+// CLOSING PATH THE PAIRED ADDITION SUPPLIES. This is not a future nicety and
+// not optional polish on top of closeCall: closeCall alone, with nothing
+// else added, still leaves both gaps below exactly as described. A change
+// that lands closeCall without also discharging both bullets has not
+// finished this obligation, regardless of what else it does.
 //
 // Ingest never calls splitter.Flush, and nothing in this file closes an
 // item that is still open when the stream truly ends. Both are real,
-// present gaps, not future niceties, and this section exists so the paired
-// addition that supplies closeCall cannot land without also closing them:
+// present gaps, verified by running an unclosed stream through this file
+// and observing exactly this: a held-back byte never asked for, an item
+// Items() reports in_progress forever. This section exists so the paired
+// addition cannot land without also closing them:
 //
 //   - Held-back bytes. reasoningsplit.Splitter can hold back up to
 //     len(marker)-1 bytes between calls, waiting to see whether they
@@ -469,31 +497,33 @@ func (a *Accumulator) Ingest(chunk *ChatChunk) ([]Event, error) {
 			field = *choice.Delta.Reasoning
 		}
 
-		// wasReasoning is read BEFORE either routing call below touches
+		// wasMessage is read BEFORE either routing call below touches
 		// a.open: it is what decides ROUTING ORDER when a single Split call
-		// yields both spans (see that doc section). Reading it after even
-		// one of the two calls below would already reflect that call's own
-		// close/open, not the state this chunk actually arrived in.
-		wasReasoning := a.open == openReasoning
+		// yields both spans (see that doc section — content only ever goes
+		// first when a message was ALREADY open; every other state,
+		// including nothing open, routes reasoning first). Reading it after
+		// even one of the two calls below would already reflect that call's
+		// own close/open, not the state this chunk actually arrived in.
+		wasMessage := a.open == openMessage
 
 		split := a.splitter.Split(choice.Delta.Content, field)
 		if err := a.splitter.Err(); err != nil {
 			return events, err
 		}
 
-		if wasReasoning {
-			if split.Reasoning != "" {
-				events = a.reasoningDelta(events, split.Reasoning)
-			}
+		if wasMessage {
 			if split.Content != "" {
 				events = a.textDelta(events, split.Content)
+			}
+			if split.Reasoning != "" {
+				events = a.reasoningDelta(events, split.Reasoning)
 			}
 		} else {
-			if split.Content != "" {
-				events = a.textDelta(events, split.Content)
-			}
 			if split.Reasoning != "" {
 				events = a.reasoningDelta(events, split.Reasoning)
+			}
+			if split.Content != "" {
+				events = a.textDelta(events, split.Content)
 			}
 		}
 	}
