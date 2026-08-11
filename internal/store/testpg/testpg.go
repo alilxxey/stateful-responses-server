@@ -15,6 +15,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	// database/sql needs a driver registered under the "pgx" name for goose,
@@ -49,14 +50,41 @@ var (
 	skipReason string
 	setupErr   error
 
-	// mu is held for the duration of one test's body plus its own cleanup,
-	// turning that whole span into a single critical section. The table is
-	// shared by every caller and Truncate has no per-test scope to filter
-	// by - prefix_blobs in particular carries no owner_id column - so
-	// without this a test calling t.Parallel would race a sibling's
-	// truncate against its own still-in-flight reads.
-	mu sync.Mutex
+	// lockToken is a 1-buffered channel used as a mutex: acquiring reads
+	// the token, releasing sends it back. It replaces a plain sync.Mutex
+	// because Open needs a bounded acquire (see lockAcquireTimeout) and
+	// sync.Mutex has no timed Lock. It is held for the duration of one
+	// test's body plus its own cleanup, turning that whole span into a
+	// single critical section. The table is shared by every caller and
+	// Truncate has no per-test scope to filter by - prefix_blobs in
+	// particular carries no owner_id column - so without this a test
+	// calling t.Parallel would race a sibling's truncate against its own
+	// still-in-flight reads.
+	lockToken = make(chan struct{}, 1)
+
+	// holderMu guards holder, the *testing.T currently holding lockToken.
+	// Open checks it before even attempting to acquire lockToken, so a
+	// test that calls Open a second time on itself is caught immediately
+	// instead of deadlocking against the lock it already holds.
+	holderMu sync.Mutex
+	holder   *testing.T
 )
+
+func init() {
+	lockToken <- struct{}{}
+}
+
+// lockAcquireTimeout bounds how long Open waits for lockToken when it is
+// held by a different *testing.T - a subtest whose parent already opened
+// the harness, or two independent tests racing to open it first. The
+// harness's own critical section is one truncate plus a handful of
+// single-row queries against a local database, sub-second in practice;
+// this leaves well over an order of magnitude of headroom for a genuinely
+// slow sibling under load, while still failing in seconds rather than
+// stalling the run until go test's own -timeout notices a real deadlock.
+// A var, not a const, so a test can shorten it to prove the bound holds
+// without waiting out the real value.
+var lockAcquireTimeout = 30 * time.Second
 
 // Open returns the database handle shared by the whole test binary,
 // bootstrapping it on the first call. It truncates every table before this
@@ -73,7 +101,13 @@ var (
 //
 // Every table is shared, so Open serializes its callers for the whole of
 // their body plus cleanup: a test that calls t.Parallel is safe to write,
-// but it will run its critical section alone rather than alongside siblings.
+// but it will run its critical section alone rather than alongside
+// siblings. Calling Open twice from the same test panics immediately
+// rather than deadlocking against the lock that test already holds, since
+// that is a programming mistake caught the first time the test runs, not
+// contention. A nested or cross-test call made while the lock is held by a
+// different *testing.T instead fails the test after lockAcquireTimeout,
+// rather than hanging until go test's own -timeout does.
 func Open(t *testing.T) *DB {
 	t.Helper()
 
@@ -88,12 +122,47 @@ func Open(t *testing.T) *DB {
 		t.Fatalf("testpg: %v", setupErr)
 	}
 
-	// Cleanup runs last-added-first, so registering the unlock before the
-	// truncate makes the truncate run first and the unlock run after it:
-	// the critical section this mutex protects covers the truncate that
+	holderMu.Lock()
+	self := holder == t
+	holderMu.Unlock()
+	if self {
+		panic(fmt.Sprintf(
+			"testpg: Open called twice by %q; the harness hands out one database lock per test, so call Open once and reuse the returned *DB",
+			t.Name(),
+		))
+	}
+
+	select {
+	case <-lockToken:
+	case <-time.After(lockAcquireTimeout):
+		holderMu.Lock()
+		h := holder
+		holderMu.Unlock()
+		var heldBy string
+		if h != nil {
+			heldBy = h.Name()
+		}
+		t.Fatalf(
+			"testpg: Open timed out after %s waiting for the database lock held by %q; likely causes are a nested Open call from a subtest, or a helper that opens the harness a second time before the first call's test has finished",
+			lockAcquireTimeout, heldBy,
+		)
+		return nil
+	}
+
+	holderMu.Lock()
+	holder = t
+	holderMu.Unlock()
+
+	// Cleanup runs last-added-first, so registering the release before the
+	// truncate makes the truncate run first and the release run after it:
+	// the critical section this lock protects covers the truncate that
 	// follows a test's own body, not just the body itself.
-	mu.Lock()
-	t.Cleanup(func() { mu.Unlock() })
+	t.Cleanup(func() {
+		holderMu.Lock()
+		holder = nil
+		holderMu.Unlock()
+		lockToken <- struct{}{}
+	})
 
 	shared.Truncate(t)
 	t.Cleanup(func() { shared.Truncate(t) })
