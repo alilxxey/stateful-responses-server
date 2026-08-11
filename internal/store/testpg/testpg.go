@@ -48,6 +48,14 @@ var (
 	shared     *DB
 	skipReason string
 	setupErr   error
+
+	// mu is held for the duration of one test's body plus its own cleanup,
+	// turning that whole span into a single critical section. The table is
+	// shared by every caller and Truncate has no per-test scope to filter
+	// by - prefix_blobs in particular carries no owner_id column - so
+	// without this a test calling t.Parallel would race a sibling's
+	// truncate against its own still-in-flight reads.
+	mu sync.Mutex
 )
 
 // Open returns the database handle shared by the whole test binary,
@@ -62,6 +70,10 @@ var (
 // forcing a hard failure there would make an environment fact look like a
 // defect in the code. It is also not silently passing: t.Skip leaves an
 // unmistakable mark in the test output.
+//
+// Every table is shared, so Open serializes its callers for the whole of
+// their body plus cleanup: a test that calls t.Parallel is safe to write,
+// but it will run its critical section alone rather than alongside siblings.
 func Open(t *testing.T) *DB {
 	t.Helper()
 
@@ -75,6 +87,13 @@ func Open(t *testing.T) *DB {
 	if setupErr != nil {
 		t.Fatalf("testpg: %v", setupErr)
 	}
+
+	// Cleanup runs last-added-first, so registering the unlock before the
+	// truncate makes the truncate run first and the unlock run after it:
+	// the critical section this mutex protects covers the truncate that
+	// follows a test's own body, not just the body itself.
+	mu.Lock()
+	t.Cleanup(func() { mu.Unlock() })
 
 	shared.Truncate(t)
 	t.Cleanup(func() { shared.Truncate(t) })
