@@ -1,0 +1,653 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
+)
+
+// The tests below run against a fake sqlcgen.DBTX rather than a live
+// Postgres, since none is reachable in this environment. pgx documents Rows
+// and Row as interfaces specifically so callers can mock Query and QueryRow;
+// this fake takes that path to verify statement dispatch, parameter mapping
+// and the CreatedAt-defaulting behaviour that a database round trip would
+// otherwise be needed to see. It does not exercise the SQL itself: whether
+// the queries actually behave as their text claims is the integration
+// suite's job once a database is reachable.
+
+// scanItem writes it into the positional destinations the generated code
+// scans an items row into, matching the column order shared by every query
+// in queries/items.sql.
+func scanItem(dest []any, it sqlcgen.Item) error {
+	*dest[0].(*string) = it.ID
+	*dest[1].(*string) = it.ResponseID
+	*dest[2].(**string) = it.ConversationID
+	*dest[3].(*string) = it.OwnerID
+	*dest[4].(*int16) = it.Origin
+	*dest[5].(*int32) = it.Seq
+	*dest[6].(*string) = it.Type
+	*dest[7].(**string) = it.Role
+	*dest[8].(**string) = it.CallID
+	*dest[9].(*json.RawMessage) = it.Payload
+	*dest[10].(*time.Time) = it.CreatedAt
+	return nil
+}
+
+type fakeRow struct {
+	item sqlcgen.Item
+	err  error
+}
+
+func (r fakeRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	return scanItem(dest, r.item)
+}
+
+type fakeRows struct {
+	items []sqlcgen.Item
+	idx   int
+	err   error
+}
+
+func (r *fakeRows) Close()                                       {}
+func (r *fakeRows) Err() error                                   { return r.err }
+func (r *fakeRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *fakeRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *fakeRows) Values() ([]any, error)                       { return nil, nil }
+func (r *fakeRows) RawValues() [][]byte                          { return nil }
+func (r *fakeRows) Conn() *pgx.Conn                              { return nil }
+
+func (r *fakeRows) Next() bool {
+	if r.idx >= len(r.items) {
+		return false
+	}
+	r.idx++
+	return true
+}
+
+func (r *fakeRows) Scan(dest ...any) error {
+	return scanItem(dest, r.items[r.idx-1])
+}
+
+// fakeDBTX implements sqlcgen.DBTX. It captures exactly what one method call
+// sent to Postgres, without opening a socket.
+type fakeDBTX struct {
+	execTag pgconn.CommandTag
+	execErr error
+
+	queryRows *fakeRows
+	queryErr  error
+
+	row fakeRow
+
+	copyErr error
+
+	lastSQL  string
+	lastArgs []any
+	copied   []sqlcgen.InsertItemsParams
+}
+
+func (f *fakeDBTX) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.lastSQL, f.lastArgs = sql, args
+	return f.execTag, f.execErr
+}
+
+func (f *fakeDBTX) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	f.lastSQL, f.lastArgs = sql, args
+	if f.queryErr != nil {
+		return nil, f.queryErr
+	}
+	return f.queryRows, nil
+}
+
+func (f *fakeDBTX) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	f.lastSQL, f.lastArgs = sql, args
+	return f.row
+}
+
+func (f *fakeDBTX) CopyFrom(_ context.Context, _ pgx.Identifier, _ []string, rowSrc pgx.CopyFromSource) (int64, error) {
+	var n int64
+	for rowSrc.Next() {
+		vals, err := rowSrc.Values()
+		if err != nil {
+			return 0, err
+		}
+		f.copied = append(f.copied, sqlcgen.InsertItemsParams{
+			ID:             vals[0].(string),
+			ResponseID:     vals[1].(string),
+			ConversationID: vals[2].(*string),
+			OwnerID:        vals[3].(string),
+			Origin:         vals[4].(int16),
+			Seq:            vals[5].(int32),
+			Type:           vals[6].(string),
+			Role:           vals[7].(*string),
+			CallID:         vals[8].(*string),
+			Payload:        vals[9].(json.RawMessage),
+			CreatedAt:      vals[10].(time.Time),
+		})
+		n++
+	}
+	if err := rowSrc.Err(); err != nil {
+		return 0, err
+	}
+	if f.copyErr != nil {
+		return 0, f.copyErr
+	}
+	return n, nil
+}
+
+func newFakePostgres(db sqlcgen.DBTX) *Postgres {
+	return &Postgres{q: sqlcgen.New(db)}
+}
+
+func sampleRow() sqlcgen.Item {
+	conv := "conv_1"
+	role := "assistant"
+	call := "call_1"
+	return sqlcgen.Item{
+		ID:             "msg_1",
+		ResponseID:     "resp_1",
+		ConversationID: &conv,
+		OwnerID:        "owner_1",
+		Origin:         int16(OriginOutput),
+		Seq:            3,
+		Type:           "message",
+		Role:           &role,
+		CallID:         &call,
+		Payload:        json.RawMessage(`{"a":1}`),
+		CreatedAt:      time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC),
+	}
+}
+
+// --- pure helpers ---
+
+func TestItemFromRowMapsAllFields(t *testing.T) {
+	row := sampleRow()
+
+	got := itemFromRow(row)
+
+	if got.ID != row.ID || got.ResponseID != row.ResponseID || got.OwnerID != row.OwnerID {
+		t.Fatalf("itemFromRow identity fields mismatch: %+v", got)
+	}
+	if got.ConversationID != row.ConversationID {
+		t.Fatalf("itemFromRow(ConversationID) = %v, want pointer passthrough %v", got.ConversationID, row.ConversationID)
+	}
+	if got.Origin != Origin(row.Origin) {
+		t.Fatalf("itemFromRow(Origin) = %v, want %v", got.Origin, Origin(row.Origin))
+	}
+	if got.Seq != row.Seq {
+		t.Fatalf("itemFromRow(Seq) = %v, want %v", got.Seq, row.Seq)
+	}
+	if got.Type != row.Type {
+		t.Fatalf("itemFromRow(Type) = %v, want %v", got.Type, row.Type)
+	}
+	if got.Role != row.Role {
+		t.Fatalf("itemFromRow(Role) = %v, want pointer passthrough %v", got.Role, row.Role)
+	}
+	if got.CallID != row.CallID {
+		t.Fatalf("itemFromRow(CallID) = %v, want pointer passthrough %v", got.CallID, row.CallID)
+	}
+	if string(got.Payload) != string(row.Payload) {
+		t.Fatalf("itemFromRow(Payload) = %s, want %s", got.Payload, row.Payload)
+	}
+	if !got.CreatedAt.Equal(row.CreatedAt) {
+		t.Fatalf("itemFromRow(CreatedAt) = %v, want %v", got.CreatedAt, row.CreatedAt)
+	}
+}
+
+func TestItemsFromRowsPreservesOrder(t *testing.T) {
+	a, b := sampleRow(), sampleRow()
+	a.ID, b.ID = "msg_1", "msg_2"
+
+	got := itemsFromRows([]sqlcgen.Item{a, b})
+
+	if len(got) != 2 || got[0].ID != "msg_1" || got[1].ID != "msg_2" {
+		t.Fatalf("itemsFromRows = %+v, want [msg_1, msg_2] in order", got)
+	}
+}
+
+func TestItemsFromRowsEmptyInputYieldsEmptyNotNil(t *testing.T) {
+	got := itemsFromRows(nil)
+	if got == nil {
+		t.Fatal("itemsFromRows(nil) = nil, want an empty non-nil slice")
+	}
+	if len(got) != 0 {
+		t.Fatalf("itemsFromRows(nil) = %v, want empty", got)
+	}
+}
+
+func TestInsertItemsParamsDefaultsZeroCreatedAt(t *testing.T) {
+	before := time.Now()
+	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`)}}
+
+	got := insertItemsParams(items)
+	after := time.Now()
+
+	if len(got) != 1 {
+		t.Fatalf("insertItemsParams returned %d rows, want 1", len(got))
+	}
+	ts := got[0].CreatedAt
+	if ts.Before(before) || ts.After(after) {
+		t.Fatalf("insertItemsParams(zero CreatedAt).CreatedAt = %v, want between %v and %v", ts, before, after)
+	}
+	if ts.Location() != time.UTC {
+		t.Fatalf("insertItemsParams(zero CreatedAt).CreatedAt location = %v, want UTC", ts.Location())
+	}
+}
+
+func TestInsertItemsParamsPassesThroughNonZeroCreatedAt(t *testing.T) {
+	want := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`), CreatedAt: want}}
+
+	got := insertItemsParams(items)
+
+	if !got[0].CreatedAt.Equal(want) {
+		t.Fatalf("insertItemsParams(non-zero CreatedAt).CreatedAt = %v, want passthrough %v", got[0].CreatedAt, want)
+	}
+}
+
+func TestInsertItemsParamsCarriesFieldsUnchanged(t *testing.T) {
+	conv := "conv_1"
+	role := "user"
+	call := "call_1"
+	items := []Item{{
+		ID:             "msg_1",
+		ResponseID:     "resp_1",
+		ConversationID: &conv,
+		OwnerID:        "owner_1",
+		Origin:         OriginInput,
+		Seq:            5,
+		Type:           "message",
+		Role:           &role,
+		CallID:         &call,
+		Payload:        json.RawMessage(`{"a":1}`),
+		CreatedAt:      time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	}}
+
+	got := insertItemsParams(items)[0]
+
+	if got.ID != "msg_1" || got.ResponseID != "resp_1" || got.OwnerID != "owner_1" {
+		t.Fatalf("insertItemsParams identity fields mismatch: %+v", got)
+	}
+	if got.ConversationID != &conv {
+		t.Fatalf("insertItemsParams(ConversationID) = %v, want pointer passthrough", got.ConversationID)
+	}
+	if got.Origin != int16(OriginInput) {
+		t.Fatalf("insertItemsParams(Origin) = %v, want %v", got.Origin, int16(OriginInput))
+	}
+	if got.Seq != 5 {
+		t.Fatalf("insertItemsParams(Seq) = %v, want 5", got.Seq)
+	}
+	if got.Role != &role || got.CallID != &call {
+		t.Fatalf("insertItemsParams(Role/CallID) = %v/%v, want pointer passthrough", got.Role, got.CallID)
+	}
+	if string(got.Payload) != `{"a":1}` {
+		t.Fatalf("insertItemsParams(Payload) = %s, want passthrough", got.Payload)
+	}
+}
+
+// --- AppendItems ---
+
+func TestAppendItemsWritesEveryRowThroughCopy(t *testing.T) {
+	db := &fakeDBTX{}
+	p := newFakePostgres(db)
+	items := []Item{
+		{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`)},
+		{ID: "msg_2", ResponseID: "resp_1", OwnerID: "owner_1", Type: "reasoning", Payload: json.RawMessage(`{}`)},
+	}
+
+	if err := p.AppendItems(context.Background(), items); err != nil {
+		t.Fatalf("AppendItems() = %v, want nil", err)
+	}
+	if len(db.copied) != 2 {
+		t.Fatalf("CopyFrom received %d rows, want 2", len(db.copied))
+	}
+	if db.copied[0].ID != "msg_1" || db.copied[1].ID != "msg_2" {
+		t.Fatalf("CopyFrom rows = %+v, want msg_1 then msg_2 in order", db.copied)
+	}
+}
+
+func TestAppendItemsCountsMetricsOncePerRowAfterSuccess(t *testing.T) {
+	db := &fakeDBTX{}
+	p := newFakePostgres(db)
+	itemType := "test_metric_type_success"
+	before := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+
+	items := []Item{
+		{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: itemType, Payload: json.RawMessage(`{}`)},
+		{ID: "msg_2", ResponseID: "resp_1", OwnerID: "owner_1", Type: itemType, Payload: json.RawMessage(`{}`)},
+	}
+	if err := p.AppendItems(context.Background(), items); err != nil {
+		t.Fatalf("AppendItems() = %v, want nil", err)
+	}
+
+	after := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+	if after != before+2 {
+		t.Fatalf("ItemsWrittenTotal{type=%s} = %v, want %v (one per row written)", itemType, after, before+2)
+	}
+}
+
+func TestAppendItemsDoesNotCountMetricsOnFailure(t *testing.T) {
+	db := &fakeDBTX{copyErr: errors.New("copy failed")}
+	p := newFakePostgres(db)
+	itemType := "test_metric_type_failure"
+	before := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+
+	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: itemType, Payload: json.RawMessage(`{}`)}}
+	if err := p.AppendItems(context.Background(), items); err == nil {
+		t.Fatal("AppendItems() = nil error, want the CopyFrom failure propagated")
+	}
+
+	after := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+	if after != before {
+		t.Fatalf("ItemsWrittenTotal{type=%s} = %v, want unchanged at %v: the write did not succeed", itemType, after, before)
+	}
+}
+
+func TestAppendItemsDefaultsCreatedAtOnEachRow(t *testing.T) {
+	db := &fakeDBTX{}
+	p := newFakePostgres(db)
+	before := time.Now()
+
+	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`)}}
+	if err := p.AppendItems(context.Background(), items); err != nil {
+		t.Fatalf("AppendItems() = %v, want nil", err)
+	}
+	after := time.Now()
+
+	ts := db.copied[0].CreatedAt
+	if ts.Before(before) || ts.After(after) {
+		t.Fatalf("AppendItems(zero CreatedAt) stored CreatedAt = %v, want between %v and %v", ts, before, after)
+	}
+}
+
+// --- ListInputItems ---
+
+func TestListInputItemsDefaultsToDescendingOrder(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+
+	// Order left at its zero value: SortOrder's zero value is descending.
+	_, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListInputItems() = %v, want nil", err)
+	}
+	if !strings.Contains(db.lastSQL, "seq desc") {
+		t.Fatalf("ListInputItems(zero Order) issued %q, want the descending query", db.lastSQL)
+	}
+}
+
+func TestListInputItemsUsesAscendingWhenRequested(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+	seq := int32(7)
+
+	_, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10, Order: OrderAsc, AfterSeq: &seq})
+	if err != nil {
+		t.Fatalf("ListInputItems() = %v, want nil", err)
+	}
+	if !strings.Contains(db.lastSQL, "seq asc") {
+		t.Fatalf("ListInputItems(OrderAsc) issued %q, want the ascending query", db.lastSQL)
+	}
+	if len(db.lastArgs) != 4 {
+		t.Fatalf("ListInputItems args = %v, want 4 positional params", db.lastArgs)
+	}
+	if db.lastArgs[0] != "resp_1" || db.lastArgs[1] != "owner_1" {
+		t.Fatalf("ListInputItems args = %v, want response id then owner id", db.lastArgs)
+	}
+	if got := db.lastArgs[2]; got != &seq {
+		if p, ok := got.(*int32); !ok || p == nil || *p != seq {
+			t.Fatalf("ListInputItems AfterSeq arg = %v, want %v", got, seq)
+		}
+	}
+	if got := db.lastArgs[3]; got != int32(10) {
+		t.Fatalf("ListInputItems RowLimit arg = %v, want int32(10)", got)
+	}
+}
+
+func TestListInputItemsReturnsExactlyWhatTheQueryHands(t *testing.T) {
+	// has_more is a property of the page boundary the caller derives by asking
+	// for Limit+1 and trimming; this method must not compute it or otherwise
+	// alter row count.
+	rows := []sqlcgen.Item{sampleRow(), sampleRow()}
+	db := &fakeDBTX{queryRows: &fakeRows{items: rows}}
+	p := newFakePostgres(db)
+
+	got, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 2})
+	if err != nil {
+		t.Fatalf("ListInputItems() = %v, want nil", err)
+	}
+	if len(got) != len(rows) {
+		t.Fatalf("ListInputItems returned %d rows, want exactly %d, the number the query answered", len(got), len(rows))
+	}
+}
+
+// --- ListConversationItems ---
+
+func TestListConversationItemsDefaultsToDescendingOrder(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+
+	_, err := p.ListConversationItems(context.Background(), "owner_1", ConversationItemPage{ConversationID: "conv_1", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListConversationItems() = %v, want nil", err)
+	}
+	if !strings.Contains(db.lastSQL, "created_at desc, id desc") {
+		t.Fatalf("ListConversationItems(zero Order) issued %q, want the descending query", db.lastSQL)
+	}
+}
+
+func TestListConversationItemsUsesAscendingWhenRequested(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+
+	_, err := p.ListConversationItems(context.Background(), "owner_1", ConversationItemPage{ConversationID: "conv_1", Limit: 10, Order: OrderAsc})
+	if err != nil {
+		t.Fatalf("ListConversationItems() = %v, want nil", err)
+	}
+	if !strings.Contains(db.lastSQL, "created_at asc, id asc") {
+		t.Fatalf("ListConversationItems(OrderAsc) issued %q, want the ascending query", db.lastSQL)
+	}
+}
+
+func TestListConversationItemsPassesCursorFields(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+	cursor := &ItemCursor{CreatedAt: time.Date(2026, 8, 11, 0, 0, 0, 0, time.UTC), ID: "msg_5"}
+
+	_, err := p.ListConversationItems(context.Background(), "owner_1", ConversationItemPage{ConversationID: "conv_1", Limit: 10, After: cursor})
+	if err != nil {
+		t.Fatalf("ListConversationItems() = %v, want nil", err)
+	}
+	if len(db.lastArgs) != 5 {
+		t.Fatalf("ListConversationItems args = %v, want 5 positional params", db.lastArgs)
+	}
+	afterCreatedAt, ok := db.lastArgs[2].(*time.Time)
+	if !ok || afterCreatedAt == nil || !afterCreatedAt.Equal(cursor.CreatedAt) {
+		t.Fatalf("ListConversationItems AfterCreatedAt arg = %v, want %v", db.lastArgs[2], cursor.CreatedAt)
+	}
+	afterID, ok := db.lastArgs[3].(*string)
+	if !ok || afterID == nil || *afterID != cursor.ID {
+		t.Fatalf("ListConversationItems AfterID arg = %v, want %v", db.lastArgs[3], cursor.ID)
+	}
+}
+
+func TestListConversationItemsNilCursorLeavesBoundsNil(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+
+	_, err := p.ListConversationItems(context.Background(), "owner_1", ConversationItemPage{ConversationID: "conv_1", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListConversationItems() = %v, want nil", err)
+	}
+	if db.lastArgs[2] != (*time.Time)(nil) {
+		t.Fatalf("ListConversationItems(no cursor) AfterCreatedAt arg = %v, want nil", db.lastArgs[2])
+	}
+	if db.lastArgs[3] != (*string)(nil) {
+		t.Fatalf("ListConversationItems(no cursor) AfterID arg = %v, want nil", db.lastArgs[3])
+	}
+}
+
+// --- GetItem / GetItemByCallID ---
+
+func TestGetItemMapsRow(t *testing.T) {
+	row := sampleRow()
+	db := &fakeDBTX{row: fakeRow{item: row}}
+	p := newFakePostgres(db)
+
+	got, err := p.GetItem(context.Background(), "owner_1", "msg_1")
+	if err != nil {
+		t.Fatalf("GetItem() = %v, want nil", err)
+	}
+	if got.ID != row.ID || got.Type != row.Type {
+		t.Fatalf("GetItem() = %+v, want fields mapped from %+v", got, row)
+	}
+}
+
+func TestGetItemPropagatesNotFound(t *testing.T) {
+	db := &fakeDBTX{row: fakeRow{err: pgx.ErrNoRows}}
+	p := newFakePostgres(db)
+
+	_, err := p.GetItem(context.Background(), "owner_1", "missing")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetItem(missing) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestGetItemByCallIDPassesCallIDAndOwner(t *testing.T) {
+	db := &fakeDBTX{row: fakeRow{item: sampleRow()}}
+	p := newFakePostgres(db)
+
+	_, err := p.GetItemByCallID(context.Background(), "owner_1", "call_1")
+	if err != nil {
+		t.Fatalf("GetItemByCallID() = %v, want nil", err)
+	}
+	if len(db.lastArgs) != 2 {
+		t.Fatalf("GetItemByCallID args = %v, want 2 positional params", db.lastArgs)
+	}
+	callID, ok := db.lastArgs[0].(*string)
+	if !ok || callID == nil || *callID != "call_1" {
+		t.Fatalf("GetItemByCallID CallID arg = %v, want call_1", db.lastArgs[0])
+	}
+	if db.lastArgs[1] != "owner_1" {
+		t.Fatalf("GetItemByCallID OwnerID arg = %v, want owner_1", db.lastArgs[1])
+	}
+}
+
+func TestGetItemByCallIDPropagatesNotFound(t *testing.T) {
+	db := &fakeDBTX{row: fakeRow{err: pgx.ErrNoRows}}
+	p := newFakePostgres(db)
+
+	_, err := p.GetItemByCallID(context.Background(), "owner_1", "missing")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetItemByCallID(missing) = %v, want ErrNotFound", err)
+	}
+}
+
+// --- DeleteItem / DeleteConversationItem ---
+
+func TestDeleteItemZeroRowsReturnsNotFound(t *testing.T) {
+	db := &fakeDBTX{execTag: pgconn.NewCommandTag("DELETE 0")}
+	p := newFakePostgres(db)
+
+	err := p.DeleteItem(context.Background(), "owner_1", "msg_1")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteItem(no match) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeleteItemNonZeroRowsSucceeds(t *testing.T) {
+	db := &fakeDBTX{execTag: pgconn.NewCommandTag("DELETE 1")}
+	p := newFakePostgres(db)
+
+	if err := p.DeleteItem(context.Background(), "owner_1", "msg_1"); err != nil {
+		t.Fatalf("DeleteItem() = %v, want nil", err)
+	}
+	if len(db.lastArgs) != 2 || db.lastArgs[0] != "msg_1" || db.lastArgs[1] != "owner_1" {
+		t.Fatalf("DeleteItem args = %v, want [msg_1 owner_1]", db.lastArgs)
+	}
+}
+
+func TestDeleteConversationItemZeroRowsReturnsNotFound(t *testing.T) {
+	// A correct item id from another conversation must still yield
+	// ErrNotFound, since the row matches on all three of id, conversation_id
+	// and owner_id together.
+	db := &fakeDBTX{execTag: pgconn.NewCommandTag("DELETE 0")}
+	p := newFakePostgres(db)
+
+	err := p.DeleteConversationItem(context.Background(), "owner_1", "conv_1", "msg_1")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteConversationItem(no match) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeleteConversationItemPassesAllThreeKeys(t *testing.T) {
+	db := &fakeDBTX{execTag: pgconn.NewCommandTag("DELETE 1")}
+	p := newFakePostgres(db)
+
+	if err := p.DeleteConversationItem(context.Background(), "owner_1", "conv_1", "msg_1"); err != nil {
+		t.Fatalf("DeleteConversationItem() = %v, want nil", err)
+	}
+	if len(db.lastArgs) != 3 {
+		t.Fatalf("DeleteConversationItem args = %v, want 3 positional params", db.lastArgs)
+	}
+	if db.lastArgs[0] != "msg_1" {
+		t.Fatalf("DeleteConversationItem id arg = %v, want msg_1", db.lastArgs[0])
+	}
+	convID, ok := db.lastArgs[1].(*string)
+	if !ok || convID == nil || *convID != "conv_1" {
+		t.Fatalf("DeleteConversationItem conversation_id arg = %v, want conv_1", db.lastArgs[1])
+	}
+	if db.lastArgs[2] != "owner_1" {
+		t.Fatalf("DeleteConversationItem owner_id arg = %v, want owner_1", db.lastArgs[2])
+	}
+}
+
+// --- ListResponseItems / ListItemsForResponses ---
+
+func TestListResponseItemsMapsRowsAndPassesArgs(t *testing.T) {
+	rows := []sqlcgen.Item{sampleRow()}
+	db := &fakeDBTX{queryRows: &fakeRows{items: rows}}
+	p := newFakePostgres(db)
+
+	got, err := p.ListResponseItems(context.Background(), "owner_1", "resp_1")
+	if err != nil {
+		t.Fatalf("ListResponseItems() = %v, want nil", err)
+	}
+	if len(got) != 1 || got[0].ID != rows[0].ID {
+		t.Fatalf("ListResponseItems() = %+v, want one mapped row", got)
+	}
+	if db.lastArgs[0] != "resp_1" || db.lastArgs[1] != "owner_1" {
+		t.Fatalf("ListResponseItems args = %v, want [resp_1 owner_1]", db.lastArgs)
+	}
+}
+
+func TestListItemsForResponsesPassesIDsAndOwner(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+	ids := []string{"resp_1", "resp_2"}
+
+	_, err := p.ListItemsForResponses(context.Background(), "owner_1", ids)
+	if err != nil {
+		t.Fatalf("ListItemsForResponses() = %v, want nil", err)
+	}
+	gotIDs, ok := db.lastArgs[0].([]string)
+	if !ok || len(gotIDs) != 2 || gotIDs[0] != "resp_1" || gotIDs[1] != "resp_2" {
+		t.Fatalf("ListItemsForResponses ids arg = %v, want %v", db.lastArgs[0], ids)
+	}
+	if db.lastArgs[1] != "owner_1" {
+		t.Fatalf("ListItemsForResponses owner arg = %v, want owner_1", db.lastArgs[1])
+	}
+}
