@@ -16,11 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 )
 
@@ -79,6 +81,27 @@ func wantNotFound(t *testing.T, label string, err error) {
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("%s = %v, want ErrNotFound", label, err)
 	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsID(got []string, want string) bool {
+	for _, id := range got {
+		if id == want {
+			return true
+		}
+	}
+	return false
 }
 
 // --- brief-mandated cases ---
@@ -420,18 +443,6 @@ func TestListInputItemsKeysetHandlesSharedSeqBoundaryInBothOrders(t *testing.T) 
 	}
 }
 
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func TestAppendItemsRejectsMixedOrEmptyOwnerBeforeWriting(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
@@ -448,11 +459,20 @@ func TestAppendItemsRejectsMixedOrEmptyOwnerBeforeWriting(t *testing.T) {
 		t.Fatal("AppendItems(mixed owners) = nil, want a rejection")
 	}
 
+	emptyOwnerItemID := ids.Mint(ids.PrefixMessage)
 	empty := []store.Item{
-		{ID: ids.Mint(ids.PrefixMessage), ResponseID: resp.ID, OwnerID: "", Origin: store.OriginOutput, Seq: 0, Type: "message", Payload: json.RawMessage(`{}`)},
+		{ID: emptyOwnerItemID, ResponseID: resp.ID, OwnerID: "", Origin: store.OriginOutput, Seq: 0, Type: "message", Payload: json.RawMessage(`{}`)},
 	}
 	if err := s.AppendItems(ctx, empty); err == nil {
 		t.Fatal("AppendItems(empty owner) = nil, want a rejection")
+	}
+
+	// A row written with an empty owner is invisible to a list scoped to the
+	// real caller's owner by construction, so that alone would prove nothing:
+	// query for it under the exact empty owner it would have been stored
+	// under instead.
+	if _, err := s.GetItem(ctx, "", emptyOwnerItemID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetItem(empty owner) = %v, want ErrNotFound: the empty-owner item must never have been written", err)
 	}
 
 	items, err := s.ListResponseItems(ctx, owner, resp.ID)
@@ -473,29 +493,38 @@ func TestConversationItemOrderingIsDeterministicWhenCreatedAtCollides(t *testing
 	conv := mustCreateConversation(t, ctx, s, owner)
 	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner, ConversationID: strPtr(conv.ID)})
 
-	// One shared timestamp stands in for a batch stamped from a single clock
-	// reading; Postgres itself would truncate several such calls made in a
-	// tight loop down to the same microsecond in practice. Ids are inserted
-	// out of lexicographic order so a correct read can only come from the
-	// (created_at, id) tie-break the query defines, never from physical
-	// insertion order.
-	collided := time.Now().UTC()
+	// Four Go timestamps that differ only in their sub-microsecond remainder:
+	// distinct values going in, but Postgres's timestamptz has microsecond
+	// resolution, so storing them collapses every one onto the same instant.
+	// That is the actual collision this test is named for, not four calls
+	// handed the literal same value. The offsets stay well under half a
+	// microsecond so they land on the same side regardless of whether
+	// Postgres's timestamp parser truncates or rounds the remainder; a value
+	// near the 500ns midpoint would round up onto the next microsecond
+	// instead of colliding, which is what a first attempt at this test
+	// learned the hard way. Ids are inserted out of lexicographic order so a
+	// correct read can only come from the (created_at, id) tie-break the
+	// query defines, never from physical insertion order.
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	offsets := []time.Duration{0, 100 * time.Nanosecond, 200 * time.Nanosecond, 300 * time.Nanosecond}
 	insertOrder := []string{"item-collide-c", "item-collide-a", "item-collide-d", "item-collide-b"}
 	var batch []store.Item
 	for i, id := range insertOrder {
 		batch = append(batch, store.Item{
 			ID: id, ResponseID: resp.ID, ConversationID: strPtr(conv.ID), OwnerID: owner,
 			Origin: store.OriginOutput, Seq: int32(i), Type: "message",
-			Payload: json.RawMessage(`{}`), CreatedAt: collided,
+			Payload: json.RawMessage(`{}`), CreatedAt: base.Add(offsets[i]),
 		})
 	}
 	mustAppendItems(t, ctx, s, batch)
+
+	wantAsc := []string{"item-collide-a", "item-collide-b", "item-collide-c", "item-collide-d"}
+	wantDesc := []string{"item-collide-d", "item-collide-c", "item-collide-b", "item-collide-a"}
 
 	asc, err := s.ListConversationItems(ctx, owner, store.ConversationItemPage{ConversationID: conv.ID, Limit: 10, Order: store.OrderAsc})
 	if err != nil {
 		t.Fatalf("ListConversationItems(asc): %v", err)
 	}
-	wantAsc := []string{"item-collide-a", "item-collide-b", "item-collide-c", "item-collide-d"}
 	if got := itemIDs(asc); !equalStrings(got, wantAsc) {
 		t.Fatalf("ListConversationItems(asc) order = %v, want %v: id must break the created_at tie deterministically", got, wantAsc)
 	}
@@ -504,10 +533,70 @@ func TestConversationItemOrderingIsDeterministicWhenCreatedAtCollides(t *testing
 	if err != nil {
 		t.Fatalf("ListConversationItems(desc): %v", err)
 	}
-	wantDesc := []string{"item-collide-d", "item-collide-c", "item-collide-b", "item-collide-a"}
 	if got := itemIDs(desc); !equalStrings(got, wantDesc) {
 		t.Fatalf("ListConversationItems(desc) order = %v, want %v: id must break the created_at tie deterministically", got, wantDesc)
 	}
+
+	// items_conversation_idx is keyed exactly (conversation_id, created_at,
+	// id), so a plain index scan hands back rows already in the right order
+	// even if the query's own ORDER BY dropped the id tie-break entirely:
+	// the two would be indistinguishable from the outside. Forcing every
+	// non-sequential scan path off for one transaction removes that
+	// coincidence, so only the ORDER BY clause itself can be responsible for
+	// what comes back.
+	gotAscForced := queryConversationItemsForcingSeqScan(t, ctx, db.Pool, conv.ID, owner, store.OrderAsc)
+	if !equalStrings(gotAscForced, wantAsc) {
+		t.Fatalf("forced-seq-scan ListConversationItems(asc) order = %v, want %v", gotAscForced, wantAsc)
+	}
+	gotDescForced := queryConversationItemsForcingSeqScan(t, ctx, db.Pool, conv.ID, owner, store.OrderDesc)
+	if !equalStrings(gotDescForced, wantDesc) {
+		t.Fatalf("forced-seq-scan ListConversationItems(desc) order = %v, want %v", gotDescForced, wantDesc)
+	}
+}
+
+// queryConversationItemsForcingSeqScan runs the real production
+// ListConversationItemsAsc/Desc query (via sqlcgen, not a hand-copied
+// string) on a single connection with every non-sequential scan method
+// disabled for one transaction, so Postgres cannot satisfy the requested
+// order by coincidentally walking items_conversation_idx in its natural key
+// order. Whatever order comes back is what the query's own ORDER BY
+// produced, nothing else. SET LOCAL is scoped to the transaction and never
+// escapes it, and the transaction is always rolled back, so no session- or
+// database-level state survives this call.
+func queryConversationItemsForcingSeqScan(t *testing.T, ctx context.Context, pool *pgxpool.Pool, conversationID, ownerID string, order store.SortOrder) []string {
+	t.Helper()
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, guc := range []string{"enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"} {
+		if _, err := tx.Exec(ctx, "set local "+guc+" = off"); err != nil {
+			t.Fatalf("set local %s: %v", guc, err)
+		}
+	}
+
+	q := sqlcgen.New(tx)
+	var rows []sqlcgen.Item
+	if order == store.OrderAsc {
+		rows, err = q.ListConversationItemsAsc(ctx, sqlcgen.ListConversationItemsAscParams{
+			ConversationID: &conversationID, OwnerID: ownerID, RowLimit: 10,
+		})
+	} else {
+		rows, err = q.ListConversationItemsDesc(ctx, sqlcgen.ListConversationItemsDescParams{
+			ConversationID: &conversationID, OwnerID: ownerID, RowLimit: 10,
+		})
+	}
+	if err != nil {
+		t.Fatalf("forced-seq-scan ListConversationItems: %v", err)
+	}
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.ID
+	}
+	return out
 }
 
 // TestTenancyErrNotFoundIsIndistinguishableFromMissing drives every read and
@@ -515,6 +604,15 @@ func TestConversationItemOrderingIsDeterministicWhenCreatedAtCollides(t *testing
 // tenant and an id that was never written. None of the rejected calls below
 // may mutate their target, which is what lets the whole sequence run against
 // one set of fixtures instead of a fresh one per assertion.
+//
+// The four list methods (ListResponseItems, ListItemsForResponses,
+// ListInputItems, ListConversationItems) are owner-scoped too but never
+// return ErrNotFound: a foreign tenant asking about a real response or
+// conversation gets an empty result instead, which is the more dangerous
+// failure mode, since a broken filter does not error, it leaks rows. The
+// "lists" subtest below proves both directions by row content: the owner's
+// own call must contain the fixture items by id, and the foreign call must
+// contain none of them.
 func TestTenancyErrNotFoundIsIndistinguishableFromMissing(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
@@ -523,17 +621,27 @@ func TestTenancyErrNotFoundIsIndistinguishableFromMissing(t *testing.T) {
 	const ownerA, ownerB = "owner-tenancy-a", "owner-tenancy-b"
 
 	conv := mustCreateConversation(t, ctx, s, ownerA)
+	foreignConv := mustCreateConversation(t, ctx, s, ownerB)
 	// in_progress, not a terminal status, so a tenancy failure in
 	// CancelResponse cannot be mistaken for "already terminal": if the owner
 	// filter were ever dropped, the foreign-owner call below would succeed.
 	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: ownerA, ConversationID: strPtr(conv.ID), Status: store.StatusInProgress})
+
 	const callID = "call-tenancy-1"
-	mustAppendItems(t, ctx, s, []store.Item{{
-		ID: ids.Mint(ids.PrefixFunctionCall), ResponseID: resp.ID, ConversationID: strPtr(conv.ID),
-		OwnerID: ownerA, Origin: store.OriginOutput, Seq: 0, Type: "function_call",
-		CallID: strPtr(callID), Payload: json.RawMessage(`{}`),
-	}})
 	itemID := ids.Mint(ids.PrefixFunctionCall)
+	inputItemID := ids.Mint(ids.PrefixMessage)
+	mustAppendItems(t, ctx, s, []store.Item{
+		{
+			ID: inputItemID, ResponseID: resp.ID, ConversationID: strPtr(conv.ID),
+			OwnerID: ownerA, Origin: store.OriginInput, Seq: 0, Type: "message",
+			Payload: json.RawMessage(`{}`),
+		},
+		{
+			ID: itemID, ResponseID: resp.ID, ConversationID: strPtr(conv.ID),
+			OwnerID: ownerA, Origin: store.OriginOutput, Seq: 0, Type: "function_call",
+			CallID: strPtr(callID), Payload: json.RawMessage(`{}`),
+		},
+	})
 
 	missingResponseID := ids.Mint(ids.PrefixResponse)
 	missingConversationID := ids.Mint(ids.PrefixConversation)
@@ -576,6 +684,21 @@ func TestTenancyErrNotFoundIsIndistinguishableFromMissing(t *testing.T) {
 		if err := s.CancelResponse(ctx, ownerA, resp.ID); err != nil {
 			t.Fatalf("CancelResponse(own owner) = %v, want success now that tenancy is the only thing that was blocking it", err)
 		}
+
+		// The existence-oracle defence documented in queries/responses.sql:
+		// a conversation_id belonging to another tenant must be rejected
+		// exactly like one that does not exist at all, so the write never
+		// confirms or denies whether a foreign identifier exists.
+		_, err = s.CreateResponse(ctx, store.NewResponse{
+			ID: ids.Mint(ids.PrefixResponse), OwnerID: ownerA, Model: "test-model", Status: store.StatusCompleted,
+			ConversationID: strPtr(foreignConv.ID),
+		})
+		wantNotFound(t, "CreateResponse(foreign conversation)", err)
+		_, err = s.CreateResponse(ctx, store.NewResponse{
+			ID: ids.Mint(ids.PrefixResponse), OwnerID: ownerA, Model: "test-model", Status: store.StatusCompleted,
+			ConversationID: strPtr(missingConversationID),
+		})
+		wantNotFound(t, "CreateResponse(missing conversation)", err)
 	})
 
 	t.Run("conversations", func(t *testing.T) {
@@ -616,8 +739,84 @@ func TestTenancyErrNotFoundIsIndistinguishableFromMissing(t *testing.T) {
 		err = s.DeleteConversationItem(ctx, ownerA, conv.ID, missingItemID)
 		wantNotFound(t, "DeleteConversationItem(missing)", err)
 	})
+
+	t.Run("lists", func(t *testing.T) {
+		// Positive control first: each list must actually return the
+		// fixture under its rightful owner, so the foreign-owner emptiness
+		// checked right after is proof of tenancy filtering, not proof that
+		// the method never returns anything at all.
+		ownRespItems, err := s.ListResponseItems(ctx, ownerA, resp.ID)
+		if err != nil {
+			t.Fatalf("ListResponseItems(own): %v", err)
+		}
+		gotOwnResp := itemIDs(ownRespItems)
+		if len(gotOwnResp) != 2 || !containsID(gotOwnResp, itemID) || !containsID(gotOwnResp, inputItemID) {
+			t.Fatalf("ListResponseItems(own) = %v, want exactly [%s, %s]", gotOwnResp, itemID, inputItemID)
+		}
+		foreignRespItems, err := s.ListResponseItems(ctx, ownerB, resp.ID)
+		if err != nil {
+			t.Fatalf("ListResponseItems(foreign): %v", err)
+		}
+		if len(foreignRespItems) != 0 {
+			t.Fatalf("ListResponseItems(foreign) = %v, want empty: a foreign tenant must not see another tenant's items", itemIDs(foreignRespItems))
+		}
+
+		ownChain, err := s.ListItemsForResponses(ctx, ownerA, []string{resp.ID})
+		if err != nil {
+			t.Fatalf("ListItemsForResponses(own): %v", err)
+		}
+		gotOwnChain := itemIDs(ownChain)
+		if len(gotOwnChain) != 2 || !containsID(gotOwnChain, itemID) || !containsID(gotOwnChain, inputItemID) {
+			t.Fatalf("ListItemsForResponses(own) = %v, want exactly [%s, %s]", gotOwnChain, itemID, inputItemID)
+		}
+		foreignChain, err := s.ListItemsForResponses(ctx, ownerB, []string{resp.ID})
+		if err != nil {
+			t.Fatalf("ListItemsForResponses(foreign): %v", err)
+		}
+		if len(foreignChain) != 0 {
+			t.Fatalf("ListItemsForResponses(foreign) = %v, want empty", itemIDs(foreignChain))
+		}
+
+		ownInput, err := s.ListInputItems(ctx, ownerA, store.InputItemPage{ResponseID: resp.ID, Limit: 10, Order: store.OrderDesc})
+		if err != nil {
+			t.Fatalf("ListInputItems(own): %v", err)
+		}
+		gotOwnInput := itemIDs(ownInput)
+		if len(gotOwnInput) != 1 || gotOwnInput[0] != inputItemID {
+			t.Fatalf("ListInputItems(own) = %v, want exactly [%s]", gotOwnInput, inputItemID)
+		}
+		foreignInput, err := s.ListInputItems(ctx, ownerB, store.InputItemPage{ResponseID: resp.ID, Limit: 10, Order: store.OrderDesc})
+		if err != nil {
+			t.Fatalf("ListInputItems(foreign): %v", err)
+		}
+		if len(foreignInput) != 0 {
+			t.Fatalf("ListInputItems(foreign) = %v, want empty", itemIDs(foreignInput))
+		}
+
+		ownConvItems, err := s.ListConversationItems(ctx, ownerA, store.ConversationItemPage{ConversationID: conv.ID, Limit: 10, Order: store.OrderDesc})
+		if err != nil {
+			t.Fatalf("ListConversationItems(own): %v", err)
+		}
+		gotOwnConv := itemIDs(ownConvItems)
+		if len(gotOwnConv) != 2 || !containsID(gotOwnConv, itemID) || !containsID(gotOwnConv, inputItemID) {
+			t.Fatalf("ListConversationItems(own) = %v, want exactly [%s, %s]", gotOwnConv, itemID, inputItemID)
+		}
+		foreignConvItems, err := s.ListConversationItems(ctx, ownerB, store.ConversationItemPage{ConversationID: conv.ID, Limit: 10, Order: store.OrderDesc})
+		if err != nil {
+			t.Fatalf("ListConversationItems(foreign): %v", err)
+		}
+		if len(foreignConvItems) != 0 {
+			t.Fatalf("ListConversationItems(foreign) = %v, want empty", itemIDs(foreignConvItems))
+		}
+	})
 }
 
+// TestWalkResponseChainTerminatesOnCycleAndTruncatesAtMaxDepth exercises
+// cycle termination and the depth bound twice: once through the public
+// WalkResponseChain, and once directly against the generated query (via
+// sqlcgen, reusing the exact production SQL text rather than a hand-copied
+// string) so the Go-side cap and dedup in chainEntriesFromRows cannot mask a
+// broken guard or a loosened bound in the SQL itself.
 func TestWalkResponseChainTerminatesOnCycleAndTruncatesAtMaxDepth(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
@@ -630,7 +829,7 @@ func TestWalkResponseChainTerminatesOnCycleAndTruncatesAtMaxDepth(t *testing.T) 
 	// previous_response_id carries no foreign key (migrations/00001_core_schema.sql),
 	// so A can point at B before B exists; creating B pointing back at A then
 	// closes a genuine two-node cycle entirely through the public store
-	// surface, with no SQL of this test's own.
+	// surface, with no SQL of this test's own creating it.
 	mustCreateResponse(t, ctx, s, store.NewResponse{ID: idA, OwnerID: owner, PreviousResponseID: strPtr(idB)})
 	mustCreateResponse(t, ctx, s, store.NewResponse{ID: idB, OwnerID: owner, PreviousResponseID: strPtr(idA)})
 
@@ -651,5 +850,48 @@ func TestWalkResponseChainTerminatesOnCycleAndTruncatesAtMaxDepth(t *testing.T) 
 	}
 	if len(oneHop) != 1 || oneHop[0].ID != idA {
 		t.Fatalf("WalkResponseChain(cycle, maxDepth=1) = %v, want just [%s]", oneHop, idA)
+	}
+
+	rawQ := sqlcgen.New(db.Pool)
+
+	rawCycle, err := rawQ.WalkResponseChain(ctx, sqlcgen.WalkResponseChainParams{ResponseID: idA, OwnerID: owner, MaxDepth: 50})
+	if err != nil {
+		t.Fatalf("raw SQL layer WalkResponseChain(cycle): %v", err)
+	}
+	if len(rawCycle) != 2 {
+		t.Fatalf("raw SQL layer WalkResponseChain(cycle, maxDepth=50) returned %d rows, want 2: the CTE's own visited guard must stop the cycle before the depth bound does, independent of the Go-side cap and dedup", len(rawCycle))
+	}
+	if rawCycle[0].ID != idA || rawCycle[1].ID != idB {
+		t.Fatalf("raw SQL layer WalkResponseChain(cycle) = [%s, %s], want head-first [%s, %s]", rawCycle[0].ID, rawCycle[1].ID, idA, idB)
+	}
+
+	// A straight, non-cyclic chain longer than the depth bound isolates the
+	// bound itself: nothing here can terminate the walk early except
+	// child.depth < max_depth, so an off-by-N loosening of that comparison
+	// shows up directly in the row count.
+	const chainLen = 8
+	chainIDs := make([]string, 0, chainLen)
+	var prevID *string
+	for i := 0; i < chainLen; i++ {
+		r := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner, PreviousResponseID: prevID})
+		chainIDs = append(chainIDs, r.ID)
+		id := r.ID
+		prevID = &id
+	}
+	longHead := chainIDs[chainLen-1]
+
+	const boundedDepth = 4
+	boundedRaw, err := rawQ.WalkResponseChain(ctx, sqlcgen.WalkResponseChainParams{ResponseID: longHead, OwnerID: owner, MaxDepth: boundedDepth})
+	if err != nil {
+		t.Fatalf("raw SQL layer WalkResponseChain(long chain, maxDepth=%d): %v", boundedDepth, err)
+	}
+	if len(boundedRaw) != boundedDepth {
+		t.Fatalf("raw SQL layer WalkResponseChain(long chain, maxDepth=%d) returned %d rows, want exactly %d: the CTE's own depth bound must be exact, not loose", boundedDepth, len(boundedRaw), boundedDepth)
+	}
+	wantBoundedIDs := []string{chainIDs[7], chainIDs[6], chainIDs[5], chainIDs[4]}
+	for i, id := range wantBoundedIDs {
+		if boundedRaw[i].ID != id || int(boundedRaw[i].Depth) != i+1 {
+			t.Fatalf("raw SQL layer WalkResponseChain(long chain)[%d] = {ID:%s Depth:%d}, want {ID:%s Depth:%d}", i, boundedRaw[i].ID, boundedRaw[i].Depth, id, i+1)
+		}
 	}
 }
