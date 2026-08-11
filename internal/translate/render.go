@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -36,14 +37,13 @@ type RenderOptions struct {
 	// OpenCallIDs seeds a run before the walk begins: call ids the caller
 	// already knows are open (issued, not yet answered) from context this
 	// render does not itself contain. AppendMessages is the ordinary
-	// source, seeding it from whatever calls its prefix argument leaves
-	// unanswered — the standard shape in the Responses API, where a call
-	// lives in one turn's output and its answer arrives as the NEXT turn's
-	// input, so the render of that next turn never contains the call
-	// itself at all. A direct RenderMessages call passes this only if it
-	// has its own reason to know a call is open. See the Turn boundary
-	// rules on RenderMessages for exactly how this interacts with a run
-	// this render opens on its own.
+	// source: it UNIONS whatever the caller already put here with its own
+	// scan of the prefix argument (see AppendMessages), rather than
+	// replacing it, so a caller with its own reason to know about an open
+	// call is never silently overridden. A direct RenderMessages call
+	// passes this only if it has its own reason to know a call is open.
+	// See the Turn boundary rules on RenderMessages for exactly how this
+	// interacts with a run this render opens on its own.
 	OpenCallIDs []string
 
 	// OnUnknownRole fires once per item dropped because its role is none of
@@ -109,17 +109,42 @@ func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, []ChatToolCa
 	return append(out, m), calls
 }
 
+// toolCallIDSet builds the membership set flush's calls open a run with.
+func toolCallIDSet(calls []ChatToolCall) map[string]struct{} {
+	if len(calls) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(calls))
+	for _, c := range calls {
+		set[c.ID] = struct{}{}
+	}
+	return set
+}
+
+// stringIDSet is toolCallIDSet for the plain call ids opts.OpenCallIDs
+// carries, seeded before a ChatToolCall exists for any of them.
+func stringIDSet(ids []string) map[string]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	return set
+}
+
 // RenderMessages walks a conversation's stored items in order and renders
 // them into the chat.completions message array the upstream chat template
 // expects.
 //
 // # Turn boundary rules
 //
-// Three rounds of fixes to this function each solved one symptom of the
-// same underlying gap: nowhere had the rules of this state machine been
-// written down, so each fix reasoned from a test rather than from a model.
-// These are that model, stated once so a future change has something to
-// check itself against instead of another test to satisfy by accident:
+// Four rounds of fixes to this function each solved one symptom of the same
+// underlying gap: nowhere had the rules of this state machine been written
+// down, so each fix reasoned from a test rather than from a model. These
+// are that model, stated once so a future change has something to check
+// itself against instead of another test to satisfy by accident:
 //
 //   - A pending assistant turn accumulates reasoning, tool calls and final
 //     text across however many items it arrives as, and is flushed as
@@ -133,36 +158,56 @@ func (p *pendingAssistant) flush(out []ChatMessage) ([]ChatMessage, []ChatToolCa
 //     nothing and do not extend (or open) the pending turn on their own:
 //     the chat template renders both as nothing, so treating either as
 //     real content would flush a message that is pure noise on the wire.
-//   - A run is the state where one or more function_call_output items are
-//     still owed an answer, tracked as expectedCallIDs, a set of call ids.
+//   - A run is the state where one or more call ids are still owed an
+//     answer, tracked as expectedCallIDs, a set of call ids.
 //   - A run OPENS in exactly two ways, and only these two: (1)
-//     opts.OpenCallIDs seeds it before the walk begins — call ids the
-//     caller already knows are open from context this render does not
-//     itself contain (see AppendMessages, which seeds it from whatever its
-//     prefix argument leaves unanswered: the ordinary shape in the
-//     Responses API, where a call lives in one turn's OUTPUT and its
-//     answer arrives as the NEXT turn's INPUT, so the render of that next
-//     turn never contains the call itself at all); or (2) a
-//     function_call_output item arrives while no run is open, and flushing
-//     the pending assistant turn at that point yields one or more tool
-//     calls — those become the newly open run.
+//     opts.OpenCallIDs seeds it before the walk begins, unioned with any
+//     ids already in expectedCallIDs — call ids the caller already knows
+//     are open from context this render does not itself contain (see
+//     AppendMessages, which seeds it from whatever its prefix argument
+//     leaves unanswered: the ordinary shape in the Responses API, where a
+//     call lives in one turn's OUTPUT and its answer arrives as the NEXT
+//     turn's INPUT, so the render of that next turn never contains the
+//     call itself at all); or (2) flushing a pending assistant turn, for
+//     any reason, yields one or more tool calls while no run is currently
+//     open — those become the newly open run. A run's membership, once
+//     open, is NEVER replaced by a later flush: only case (2), and only
+//     while expectedCallIDs is empty, ever assigns it, so an open run's
+//     calls always finish being answered (or the walk ends) before a
+//     different set could take their place.
+//   - Case (2) is triggered by ANY flush that reveals tool calls, not only
+//     one a function_call_output triggers. If the item that triggered the
+//     flush is not itself a function_call_output — a user message
+//     interjected between a call and its answer is the ordinary shape;
+//     an unrecognised item is the same case — that item did not arrive
+//     inside the run, it arrived AT THE INSTANT the run opened, and is
+//     itself deferred and replayed once the run closes, exactly like a
+//     reasoning item interleaved mid-run. It is not rendered or reported
+//     as an unknown role/item until it is replayed with no run open to
+//     interrupt.
 //   - While a run is open, only a function_call_output item renders
-//     immediately. Everything else — reasoning, function_call, message,
-//     an unrecognised item — is held back (deferred) in arrival order,
-//     never rendered and never used to open or extend a pending assistant
-//     turn while the run is open.
-//   - A function_call_output's call_id must be a member of the open run
-//     (or, if no run is open at all, must open one by matching a call this
-//     render just flushed) to render as a tool message. One that is not —
-//     a ghost, whether its id appears nowhere in this render, nowhere in
-//     opts.OpenCallIDs, or was already matched earlier in the same run —
-//     is dropped and reported through OnUnknownCallID rather than
-//     rendered, never sorted, never matched by any means other than this
-//     membership check: the chat template matches a tool result to its
-//     call positionally, by counting tool messages after an assistant
-//     turn, never by id, so a ghost rendered inline would occupy a
-//     position and shift every real result after it onto the wrong call —
-//     worse than simply losing the ghost's own content.
+//     immediately (per the previous rule, this includes the one that
+//     opens the run in the first place). Everything else — reasoning,
+//     function_call, message, an unrecognised item — is held back
+//     (deferred) in arrival order, never rendered and never used to
+//     extend a pending assistant turn while the run is open. A call id
+//     seeded via OpenCallIDs that is ALSO reissued as a function_call
+//     item inside this render is therefore deferred along with everything
+//     else until the seeded run closes; once replayed, it accumulates
+//     into a fresh pending turn like any other function_call, with no
+//     memory of having shared an id with the run that just closed.
+//   - A function_call_output's call_id must be a member of the open run to
+//     render as a tool message. One that is not — a ghost, whether its id
+//     appears nowhere in this render, nowhere in opts.OpenCallIDs, was
+//     already matched earlier in the same run, or was answered earlier IN
+//     THE PREFIX and is not open again — is dropped and reported through
+//     OnUnknownCallID rather than rendered, never sorted, never matched by
+//     any means other than this membership check: the chat template
+//     matches a tool result to its call positionally, by counting tool
+//     messages after an assistant turn, never by id, so a ghost rendered
+//     inline would occupy a position and shift every real result after it
+//     onto the wrong call — worse than simply losing the ghost's own
+//     content.
 //   - A run CLOSES the instant every id it opened with has been matched.
 //     At that instant, anything held back while it was open is replayed
 //     immediately — spliced back to the front of the remaining walk, ahead
@@ -201,25 +246,25 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 	// exactly like a run this render opens itself: the same deferral,
 	// matching, ghost-reporting and replay-at-closure logic applies either
 	// way, with no special case for which one seeded it.
-	var expectedCallIDs map[string]struct{}
-	if len(opts.OpenCallIDs) > 0 {
-		expectedCallIDs = make(map[string]struct{}, len(opts.OpenCallIDs))
-		for _, id := range opts.OpenCallIDs {
-			expectedCallIDs[id] = struct{}{}
-		}
-	}
+	expectedCallIDs := stringIDSet(opts.OpenCallIDs)
 	var deferred []HistoryItem
 
-	flushAndTrack := func(out []ChatMessage) []ChatMessage {
-		var calls []ChatToolCall
-		out, calls = pending.flush(out)
-		if len(calls) > 0 {
-			expectedCallIDs = make(map[string]struct{}, len(calls))
-			for _, c := range calls {
-				expectedCallIDs[c.ID] = struct{}{}
-			}
+	// tryOpenRun records calls as the newly open run's membership, but only
+	// when calls is non-empty AND no run is already open — the second half
+	// is stated explicitly here (rather than left as a fact that merely
+	// happens to hold, since the deferral rule above already prevents
+	// pending from accumulating anything new while a run is open) so a
+	// future change to this function cannot silently replace an in-progress
+	// run's membership just by adding a new flush call site. It reports
+	// whether it actually opened a run, which callers that are not
+	// themselves a function_call_output use to decide whether they must
+	// defer themselves too.
+	tryOpenRun := func(calls []ChatToolCall) bool {
+		if len(calls) == 0 || len(expectedCallIDs) > 0 {
+			return false
 		}
-		return out
+		expectedCallIDs = toolCallIDSet(calls)
+		return true
 	}
 
 	queue := append([]HistoryItem(nil), items...)
@@ -283,7 +328,16 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			}
 
 		case item.Message != nil:
-			out = flushAndTrack(out)
+			var calls []ChatToolCall
+			out, calls = pending.flush(out)
+			if tryOpenRun(calls) {
+				// This item arrived at the instant its own flush opened a
+				// run: it is not itself a tool output, so it is deferred
+				// and replayed once the run closes, the same treatment a
+				// reasoning item interleaved mid-run gets.
+				deferred = append(deferred, hi)
+				continue
+			}
 			role, ok := renderedRole(item.Message.Role)
 			if !ok {
 				if opts.OnUnknownRole != nil {
@@ -294,7 +348,9 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			out = append(out, ChatMessage{Role: role, Content: mustMarshalString(renderContentText(item.Message.Content))})
 
 		case item.FunctionCallOutput != nil:
-			out = flushAndTrack(out)
+			var calls []ChatToolCall
+			out, calls = pending.flush(out)
+			tryOpenRun(calls)
 
 			callID := item.FunctionCallOutput.CallID
 			if _, open := expectedCallIDs[callID]; !open {
@@ -328,7 +384,12 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			}
 
 		default:
-			out = flushAndTrack(out)
+			var calls []ChatToolCall
+			out, calls = pending.flush(out)
+			if tryOpenRun(calls) {
+				deferred = append(deferred, hi)
+				continue
+			}
 			if opts.OnUnknownItem != nil {
 				opts.OnUnknownItem(unknownItemLabel(item))
 			}
@@ -421,11 +482,13 @@ func unknownItemLabel(item Item) string {
 // boundary: the call in prefix, its answer at the very start of items.
 // AppendMessages accounts for that by scanning prefix for exactly the call
 // ids it leaves unanswered (an assistant message's tool_calls not yet
-// matched by a following tool message) and seeding RenderMessages'
-// opts.OpenCallIDs with them, so those outputs are recognised as answering
-// an already-open run rather than being treated as ghosts with nothing to
-// match. See RenderMessages's Turn boundary rules for what OpenCallIDs
-// does from there.
+// matched by a LATER tool message — one answered earlier in the prefix does
+// not count, and does not reopen just because its id is scanned again) and
+// UNIONING them into opts.OpenCallIDs before rendering: whatever the caller
+// already put there survives, rather than being silently overwritten the
+// way an earlier version of this function overwrote opts.Instructions. See
+// RenderMessages's Turn boundary rules for what OpenCallIDs does from
+// there.
 //
 // Instructions render as the leading message of the very first turn only.
 // The call that starts a conversation from nothing passes an empty prefix,
@@ -439,31 +502,34 @@ func AppendMessages(prefix []ChatMessage, items []HistoryItem, opts RenderOption
 	if len(prefix) > 0 {
 		opts.Instructions = nil
 	}
-	opts.OpenCallIDs = unansweredCallIDs(prefix)
+	opts.OpenCallIDs = append(append([]string(nil), opts.OpenCallIDs...), unansweredCallIDs(prefix)...)
 	return ConcatMessages(prefix, RenderMessages(items, opts))
 }
 
 // unansweredCallIDs scans prefix in order and returns the call ids of every
-// assistant tool_calls entry that no later tool message in prefix answers.
-// Given turn-boundary-compliant history this is always just the most recent
-// assistant message's own calls (an earlier turn cannot have ended without
-// answering its own), but the scan itself does not assume that: it walks
-// the whole slice so a caller that violates the turn-boundary contract
-// still gets a real answer rather than one correct only by construction.
+// assistant tool_calls entry that no later tool message in prefix answers:
+// an id a tool message DOES answer is removed from the open set the moment
+// that answer is seen, so a call closed earlier in the prefix is not
+// reported just because its id was scanned at all — reopening an
+// already-answered id would let a later, unrelated output for a reused id
+// render into a run it does not belong to. Given turn-boundary-compliant
+// history the result is always just the most recent assistant message's
+// own calls (an earlier turn cannot have ended without answering its own),
+// but the scan itself does not assume that: it walks the whole slice so a
+// caller that violates the turn-boundary contract still gets a real answer
+// rather than one correct only by construction. The returned slice never
+// contains a duplicate (an id answered and later reissued would otherwise
+// appear twice) and is sorted only for determinism; RenderMessages consumes
+// it as a set, order carries no meaning downstream.
 func unansweredCallIDs(prefix []ChatMessage) []string {
 	open := make(map[string]struct{})
-	var order []string
 	for _, m := range prefix {
 		switch m.Role {
 		case ChatRoleAssistant:
 			for _, c := range m.ToolCalls {
-				if c.ID == "" {
-					continue
+				if c.ID != "" {
+					open[c.ID] = struct{}{}
 				}
-				if _, seen := open[c.ID]; !seen {
-					order = append(order, c.ID)
-				}
-				open[c.ID] = struct{}{}
 			}
 		case ChatRoleTool:
 			delete(open, m.ToolCallID)
@@ -473,11 +539,10 @@ func unansweredCallIDs(prefix []ChatMessage) []string {
 		return nil
 	}
 	ids := make([]string, 0, len(open))
-	for _, id := range order {
-		if _, still := open[id]; still {
-			ids = append(ids, id)
-		}
+	for id := range open {
+		ids = append(ids, id)
 	}
+	sort.Strings(ids)
 	return ids
 }
 

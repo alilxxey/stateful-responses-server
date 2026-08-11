@@ -923,3 +923,127 @@ func TestDeferredItemsReplayAtRunClosureNotAtEndOfInput(t *testing.T) {
 		t.Fatalf("held item did not replay at run closure:\n got  %s\n want %s", got, want)
 	}
 }
+
+// TestUserMessageInterjectedBetweenACallAndItsOutputIsDeferred is fix round
+// 4's Critical finding: flushAndTrack opened a run as a side effect from
+// three different branches, but only the function_call_output branch's own
+// item was ever deferral-checked in time. A user message that itself
+// triggers the flush (by arriving right after a call, before that call's
+// output) slipped through: it rendered immediately, landing between the
+// assistant's call and the tool result that answers it, which a positional
+// template would misread.
+//
+// The ruling: a run opens the instant a flush reveals tool calls, no matter
+// what triggered that flush, and the triggering item — if it is not itself
+// a function_call_output — is deferred and replayed once the run closes,
+// exactly like a reasoning item interleaved mid-run. This is the exact
+// sequence measured in the finding: call_a, then a user message, then
+// call_a's own output.
+func TestUserMessageInterjectedBetweenACallAndItsOutputIsDeferred(t *testing.T) {
+	items := []HistoryItem{
+		hist("resp_1", 1, 0, call("call_a", "lookup", `{}`)),
+		hist("resp_1", 0, 1, msg(ChatRoleUser, "actually wait")),
+		hist("resp_1", 0, 2, callOut("call_a", "a-out")),
+	}
+
+	got, err := MarshalMessages(RenderMessages(items, RenderOptions{}))
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+	t.Logf("rendered: %s", got)
+
+	// The tool result immediately follows the call that opened the run;
+	// the user message is deferred and replayed only once the run closes.
+	want := `[{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"a-out","tool_call_id":"call_a"},{"role":"user","content":"actually wait"}]`
+	if string(got) != want {
+		t.Fatalf("interjected user message was not deferred:\n got  %s\n want %s", got, want)
+	}
+}
+
+// TestAppendMessagesUnionsCallerSuppliedOpenCallIDsWithThePrefixScan is fix
+// round 4's Important finding 2: AppendMessages used to overwrite
+// opts.OpenCallIDs unconditionally, discarding whatever the caller had
+// already set — round 1's Instructions bug, repeated on a new field. Here
+// the caller supplies "call_manual" (open for a reason this render has no
+// way to see on its own) alongside a prefix that separately leaves
+// "call_prefix" open; both must be honoured.
+func TestAppendMessagesUnionsCallerSuppliedOpenCallIDsWithThePrefixScan(t *testing.T) {
+	prefix := RenderMessages([]HistoryItem{
+		hist("resp_0", 1, 0, call("call_prefix", "lookup", `{}`)),
+	}, RenderOptions{})
+
+	items := []HistoryItem{
+		hist("resp_1", 0, 0, callOut("call_manual", "manual-out")),
+		hist("resp_1", 0, 1, callOut("call_prefix", "prefix-out")),
+	}
+	var ghosts []string
+	got, err := MarshalMessages(AppendMessages(prefix, items, RenderOptions{
+		OpenCallIDs:     []string{"call_manual"},
+		OnUnknownCallID: func(callID string) { ghosts = append(ghosts, callID) },
+	}))
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+
+	want := `[{"role":"assistant","tool_calls":[{"id":"call_prefix","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","content":"manual-out","tool_call_id":"call_manual"},{"role":"tool","content":"prefix-out","tool_call_id":"call_prefix"}]`
+	if string(got) != want {
+		t.Fatalf("rendering mismatch:\n got  %s\n want %s", got, want)
+	}
+	if len(ghosts) != 0 {
+		t.Fatalf("OnUnknownCallID = %v, want none: both ids are legitimately open", ghosts)
+	}
+}
+
+// TestPrefixScanDoesNotReopenACallAnsweredEarlierInThePrefix is fix round
+// 4's Important finding 3: a prefix scan that ignored tool messages (never
+// closing an id once it is answered) would survive every previous test,
+// including the orphan-via-prefix test, because that test only ever
+// exercised an id that never appeared in the prefix at all. Here call_x IS
+// answered, entirely inside the prefix, and then reappears as an output in
+// this render — the shape a scan that "ignores tool messages" gets wrong,
+// by leaving call_x looking open forever and letting the reused id render
+// into a run it does not belong to.
+func TestPrefixScanDoesNotReopenACallAnsweredEarlierInThePrefix(t *testing.T) {
+	prefix := RenderMessages([]HistoryItem{
+		hist("resp_0", 1, 0, call("call_x", "lookup", `{}`)),
+		hist("resp_0", 1, 1, callOut("call_x", "x-out")),
+	}, RenderOptions{})
+
+	items := []HistoryItem{hist("resp_1", 0, 0, callOut("call_x", "x-out-again"))}
+	var ghosts []string
+	got, err := MarshalMessages(AppendMessages(prefix, items, RenderOptions{
+		OnUnknownCallID: func(callID string) { ghosts = append(ghosts, callID) },
+	}))
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+
+	want, err := MarshalMessages(prefix)
+	if err != nil {
+		t.Fatalf("MarshalMessages: unexpected error: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("a call already answered in the prefix must not reopen:\n got  %s\n want %s", got, want)
+	}
+	if len(ghosts) != 1 || ghosts[0] != "call_x" {
+		t.Fatalf("OnUnknownCallID = %v, want [call_x]: call_x was already answered in the prefix, so this second output has nothing open to match", ghosts)
+	}
+}
+
+// TestUnansweredCallIDsNeverDuplicatesAReusedID is fix round 4's Minor
+// finding: an id answered and then reissued within the same prefix must
+// appear at most once in unansweredCallIDs' result. Harmless only because
+// the sole consumer folds it into a set; pinned directly so it stays true
+// if that ever changes.
+func TestUnansweredCallIDsNeverDuplicatesAReusedID(t *testing.T) {
+	prefix := RenderMessages([]HistoryItem{
+		hist("resp_0", 1, 0, call("call_x", "lookup", `{}`)),
+		hist("resp_0", 1, 1, callOut("call_x", "x-out")),
+		hist("resp_0", 1, 2, call("call_x", "lookup", `{}`)),
+	}, RenderOptions{})
+
+	got := unansweredCallIDs(prefix)
+	if len(got) != 1 || got[0] != "call_x" {
+		t.Fatalf("unansweredCallIDs = %v, want exactly [\"call_x\"] with no duplicate", got)
+	}
+}
