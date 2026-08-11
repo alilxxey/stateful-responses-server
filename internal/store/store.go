@@ -193,11 +193,21 @@ type ItemCursor struct {
 }
 
 // InputItemPage requests one page of a response's input items.
+//
+// AfterSeq and AfterID together are the keyset boundary. seq alone is not
+// unique within a response: two input items can share it, since nothing
+// enforces uniqueness on (response_id, origin, seq). AfterID is the id half
+// that makes the boundary an exact total order over (seq, id) instead of a
+// seq-only comparison that can silently drop or repeat a row when a
+// duplicate seq straddles a page. The API layer's "after" parameter is an
+// opaque item id: resolve it to its row first and supply both AfterSeq and
+// AfterID here together, never AfterSeq alone past page one.
 type InputItemPage struct {
 	ResponseID string
 	Limit      int
 	Order      SortOrder
 	AfterSeq   *int32
+	AfterID    *string
 }
 
 // ConversationItemPage requests one page of a conversation's items.

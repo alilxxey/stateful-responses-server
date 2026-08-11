@@ -179,14 +179,13 @@ func (p *Postgres) ListItemsForResponses(ctx context.Context, ownerID string, re
 // more and no fewer. has_more is a property of the page boundary, not of
 // this method: the handler asks for Limit+1 and trims the extra row itself.
 //
-// The underlying queries accept an after-id half of the cursor and use it to
-// make the boundary a correct, total-order tuple over (seq, id); see the doc
-// comment on ListResponseInputItemsAsc/Desc in queries/items.sql. InputItemPage
-// carries only AfterSeq, so this call site always passes AfterID nil, which
-// falls back to the seq-only boundary and can still miss or repeat a row
-// when two input items share the boundary seq. Closing that gap for real
-// callers needs InputItemPage widened to carry the id half of the cursor,
-// which is a contract change this method does not make on its own.
+// page.AfterSeq and page.AfterID are passed through together to give the
+// underlying query a correct, total-order boundary over (seq, id); see the
+// doc comment on ListResponseInputItemsAsc/Desc in queries/items.sql and on
+// InputItemPage in store.go. Passing AfterSeq without AfterID (anything past
+// page one that supplies only a seq) degrades back to a seq-only boundary
+// that can miss or repeat a row when two input items share that seq, so a
+// caller building the next page must resolve its cursor to both halves.
 func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page InputItemPage) ([]Item, error) {
 	start := time.Now()
 	var (
@@ -198,7 +197,7 @@ func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page Inpu
 			ResponseID: page.ResponseID,
 			OwnerID:    ownerID,
 			AfterSeq:   page.AfterSeq,
-			AfterID:    nil,
+			AfterID:    page.AfterID,
 			RowLimit:   int32(page.Limit),
 		})
 	} else {
@@ -206,7 +205,7 @@ func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page Inpu
 			ResponseID: page.ResponseID,
 			OwnerID:    ownerID,
 			AfterSeq:   page.AfterSeq,
-			AfterID:    nil,
+			AfterID:    page.AfterID,
 			RowLimit:   int32(page.Limit),
 		})
 	}

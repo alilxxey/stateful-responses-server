@@ -466,8 +466,9 @@ func TestListInputItemsUsesAscendingWhenRequested(t *testing.T) {
 	db := &fakeDBTX{queryRows: &fakeRows{}}
 	p := newFakePostgres(db)
 	seq := int32(7)
+	id := "msg_boundary"
 
-	_, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10, Order: OrderAsc, AfterSeq: &seq})
+	_, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10, Order: OrderAsc, AfterSeq: &seq, AfterID: &id})
 	if err != nil {
 		t.Fatalf("ListInputItems() = %v, want nil", err)
 	}
@@ -483,22 +484,40 @@ func TestListInputItemsUsesAscendingWhenRequested(t *testing.T) {
 	if p, ok := db.lastArgs[2].(*int32); !ok || p == nil || *p != seq {
 		t.Fatalf("ListInputItems AfterSeq arg = %v, want %v", db.lastArgs[2], seq)
 	}
+	gotID, ok := db.lastArgs[3].(*string)
+	if !ok || gotID == nil || *gotID != "msg_boundary" {
+		t.Fatalf("ListInputItems AfterID arg = %v, want msg_boundary", db.lastArgs[3])
+	}
 	if got := db.lastArgs[4]; got != int32(10) {
 		t.Fatalf("ListInputItems RowLimit arg = %v, want int32(10)", got)
 	}
 }
 
-func TestListInputItemsAlwaysPassesNilAfterID(t *testing.T) {
-	// InputItemPage (internal/store/store.go) carries no id half of the
-	// cursor, so this call site can only ever ask the tuple-keyset query for
-	// its seq-only fallback; see the doc comment on ListInputItems. This is
-	// the residual gap Finding 3 could not close without widening the
-	// contract.
+func TestListInputItemsPassesBothCursorHalvesThrough(t *testing.T) {
+	// page.AfterSeq and page.AfterID must travel together to the query in
+	// both orders: this is exactly what closes Finding 3 for real callers.
 	seq := int32(5)
+	id := "msg_boundary"
 	for _, order := range []SortOrder{OrderDesc, OrderAsc} {
 		db := &fakeDBTX{queryRows: &fakeRows{}}
 		p := newFakePostgres(db)
-		if _, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10, Order: order, AfterSeq: &seq}); err != nil {
+		if _, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10, Order: order, AfterSeq: &seq, AfterID: &id}); err != nil {
+			t.Fatalf("ListInputItems(order=%v) = %v, want nil", order, err)
+		}
+		got, ok := db.lastArgs[3].(*string)
+		if !ok || got == nil || *got != id {
+			t.Fatalf("ListInputItems(order=%v) AfterID arg = %v, want %v", order, db.lastArgs[3], id)
+		}
+	}
+}
+
+func TestListInputItemsLeavesAfterIDNilWhenPageOmitsIt(t *testing.T) {
+	// page one, or any caller that only ever supplies a seq: the query must
+	// still receive an explicit nil, not a stale value from a previous call.
+	for _, order := range []SortOrder{OrderDesc, OrderAsc} {
+		db := &fakeDBTX{queryRows: &fakeRows{}}
+		p := newFakePostgres(db)
+		if _, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10, Order: order}); err != nil {
 			t.Fatalf("ListInputItems(order=%v) = %v, want nil", order, err)
 		}
 		if db.lastArgs[3] != (*string)(nil) {
