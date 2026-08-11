@@ -2,16 +2,22 @@ package translate
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 // payloadStructTypes lists every event payload struct this package declares.
 // TestNoPayloadFieldShadowsFrameKeys and the function_call/index-family
-// checks below both walk this list directly rather than duplicating it, so
-// a struct added here without being added there is a visible omission
-// instead of a silent gap.
+// checks below both walk this list directly rather than duplicating it.
+// TestPayloadStructListIsSelfExtending is what keeps this list itself
+// honest: without it, a payload struct added to types_events.go without a
+// matching entry here would be a silent gap rather than a visible omission.
 var payloadStructTypes = []reflect.Type{
 	reflect.TypeOf(ResponseSnapshotPayload{}),
 	reflect.TypeOf(OutputItemPayload{}),
@@ -254,6 +260,122 @@ func TestDeltaPayloadsCarryItemIDOutputIndexAndLayerIndex(t *testing.T) {
 	})
 }
 
+// TestIndexFieldsPinBothZeroAndNonZeroValues closes a defect class the whole
+// index-field family shares: an int field left without omitempty still
+// silently drops from the wire the moment omitempty is added back, but only
+// when the fixture happens to already carry that field's zero value; a
+// fixture pinned at a non-zero value cannot tell "field included" apart
+// from "field omitted because it happened to be zero," since a non-zero int
+// marshals the same way either way. Zero is not an edge case for these
+// fields: the first output item, the first content part and the first
+// summary paragraph of nearly every stream all carry index zero, so a
+// client that keys off the presence of e.g. output_index would drop or
+// misroute exactly the first event of the stream. Every subtest below
+// checks the SAME struct at both a zero and a non-zero value for the same
+// field, so a regression in either direction fails loudly instead of
+// surviving because the other direction happened to be covered elsewhere.
+func TestIndexFieldsPinBothZeroAndNonZeroValues(t *testing.T) {
+	t.Run("output_item.output_index at zero and non-zero", func(t *testing.T) {
+		item := Item{Type: ItemTypeFunctionCall, FunctionCall: &FunctionCallItem{ID: "fc_1", CallID: "call_1", Name: "lookup", Status: ItemStatusInProgress}}
+
+		got, err := json.Marshal(OutputItemPayload{OutputIndex: 0, Item: item})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want := `{"output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"","status":"in_progress"}}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+
+		got, err = json.Marshal(OutputItemPayload{OutputIndex: 4, Item: item})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want = `{"output_index":4,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"","status":"in_progress"}}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	t.Run("output_text.done output_index at zero and non-zero", func(t *testing.T) {
+		got, err := json.Marshal(OutputTextDonePayload{ItemID: "msg_1", OutputIndex: 0, ContentIndex: 0, Text: "hi"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want := `{"item_id":"msg_1","output_index":0,"content_index":0,"text":"hi","logprobs":[]}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+
+		got, err = json.Marshal(OutputTextDonePayload{ItemID: "msg_1", OutputIndex: 1, ContentIndex: 0, Text: "hello world"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want = `{"item_id":"msg_1","output_index":1,"content_index":0,"text":"hello world","logprobs":[]}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	t.Run("reasoning_summary_text.delta output_index at zero and non-zero", func(t *testing.T) {
+		got, err := json.Marshal(ReasoningSummaryTextDeltaPayload{ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 2, Delta: "because"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want := `{"item_id":"rs_1","output_index":0,"summary_index":2,"delta":"because"}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+
+		got, err = json.Marshal(ReasoningSummaryTextDeltaPayload{ItemID: "rs_1", OutputIndex: 3, SummaryIndex: 2, Delta: "because"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want = `{"item_id":"rs_1","output_index":3,"summary_index":2,"delta":"because"}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+
+	t.Run("reasoning_summary_text.done summary_index at zero and non-zero", func(t *testing.T) {
+		got, err := json.Marshal(ReasoningSummaryTextDonePayload{ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 0, Text: "first paragraph"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want := `{"item_id":"rs_1","output_index":0,"summary_index":0,"text":"first paragraph"}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+
+		got, err = json.Marshal(ReasoningSummaryTextDonePayload{ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 1, Text: "full paragraph"})
+		if err != nil {
+			t.Fatalf("Marshal: unexpected error: %v", err)
+		}
+		want = `{"item_id":"rs_1","output_index":0,"summary_index":1,"text":"full paragraph"}`
+		if string(got) != want {
+			t.Fatalf("got  %s\nwant %s", got, want)
+		}
+	})
+}
+
+// TestFunctionCallArgumentsDeltaPinsEmptyString closes the same
+// omitempty-escape defect for Delta that the index fields above had: every
+// existing fixture marshalled a non-empty delta fragment, so an omitempty
+// added to Delta would have gone undetected the same way an omitempty on a
+// zero-valued index field did. An empty delta fragment is a legitimate
+// streamed value, a chunk that carried no new characters, not a
+// hypothetical.
+func TestFunctionCallArgumentsDeltaPinsEmptyString(t *testing.T) {
+	got, err := json.Marshal(FunctionCallArgumentsDeltaPayload{ItemID: "fc_1", OutputIndex: 0, Delta: ""})
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	want := `{"item_id":"fc_1","output_index":0,"delta":""}`
+	if string(got) != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 // TestErrorPayloadNeverOmitsFields mirrors the contract Response already
 // applies to error, incomplete_details and usage: code and param are
 // legitimately null, but a client needs the key present, with the correct
@@ -356,6 +478,72 @@ func TestEventStructCarriesTypeAndPayloadOnly(t *testing.T) {
 	for _, field := range []reflect.StructField{typ.Field(0), typ.Field(1)} {
 		if _, ok := field.Tag.Lookup("json"); ok {
 			t.Fatalf("Event.%s carries a json tag; Event is never marshalled directly", field.Name)
+		}
+	}
+}
+
+// TestPayloadStructListIsSelfExtending guards payloadStructTypes itself.
+// Without this test, a payload struct added to types_events.go in a future
+// task without a matching entry in that list would compile cleanly, run
+// cleanly, and simply never be walked by TestNoPayloadFieldShadowsFrameKeys
+// or the function_call/content_index/summary_index checks above: an
+// omission that looks identical to full coverage from the outside, the same
+// failure mode as a too-tidy fixture, stretched over time instead of
+// packed into one commit. This parses types_events.go's own source and
+// collects every exported struct type whose name ends in "Payload", then
+// diffs that set against payloadStructTypes by name in both directions: a
+// struct declared but not registered, or registered but no longer
+// declared, fails the test by name rather than passing silently.
+func TestPayloadStructListIsSelfExtending(t *testing.T) {
+	_, testFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller(0) could not resolve this test file's own path")
+	}
+	srcPath := filepath.Join(filepath.Dir(testFile), "types_events.go")
+
+	fset := token.NewFileSet()
+	astFile, err := parser.ParseFile(fset, srcPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parsing %s: %v", srcPath, err)
+	}
+
+	declared := map[string]bool{}
+	for _, decl := range astFile.Decls {
+		genDecl, ok := decl.(*ast.GenDecl)
+		if !ok || genDecl.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range genDecl.Specs {
+			typeSpec, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			if _, isStruct := typeSpec.Type.(*ast.StructType); !isStruct {
+				continue
+			}
+			name := typeSpec.Name.Name
+			if ast.IsExported(name) && strings.HasSuffix(name, "Payload") {
+				declared[name] = true
+			}
+		}
+	}
+	if len(declared) == 0 {
+		t.Fatal("parsed types_events.go but found zero exported *Payload structs; the scan itself is broken")
+	}
+
+	registered := map[string]bool{}
+	for _, typ := range payloadStructTypes {
+		registered[typ.Name()] = true
+	}
+
+	for name := range declared {
+		if !registered[name] {
+			t.Errorf("%s is declared in types_events.go but missing from payloadStructTypes in types_events_test.go; register it so the reflection-based coverage above actually runs against it", name)
+		}
+	}
+	for name := range registered {
+		if !declared[name] {
+			t.Errorf("%s is registered in payloadStructTypes but no longer declared in types_events.go as an exported *Payload struct; remove the stale entry", name)
 		}
 	}
 }
