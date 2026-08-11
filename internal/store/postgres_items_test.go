@@ -92,11 +92,8 @@ type fakeDBTX struct {
 
 	row fakeRow
 
-	copyErr error
-
 	lastSQL  string
 	lastArgs []any
-	copied   []sqlcgen.InsertItemsParams
 }
 
 func (f *fakeDBTX) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -115,37 +112,6 @@ func (f *fakeDBTX) Query(_ context.Context, sql string, args ...any) (pgx.Rows, 
 func (f *fakeDBTX) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	f.lastSQL, f.lastArgs = sql, args
 	return f.row
-}
-
-func (f *fakeDBTX) CopyFrom(_ context.Context, _ pgx.Identifier, _ []string, rowSrc pgx.CopyFromSource) (int64, error) {
-	var n int64
-	for rowSrc.Next() {
-		vals, err := rowSrc.Values()
-		if err != nil {
-			return 0, err
-		}
-		f.copied = append(f.copied, sqlcgen.InsertItemsParams{
-			ID:             vals[0].(string),
-			ResponseID:     vals[1].(string),
-			ConversationID: vals[2].(*string),
-			OwnerID:        vals[3].(string),
-			Origin:         vals[4].(int16),
-			Seq:            vals[5].(int32),
-			Type:           vals[6].(string),
-			Role:           vals[7].(*string),
-			CallID:         vals[8].(*string),
-			Payload:        vals[9].(json.RawMessage),
-			CreatedAt:      vals[10].(time.Time),
-		})
-		n++
-	}
-	if err := rowSrc.Err(); err != nil {
-		return 0, err
-	}
-	if f.copyErr != nil {
-		return 0, f.copyErr
-	}
-	return n, nil
 }
 
 func newFakePostgres(db sqlcgen.DBTX) *Postgres {
@@ -228,37 +194,46 @@ func TestItemsFromRowsEmptyInputYieldsEmptyNotNil(t *testing.T) {
 	}
 }
 
-func TestInsertItemsParamsDefaultsZeroCreatedAt(t *testing.T) {
+func TestMarshalItemBatchDefaultsZeroCreatedAt(t *testing.T) {
 	before := time.Now()
 	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`)}}
 
-	got := insertItemsParams(items)
+	raw, err := marshalItemBatch(items)
 	after := time.Now()
+	if err != nil {
+		t.Fatalf("marshalItemBatch() = %v, want nil", err)
+	}
 
+	var got []batchItem
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal(marshalItemBatch output) = %v", err)
+	}
 	if len(got) != 1 {
-		t.Fatalf("insertItemsParams returned %d rows, want 1", len(got))
+		t.Fatalf("marshalItemBatch produced %d entries, want 1", len(got))
 	}
-	ts := got[0].CreatedAt
-	if ts.Before(before) || ts.After(after) {
-		t.Fatalf("insertItemsParams(zero CreatedAt).CreatedAt = %v, want between %v and %v", ts, before, after)
-	}
-	if ts.Location() != time.UTC {
-		t.Fatalf("insertItemsParams(zero CreatedAt).CreatedAt location = %v, want UTC", ts.Location())
+	if got[0].CreatedAt.Before(before) || got[0].CreatedAt.After(after) {
+		t.Fatalf("marshalItemBatch(zero CreatedAt) = %v, want between %v and %v", got[0].CreatedAt, before, after)
 	}
 }
 
-func TestInsertItemsParamsPassesThroughNonZeroCreatedAt(t *testing.T) {
+func TestMarshalItemBatchPassesThroughNonZeroCreatedAt(t *testing.T) {
 	want := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`), CreatedAt: want}}
 
-	got := insertItemsParams(items)
-
+	raw, err := marshalItemBatch(items)
+	if err != nil {
+		t.Fatalf("marshalItemBatch() = %v, want nil", err)
+	}
+	var got []batchItem
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal = %v", err)
+	}
 	if !got[0].CreatedAt.Equal(want) {
-		t.Fatalf("insertItemsParams(non-zero CreatedAt).CreatedAt = %v, want passthrough %v", got[0].CreatedAt, want)
+		t.Fatalf("marshalItemBatch(non-zero CreatedAt) = %v, want passthrough %v", got[0].CreatedAt, want)
 	}
 }
 
-func TestInsertItemsParamsCarriesFieldsUnchanged(t *testing.T) {
+func TestMarshalItemBatchCarriesFieldsUnchanged(t *testing.T) {
 	conv := "conv_1"
 	role := "user"
 	call := "call_1"
@@ -276,54 +251,94 @@ func TestInsertItemsParamsCarriesFieldsUnchanged(t *testing.T) {
 		CreatedAt:      time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	}}
 
-	got := insertItemsParams(items)[0]
+	raw, err := marshalItemBatch(items)
+	if err != nil {
+		t.Fatalf("marshalItemBatch() = %v, want nil", err)
+	}
+	var got []batchItem
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal = %v", err)
+	}
+	b := got[0]
 
-	if got.ID != "msg_1" || got.ResponseID != "resp_1" || got.OwnerID != "owner_1" {
-		t.Fatalf("insertItemsParams identity fields mismatch: %+v", got)
+	if b.ID != "msg_1" || b.ResponseID != "resp_1" || b.OwnerID != "owner_1" {
+		t.Fatalf("marshalItemBatch identity fields mismatch: %+v", b)
 	}
-	if got.ConversationID != &conv {
-		t.Fatalf("insertItemsParams(ConversationID) = %v, want pointer passthrough", got.ConversationID)
+	if b.ConversationID == nil || *b.ConversationID != conv {
+		t.Fatalf("marshalItemBatch(ConversationID) = %v, want %v", b.ConversationID, conv)
 	}
-	if got.Origin != int16(OriginInput) {
-		t.Fatalf("insertItemsParams(Origin) = %v, want %v", got.Origin, int16(OriginInput))
+	if b.Origin != int16(OriginInput) {
+		t.Fatalf("marshalItemBatch(Origin) = %v, want %v", b.Origin, int16(OriginInput))
 	}
-	if got.Seq != 5 {
-		t.Fatalf("insertItemsParams(Seq) = %v, want 5", got.Seq)
+	if b.Seq != 5 {
+		t.Fatalf("marshalItemBatch(Seq) = %v, want 5", b.Seq)
 	}
-	if got.Role != &role || got.CallID != &call {
-		t.Fatalf("insertItemsParams(Role/CallID) = %v/%v, want pointer passthrough", got.Role, got.CallID)
+	if b.Role == nil || *b.Role != role || b.CallID == nil || *b.CallID != call {
+		t.Fatalf("marshalItemBatch(Role/CallID) = %v/%v, want %v/%v", b.Role, b.CallID, role, call)
 	}
-	if string(got.Payload) != `{"a":1}` {
-		t.Fatalf("insertItemsParams(Payload) = %s, want passthrough", got.Payload)
+	if string(b.Payload) != `{"a":1}` {
+		t.Fatalf("marshalItemBatch(Payload) = %s, want passthrough", b.Payload)
+	}
+}
+
+func TestMarshalItemBatchEmptyProducesEmptyArray(t *testing.T) {
+	raw, err := marshalItemBatch(nil)
+	if err != nil {
+		t.Fatalf("marshalItemBatch(nil) = %v, want nil error", err)
+	}
+	if string(raw) != "[]" {
+		t.Fatalf("marshalItemBatch(nil) = %s, want []", raw)
+	}
+}
+
+// --- validateItemBatchOwner ---
+
+func TestValidateItemBatchOwnerAcceptsHomogeneousBatch(t *testing.T) {
+	items := []Item{{ID: "msg_1", OwnerID: "owner_1"}, {ID: "msg_2", OwnerID: "owner_1"}}
+	if err := validateItemBatchOwner(items); err != nil {
+		t.Fatalf("validateItemBatchOwner(homogeneous) = %v, want nil", err)
+	}
+}
+
+func TestValidateItemBatchOwnerAcceptsEmptyBatch(t *testing.T) {
+	if err := validateItemBatchOwner(nil); err != nil {
+		t.Fatalf("validateItemBatchOwner(nil) = %v, want nil", err)
+	}
+}
+
+func TestValidateItemBatchOwnerRejectsEmptyOwnerIDOnALaterItem(t *testing.T) {
+	items := []Item{{ID: "msg_1", OwnerID: "owner_1"}, {ID: "msg_2", OwnerID: ""}}
+	if err := validateItemBatchOwner(items); err == nil {
+		t.Fatal("validateItemBatchOwner(empty owner) = nil, want an error")
+	}
+}
+
+func TestValidateItemBatchOwnerRejectsEmptyOwnerIDOnFirstItem(t *testing.T) {
+	items := []Item{{ID: "msg_1", OwnerID: ""}}
+	if err := validateItemBatchOwner(items); err == nil {
+		t.Fatal("validateItemBatchOwner(empty owner) = nil, want an error")
+	}
+}
+
+func TestValidateItemBatchOwnerRejectsMixedOwners(t *testing.T) {
+	items := []Item{{ID: "msg_1", OwnerID: "owner_1"}, {ID: "msg_2", OwnerID: "owner_2"}}
+	if err := validateItemBatchOwner(items); err == nil {
+		t.Fatal("validateItemBatchOwner(mixed owners) = nil, want an error")
 	}
 }
 
 // --- AppendItems ---
 
-func TestAppendItemsWritesEveryRowThroughCopy(t *testing.T) {
-	db := &fakeDBTX{}
-	p := newFakePostgres(db)
-	items := []Item{
-		{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`)},
-		{ID: "msg_2", ResponseID: "resp_1", OwnerID: "owner_1", Type: "reasoning", Payload: json.RawMessage(`{}`)},
-	}
-
-	if err := p.AppendItems(context.Background(), items); err != nil {
-		t.Fatalf("AppendItems() = %v, want nil", err)
-	}
-	if len(db.copied) != 2 {
-		t.Fatalf("CopyFrom received %d rows, want 2", len(db.copied))
-	}
-	if db.copied[0].ID != "msg_1" || db.copied[1].ID != "msg_2" {
-		t.Fatalf("CopyFrom rows = %+v, want msg_1 then msg_2 in order", db.copied)
-	}
-}
-
-func TestAppendItemsCountsMetricsOncePerRowAfterSuccess(t *testing.T) {
-	db := &fakeDBTX{}
-	p := newFakePostgres(db)
+func TestAppendItemsSendsEveryRowAndCountsOnlyReturnedRows(t *testing.T) {
 	itemType := "test_metric_type_success"
 	before := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+
+	// Simulates ON CONFLICT DO NOTHING skipping one of the two rows: the
+	// RETURNING set carries only the row that was actually written, even
+	// though the batch sent two.
+	returned := []sqlcgen.Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: itemType, Payload: json.RawMessage(`{}`), CreatedAt: time.Now()}}
+	db := &fakeDBTX{queryRows: &fakeRows{items: returned}}
+	p := newFakePostgres(db)
 
 	items := []Item{
 		{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: itemType, Payload: json.RawMessage(`{}`)},
@@ -334,20 +349,32 @@ func TestAppendItemsCountsMetricsOncePerRowAfterSuccess(t *testing.T) {
 	}
 
 	after := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
-	if after != before+2 {
-		t.Fatalf("ItemsWrittenTotal{type=%s} = %v, want %v (one per row written)", itemType, after, before+2)
+	if after != before+1 {
+		t.Fatalf("ItemsWrittenTotal{type=%s} = %v, want %v (only the row InsertItems actually returned)", itemType, after, before+1)
+	}
+
+	raw, ok := db.lastArgs[0].(json.RawMessage)
+	if !ok {
+		t.Fatalf("InsertItems arg = %T, want json.RawMessage", db.lastArgs[0])
+	}
+	var sent []batchItem
+	if err := json.Unmarshal(raw, &sent); err != nil {
+		t.Fatalf("json.Unmarshal(sent batch) = %v", err)
+	}
+	if len(sent) != 2 || sent[0].ID != "msg_1" || sent[1].ID != "msg_2" {
+		t.Fatalf("InsertItems batch = %+v, want both rows in order", sent)
 	}
 }
 
 func TestAppendItemsDoesNotCountMetricsOnFailure(t *testing.T) {
-	db := &fakeDBTX{copyErr: errors.New("copy failed")}
+	db := &fakeDBTX{queryErr: errors.New("insert failed")}
 	p := newFakePostgres(db)
 	itemType := "test_metric_type_failure"
 	before := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
 
 	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: itemType, Payload: json.RawMessage(`{}`)}}
 	if err := p.AppendItems(context.Background(), items); err == nil {
-		t.Fatal("AppendItems() = nil error, want the CopyFrom failure propagated")
+		t.Fatal("AppendItems() = nil error, want the InsertItems failure propagated")
 	}
 
 	after := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
@@ -356,8 +383,8 @@ func TestAppendItemsDoesNotCountMetricsOnFailure(t *testing.T) {
 	}
 }
 
-func TestAppendItemsDefaultsCreatedAtOnEachRow(t *testing.T) {
-	db := &fakeDBTX{}
+func TestAppendItemsDefaultsCreatedAtInSentBatch(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
 	p := newFakePostgres(db)
 	before := time.Now()
 
@@ -367,9 +394,55 @@ func TestAppendItemsDefaultsCreatedAtOnEachRow(t *testing.T) {
 	}
 	after := time.Now()
 
-	ts := db.copied[0].CreatedAt
+	raw := db.lastArgs[0].(json.RawMessage)
+	var sent []batchItem
+	if err := json.Unmarshal(raw, &sent); err != nil {
+		t.Fatalf("json.Unmarshal = %v", err)
+	}
+	ts := sent[0].CreatedAt
 	if ts.Before(before) || ts.After(after) {
-		t.Fatalf("AppendItems(zero CreatedAt) stored CreatedAt = %v, want between %v and %v", ts, before, after)
+		t.Fatalf("AppendItems(zero CreatedAt) sent CreatedAt = %v, want between %v and %v", ts, before, after)
+	}
+}
+
+func TestAppendItemsEmptyBatchIsANoOp(t *testing.T) {
+	db := &fakeDBTX{}
+	p := newFakePostgres(db)
+
+	if err := p.AppendItems(context.Background(), nil); err != nil {
+		t.Fatalf("AppendItems(nil) = %v, want nil", err)
+	}
+	if db.lastSQL != "" {
+		t.Fatalf("AppendItems(nil) issued a query %q, want no database round trip", db.lastSQL)
+	}
+}
+
+func TestAppendItemsRejectsMixedOwnerBatchBeforeTouchingTheDatabase(t *testing.T) {
+	db := &fakeDBTX{}
+	p := newFakePostgres(db)
+
+	items := []Item{
+		{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: json.RawMessage(`{}`)},
+		{ID: "msg_2", ResponseID: "resp_1", OwnerID: "owner_2", Type: "message", Payload: json.RawMessage(`{}`)},
+	}
+	if err := p.AppendItems(context.Background(), items); err == nil {
+		t.Fatal("AppendItems(mixed owners) = nil error, want a rejection")
+	}
+	if db.lastSQL != "" {
+		t.Fatalf("AppendItems(mixed owners) issued a query %q, want rejection before any database call", db.lastSQL)
+	}
+}
+
+func TestAppendItemsRejectsEmptyOwnerBeforeTouchingTheDatabase(t *testing.T) {
+	db := &fakeDBTX{}
+	p := newFakePostgres(db)
+
+	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "", Type: "message", Payload: json.RawMessage(`{}`)}}
+	if err := p.AppendItems(context.Background(), items); err == nil {
+		t.Fatal("AppendItems(empty owner) = nil error, want a rejection")
+	}
+	if db.lastSQL != "" {
+		t.Fatalf("AppendItems(empty owner) issued a query %q, want rejection before any database call", db.lastSQL)
 	}
 }
 
@@ -384,8 +457,8 @@ func TestListInputItemsDefaultsToDescendingOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListInputItems() = %v, want nil", err)
 	}
-	if !strings.Contains(db.lastSQL, "seq desc") {
-		t.Fatalf("ListInputItems(zero Order) issued %q, want the descending query", db.lastSQL)
+	if !strings.Contains(db.lastSQL, "seq desc, id desc") {
+		t.Fatalf("ListInputItems(zero Order) issued %q, want the descending tuple query", db.lastSQL)
 	}
 }
 
@@ -398,22 +471,39 @@ func TestListInputItemsUsesAscendingWhenRequested(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListInputItems() = %v, want nil", err)
 	}
-	if !strings.Contains(db.lastSQL, "seq asc") {
-		t.Fatalf("ListInputItems(OrderAsc) issued %q, want the ascending query", db.lastSQL)
+	if !strings.Contains(db.lastSQL, "seq asc, id asc") {
+		t.Fatalf("ListInputItems(OrderAsc) issued %q, want the ascending tuple query", db.lastSQL)
 	}
-	if len(db.lastArgs) != 4 {
-		t.Fatalf("ListInputItems args = %v, want 4 positional params", db.lastArgs)
+	if len(db.lastArgs) != 5 {
+		t.Fatalf("ListInputItems args = %v, want 5 positional params", db.lastArgs)
 	}
 	if db.lastArgs[0] != "resp_1" || db.lastArgs[1] != "owner_1" {
 		t.Fatalf("ListInputItems args = %v, want response id then owner id", db.lastArgs)
 	}
-	if got := db.lastArgs[2]; got != &seq {
-		if p, ok := got.(*int32); !ok || p == nil || *p != seq {
-			t.Fatalf("ListInputItems AfterSeq arg = %v, want %v", got, seq)
-		}
+	if p, ok := db.lastArgs[2].(*int32); !ok || p == nil || *p != seq {
+		t.Fatalf("ListInputItems AfterSeq arg = %v, want %v", db.lastArgs[2], seq)
 	}
-	if got := db.lastArgs[3]; got != int32(10) {
+	if got := db.lastArgs[4]; got != int32(10) {
 		t.Fatalf("ListInputItems RowLimit arg = %v, want int32(10)", got)
+	}
+}
+
+func TestListInputItemsAlwaysPassesNilAfterID(t *testing.T) {
+	// InputItemPage (internal/store/store.go) carries no id half of the
+	// cursor, so this call site can only ever ask the tuple-keyset query for
+	// its seq-only fallback; see the doc comment on ListInputItems. This is
+	// the residual gap Finding 3 could not close without widening the
+	// contract.
+	seq := int32(5)
+	for _, order := range []SortOrder{OrderDesc, OrderAsc} {
+		db := &fakeDBTX{queryRows: &fakeRows{}}
+		p := newFakePostgres(db)
+		if _, err := p.ListInputItems(context.Background(), "owner_1", InputItemPage{ResponseID: "resp_1", Limit: 10, Order: order, AfterSeq: &seq}); err != nil {
+			t.Fatalf("ListInputItems(order=%v) = %v, want nil", order, err)
+		}
+		if db.lastArgs[3] != (*string)(nil) {
+			t.Fatalf("ListInputItems(order=%v) AfterID arg = %v, want nil", order, db.lastArgs[3])
+		}
 	}
 }
 

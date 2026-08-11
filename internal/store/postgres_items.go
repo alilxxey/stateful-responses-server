@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
@@ -34,19 +36,36 @@ func itemsFromRows(rows []sqlcgen.Item) []Item {
 	return out
 }
 
-// insertItemsParams builds the COPY rows for AppendItems. A zero CreatedAt
-// means the caller never set the timestamp, so it is stamped here rather
-// than left to the database: COPY has no server-side default the way a plain
-// insert does (see InsertItem's coalesce(..., now()) versus InsertItems'
-// plain positional values in queries/items.sql).
-func insertItemsParams(items []Item) []sqlcgen.InsertItemsParams {
-	out := make([]sqlcgen.InsertItemsParams, len(items))
+// batchItem is the JSON shape queries/items.sql's InsertItems decodes back
+// into columns via jsonb_to_recordset; field names must match its column
+// list exactly, since jsonb_to_recordset matches by name, not position.
+type batchItem struct {
+	ID             string          `json:"id"`
+	ResponseID     string          `json:"response_id"`
+	ConversationID *string         `json:"conversation_id"`
+	OwnerID        string          `json:"owner_id"`
+	Origin         int16           `json:"origin"`
+	Seq            int32           `json:"seq"`
+	Type           string          `json:"type"`
+	Role           *string         `json:"role"`
+	CallID         *string         `json:"call_id"`
+	Payload        json.RawMessage `json:"payload"`
+	CreatedAt      time.Time       `json:"created_at"`
+}
+
+// marshalItemBatch builds the single jsonb parameter InsertItems decodes via
+// jsonb_to_recordset. A zero CreatedAt means the caller never set the
+// timestamp, so it is stamped here rather than left to the database: unlike
+// InsertItem's coalesce(..., now()), a batch insert has no per-row server
+// side default to fall back on.
+func marshalItemBatch(items []Item) (json.RawMessage, error) {
+	batch := make([]batchItem, len(items))
 	for i, it := range items {
 		createdAt := it.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = time.Now().UTC()
 		}
-		out[i] = sqlcgen.InsertItemsParams{
+		batch[i] = batchItem{
 			ID:             it.ID,
 			ResponseID:     it.ResponseID,
 			ConversationID: it.ConversationID,
@@ -60,22 +79,69 @@ func insertItemsParams(items []Item) []sqlcgen.InsertItemsParams {
 			CreatedAt:      createdAt,
 		}
 	}
-	return out
+	return json.Marshal(batch)
 }
 
-// AppendItems writes a batch through COPY; the partitioned items table
-// routes each row to its month by created_at itself, so no partition
-// selection happens here. Items are immutable once written, so there is no
-// upsert path to reconcile. Metrics count only after the write succeeds,
-// never speculatively before it.
+// validateItemBatchOwner is the strongest guarantee AppendItems can enforce
+// without an ownerID parameter of its own to check the batch against, unlike
+// every other ItemStore method. It rejects an empty OwnerID, since a row
+// written under one is unreachable by every owner-filtered read forever
+// after, and it rejects a batch that mixes OwnerID values, since that shape
+// can only arise from a caller stitching together Items fetched under
+// different tenants. It cannot, and does not try to, prove that the shared
+// OwnerID actually belongs to the caller: the API layer still owns checking
+// that before this method is ever reached.
+func validateItemBatchOwner(items []Item) error {
+	if len(items) == 0 {
+		return nil
+	}
+	owner := items[0].OwnerID
+	if owner == "" {
+		return fmt.Errorf("store: append items: item %q has an empty owner id", items[0].ID)
+	}
+	for _, it := range items[1:] {
+		if it.OwnerID == "" {
+			return fmt.Errorf("store: append items: item %q has an empty owner id", it.ID)
+		}
+		if it.OwnerID != owner {
+			return fmt.Errorf("store: append items: batch mixes owner ids %q and %q", owner, it.OwnerID)
+		}
+	}
+	return nil
+}
+
+// AppendItems writes a batch through a single multi-row INSERT carrying
+// ON CONFLICT (id, created_at) DO NOTHING (see queries/items.sql): a worker
+// that appends output items and then dies before its status update gets
+// rescheduled and replays the same batch, and the conflict clause makes that
+// a no-op instead of duplicated history. A replayed batch therefore succeeds
+// silently; it is never reported as ErrConflict, because the rows are
+// already there and the caller's intent (this batch exists) is satisfied.
+// Items are immutable once written, so there is no upsert path to reconcile
+// beyond the conflict clause keeping the first write. Metrics count only the
+// rows InsertItems actually returned, i.e. the ones that were not skipped by
+// the conflict clause, never speculatively before the write or for a row a
+// retry skipped.
 func (p *Postgres) AppendItems(ctx context.Context, items []Item) error {
+	if err := validateItemBatchOwner(items); err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return nil
+	}
+
+	batch, err := marshalItemBatch(items)
+	if err != nil {
+		return fmt.Errorf("store: append items: encode batch: %w", err)
+	}
+
 	start := time.Now()
-	_, err := p.q.InsertItems(ctx, insertItemsParams(items))
+	inserted, err := p.q.InsertItems(ctx, batch)
 	if err := observe("append_items", start, err); err != nil {
 		return err
 	}
-	for _, it := range items {
-		obs.CountItemWritten(it.Type)
+	for _, row := range inserted {
+		obs.CountItemWritten(row.Type)
 	}
 	return nil
 }
@@ -112,6 +178,15 @@ func (p *Postgres) ListItemsForResponses(ctx context.Context, ownerID string, re
 // ListInputItems returns exactly the rows the underlying query answers, no
 // more and no fewer. has_more is a property of the page boundary, not of
 // this method: the handler asks for Limit+1 and trims the extra row itself.
+//
+// The underlying queries accept an after-id half of the cursor and use it to
+// make the boundary a correct, total-order tuple over (seq, id); see the doc
+// comment on ListResponseInputItemsAsc/Desc in queries/items.sql. InputItemPage
+// carries only AfterSeq, so this call site always passes AfterID nil, which
+// falls back to the seq-only boundary and can still miss or repeat a row
+// when two input items share the boundary seq. Closing that gap for real
+// callers needs InputItemPage widened to carry the id half of the cursor,
+// which is a contract change this method does not make on its own.
 func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page InputItemPage) ([]Item, error) {
 	start := time.Now()
 	var (
@@ -123,6 +198,7 @@ func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page Inpu
 			ResponseID: page.ResponseID,
 			OwnerID:    ownerID,
 			AfterSeq:   page.AfterSeq,
+			AfterID:    nil,
 			RowLimit:   int32(page.Limit),
 		})
 	} else {
@@ -130,6 +206,7 @@ func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page Inpu
 			ResponseID: page.ResponseID,
 			OwnerID:    ownerID,
 			AfterSeq:   page.AfterSeq,
+			AfterID:    nil,
 			RowLimit:   int32(page.Limit),
 		})
 	}
