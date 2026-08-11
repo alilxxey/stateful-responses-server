@@ -73,14 +73,12 @@ type Querier interface {
 	// tuple (seq, id). seq alone is not a total order: two input items can share
 	// a seq (no unique index enforces otherwise), so ordering and the boundary
 	// both fall back to id as a tiebreak, matching items_response_idx plus id.
-	// after_id is accepted so this query can express a fully correct, exclusive,
-	// never-drops-a-row boundary when both halves of the cursor are supplied.
-	// InputItemPage (internal/store/store.go) carries only AfterSeq today, so
-	// the Go call site always passes after_id = null past page one; with
-	// after_id null this degrades to the previous seq-only exclusive boundary,
-	// which still cannot disambiguate two rows sharing the boundary seq. Closing
-	// that gap for real callers needs InputItemPage to carry the id half of the
-	// cursor, which is a contract change outside the scope of this query.
+	// after_id pairs with after_seq to give an exact, exclusive, never-drops-a-row
+	// boundary; InputItemPage.AfterID (internal/store/store.go) carries it end to
+	// end from ListInputItems, which the API layer's opaque item-id "after"
+	// cursor resolves into both halves before calling in. after_id can still be
+	// null on its own (page one, always), in which case the boundary falls back
+	// to seq alone and cannot disambiguate two rows sharing that seq.
 	ListResponseInputItemsDesc(ctx context.Context, arg ListResponseInputItemsDescParams) ([]Item, error)
 	ListResponseItems(ctx context.Context, arg ListResponseItemsParams) ([]Item, error)
 	// Oldest queued job, for the queue-wait metric.
