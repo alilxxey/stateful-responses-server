@@ -309,6 +309,154 @@ func TestStreamTransportErrorBeforeAnyResponseReturnsClassifiedErrorAndNilStream
 	}
 }
 
+// TestStreamTransportErrorIsRetriedThenExhausted covers the branch none of
+// the other transport-failure tests reach: a permanent dial failure
+// retried through the successful-backoff-then-continue path (not merely
+// failing immediately, and not cut short by the context expiring first),
+// mirroring chat_test.go's TestCompleteTransportErrorIsRetriedThenExhausted.
+func TestStreamTransportErrorIsRetriedThenExhausted(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	durations := stubBackoff(t)
+	var reasons []string
+	c := newTestClient(t, "http://"+addr+"/v1", func(o *Options) {
+		o.MaxRetries = 2
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if st != nil {
+		t.Fatalf("Stream() = %v alongside an error, want a nil *Stream", st)
+	}
+	var cerr *Error
+	if !errors.As(err, &cerr) {
+		t.Fatalf("error = %v (%T), want *Error", err, err)
+	}
+	if !slices.Equal(reasons, []string{"connection", "connection", "connection"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want three \"connection\" entries (the first attempt plus two retries)", reasons)
+	}
+	if !slices.Equal(*durations, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}) {
+		t.Fatalf("sleepBackoff schedule = %v, want two waits between three attempts", *durations)
+	}
+}
+
+// TestStreamBackoffCancelledDuringHTTPStatusRetry covers the branch none of
+// the status-retry tests above reach: the overall call deadline expiring
+// WHILE sleepBackoff waits between attempts, on the HTTP-status retry path
+// (mirrors chat_test.go's TestCompleteBackoffCancelledDuringHTTPStatusRetry
+// for Stream's own copy of this loop). Timeout is short enough that it
+// cannot survive sleepBackoff's real (unstubbed) 100ms wait after a fast
+// 503, so a second attempt must never start.
+func TestStreamBackoffCancelledDuringHTTPStatusRetry(t *testing.T) {
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	var reasons []string
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.Timeout = 30 * time.Millisecond
+		o.MaxRetries = 3
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if st != nil {
+		t.Fatalf("Stream() = %v alongside an error, want a nil *Stream", st)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(err, context.DeadlineExceeded) = false, err = %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("server received %d requests, want exactly 1: the deadline must expire during the backoff wait before a second attempt starts", got)
+	}
+	wantReasons := []string{"503", "timeout"}
+	if !slices.Equal(reasons, wantReasons) {
+		t.Fatalf("OnUpstreamError reasons = %v, want %v", reasons, wantReasons)
+	}
+}
+
+// TestStreamBackoffCancelledDuringTransportRetry is
+// TestStreamBackoffCancelledDuringHTTPStatusRetry's counterpart for the
+// Do()-error retry path, mirroring chat_test.go's own
+// TestCompleteBackoffCancelledDuringTransportRetry.
+func TestStreamBackoffCancelledDuringTransportRetry(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	var reasons []string
+	c := newTestClient(t, "http://"+addr+"/v1", func(o *Options) {
+		o.Timeout = 30 * time.Millisecond
+		o.MaxRetries = 3
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if st != nil {
+		t.Fatalf("Stream() = %v alongside an error, want a nil *Stream", st)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(err, context.DeadlineExceeded) = false, err = %v", err)
+	}
+	wantReasons := []string{"connection", "timeout"}
+	if !slices.Equal(reasons, wantReasons) {
+		t.Fatalf("OnUpstreamError reasons = %v, want %v", reasons, wantReasons)
+	}
+}
+
+// TestStreamMalformedEndpointFailsWithoutRetry exercises Stream's own copy
+// of Complete's defensive fallback for newRequest failing to construct the
+// *http.Request at all — unreachable through the public New constructor
+// (which already validates the same endpoint shape), reached here only by
+// building a *Client directly, the same technique chat_test.go's
+// TestCompleteMalformedEndpointFailsWithoutRetry uses.
+func TestStreamMalformedEndpointFailsWithoutRetry(t *testing.T) {
+	durations := stubBackoff(t)
+	var reasons []string
+	c := &Client{
+		httpClient: http.DefaultClient,
+		opts: Options{
+			MaxRetries:      3,
+			OnUpstreamError: func(r string) { reasons = append(reasons, r) },
+		},
+		endpoint: "http://example.invalid/v1\x00bad",
+	}
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if st != nil {
+		t.Fatalf("Stream() = %v alongside an error, want a nil *Stream", st)
+	}
+	if err == nil {
+		t.Fatal("Stream: got nil error, want a request-construction failure")
+	}
+	var cerr *Error
+	if errors.As(err, &cerr) {
+		t.Fatalf("error = %v (%T), want a raw error, not *Error: a local construction failure is deliberately not classified", err, err)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("OnUpstreamError reasons = %v, want none: a local construction failure is deliberately not metered", reasons)
+	}
+	if len(*durations) != 0 {
+		t.Fatalf("sleepBackoff schedule = %v, want none", *durations)
+	}
+}
+
 // TestStreamMissingDoneMarkerYieldsTruncatedNotRetryableAndCountsOnce is
 // the brief's own required case: the two real frames the server does send
 // still come back to the caller, in order, before Next reports the
