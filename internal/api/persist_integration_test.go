@@ -1,0 +1,363 @@
+//go:build integration
+
+// This file proves persist.go's own two central guarantees against a real
+// Postgres, not a mock (see internal/store/testpg's own package doc comment
+// for why that distinction matters to every test in this file): a turn
+// written through openTurn/persistInput/finishTurn replays through the
+// exact history path a later turn's own request handling depends on
+// (history.go's resolveHistory), and a conversation's own leading
+// instructions message survives even when its prefix cache is never
+// written at all — the fallback path an earlier fix already closed once
+// for a from-items rebuild reading a stored response row; this is the
+// first suite to reach that column through a real write rather than a
+// fixture that pokes it directly.
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+)
+
+// newPersistTestServer builds a *Server against db with generous bounds,
+// mirroring history_integration_test.go's own construction so both files
+// exercise the same default shape of Server; snapshotInterval is the one
+// value this file's own tests vary from case to case.
+func newPersistTestServer(db *testpg.DB, snapshotInterval int) *Server {
+	return New(Deps{
+		Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000,
+		PrefixWalkDepth: 50, MaxRequestBytes: testMaxRequestBytes, SnapshotInterval: snapshotInterval,
+	})
+}
+
+// mustOpenTurn drives the real decodeCreate path (never a hand-built
+// createRequest) so every fixture in this file starts from exactly the
+// same body-parsing a live request goes through, then persists its own
+// input items the same way a handler would immediately after opening the
+// turn.
+func mustOpenTurn(t *testing.T, s *Server, owner, bearer, body string) *turn {
+	t.Helper()
+	cr := mustDecodeCreateRequest(t, s, body)
+	tr, apiErr := s.openTurn(context.Background(), owner, bearer, cr)
+	if apiErr != nil {
+		t.Fatalf("openTurn(%s): %+v", body, apiErr)
+	}
+	if err := s.persistInput(context.Background(), tr); err != nil {
+		t.Fatalf("persistInput(%s): %v", tr.ID, err)
+	}
+	return tr
+}
+
+// mustFinishTurn renders assistantText as the turn's own single output
+// message item, using the real translate.RenderMessages call a caller
+// would use to turn it into the ChatMessage finishTurn's own
+// assistantMessages parameter expects, then drives the real finishTurn
+// synchronously: this file is about what gets persisted and how it
+// replays, not about the detachment behaviour persist_test.go's own
+// TestFinishTurnDetached... pair already covers against a fake store.
+func mustFinishTurn(t *testing.T, s *Server, tr *turn, assistantText string) translate.Item {
+	t.Helper()
+	outputItem := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		Role: translate.ChatRoleAssistant, Content: []translate.ContentPart{translate.NewOutputText(assistantText)},
+	}}
+	assistantMessages := translate.RenderMessages([]translate.HistoryItem{{Item: outputItem}}, translate.RenderOptions{})
+	resp := &translate.Response{
+		Status: translate.StatusCompleted,
+		Usage:  translate.UsageFromChat(&translate.ChatUsage{PromptTokens: 11, CompletionTokens: 3, TotalTokens: 14}),
+	}
+	s.finishTurn(context.Background(), tr, resp, []translate.Item{outputItem}, assistantMessages)
+	return outputItem
+}
+
+// --- the property this whole task exists to prove: persist, then replay ---
+
+// TestPersistedTurnReplaysThroughThePrefixPathByteForByte persists a real
+// turn end to end, opens a follow-up turn referencing it, and compares the
+// follow-up's own rendered t.Messages against an independently rebuilt
+// expectation — computed by rendering the exact same items through
+// RenderMessages/AppendMessages directly, never by trusting the mechanism
+// under test to grade itself — both as raw wire bytes and as PromptHash,
+// not merely "both non-empty" or "same length".
+func TestPersistedTurnReplaysThroughThePrefixPathByteForByte(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-prefix-roundtrip"
+
+	tr1 := mustOpenTurn(t, s, owner, "bearer-1", `{"model":"m","instructions":"You are terse.","input":"What is 2+2?"}`)
+	out1 := mustFinishTurn(t, s, tr1, "4.")
+	if len(tr1.Req.InputItems) != 1 {
+		t.Fatalf("tr1 input items = %d, want exactly 1 (a bare string input parses to one user message)", len(tr1.Req.InputItems))
+	}
+
+	tr2 := mustOpenTurn(t, s, owner, "bearer-1", fmt.Sprintf(`{"model":"m","input":"And 3+3?","previous_response_id":%q}`, tr1.ID))
+	if !tr2.History.FromPrefix {
+		t.Fatal("tr2.History.FromPrefix = false, want true: a snapshot was just written for tr1")
+	}
+	if len(tr2.Req.InputItems) != 1 {
+		t.Fatalf("tr2 input items = %d, want exactly 1", len(tr2.Req.InputItems))
+	}
+
+	instructions := "You are terse."
+	wantHistory := translate.RenderMessages([]translate.HistoryItem{
+		{Item: tr1.Req.InputItems[0]},
+		{Item: out1},
+	}, translate.RenderOptions{Instructions: &instructions})
+	wantTr2Messages := translate.AppendMessages(wantHistory, []translate.HistoryItem{
+		{Item: tr2.Req.InputItems[0]},
+	}, translate.RenderOptions{})
+
+	gotBytes, err := translate.MarshalMessages(tr2.Messages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(tr2.Messages): %v", err)
+	}
+	wantBytes, err := translate.MarshalMessages(wantTr2Messages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(want): %v", err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("tr2.Messages =\n%s\nwant\n%s", gotBytes, wantBytes)
+	}
+	if !bytes.Equal(translate.PromptHash(tr2.Messages), translate.PromptHash(wantTr2Messages)) {
+		t.Fatal("tr2.Messages PromptHash disagrees with the independently rendered expectation")
+	}
+}
+
+// TestInstructionsSurviveItemsFallbackWhenNoPrefixWasEverWritten pins the
+// property the responses.instructions column exists for: a from-items
+// history rebuild recovers a conversation's leading instructions message
+// from that stored column, not from a prefix blob that, here, was
+// deliberately never written at all — the exact shape a pod that persisted
+// a turn's input and then died before ever reaching savePrefix would leave
+// behind.
+func TestInstructionsSurviveItemsFallbackWhenNoPrefixWasEverWritten(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-items-fallback"
+	const instructions = "You only answer in haiku."
+
+	tr1 := mustOpenTurn(t, s, owner, "bearer-1", fmt.Sprintf(`{"model":"m","instructions":%q,"input":"Tell me about the weather."}`, instructions))
+	// No finishTurn/savePrefix call for tr1 at all: its response row and
+	// input item are both real (openTurn + persistInput already wrote
+	// them), but no prefix blob exists for it. Marking it completed
+	// directly, rather than through finishTurn, is what isolates "a
+	// completed turn with no prefix blob" without also writing the one
+	// thing this test needs absent.
+	now := time.Now().UTC()
+	if err := db.Store.SetResponseStatus(context.Background(), owner, tr1.ID, store.StatusUpdate{
+		Status: store.StatusCompleted, CompletedAt: &now,
+	}); err != nil {
+		t.Fatalf("SetResponseStatus(tr1): %v", err)
+	}
+
+	tr2 := mustOpenTurn(t, s, owner, "bearer-1", fmt.Sprintf(`{"model":"m","input":"Go on.","previous_response_id":%q}`, tr1.ID))
+
+	if tr2.History.FromPrefix {
+		t.Fatal("tr2.History.FromPrefix = true, want false: no prefix blob was ever written for tr1")
+	}
+	if len(tr2.Messages) == 0 || tr2.Messages[0].Role != translate.ChatRoleSystem {
+		t.Fatalf("tr2.Messages[0] = %+v, want a leading system message recovered from tr1's own stored Instructions column", tr2.Messages)
+	}
+	var leading string
+	if err := json.Unmarshal(tr2.Messages[0].Content, &leading); err != nil || leading != instructions {
+		t.Fatalf("tr2.Messages[0].Content = %s, want %q", tr2.Messages[0].Content, instructions)
+	}
+}
+
+// TestFollowUpTurnResendingInstructionsDoesNotApplyOrDuplicateThem proves
+// AssembleOptions.InstructionsApplied and the rendered message array agree
+// with each other on a follow-up turn that resends its own instructions
+// field: history.Messages is non-empty (tr1's own leading system message
+// already lives inside it), so AppendMessages strips the resend before
+// rendering, and InstructionsApplied must report exactly that rather than
+// merely mirroring "the client set instructions on THIS request", which a
+// root turn's own analogous test cannot distinguish from this case since
+// both start from Instructions != nil.
+func TestFollowUpTurnResendingInstructionsDoesNotApplyOrDuplicateThem(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-resent-instructions"
+
+	tr1 := mustOpenTurn(t, s, owner, "b", `{"model":"m","instructions":"root instructions","input":"one"}`)
+	mustFinishTurn(t, s, tr1, "one-answer")
+
+	tr2 := mustOpenTurn(t, s, owner, "b", fmt.Sprintf(
+		`{"model":"m","instructions":"resent instructions","input":"two","previous_response_id":%q}`, tr1.ID))
+
+	if tr2.Assemble.InstructionsApplied {
+		t.Fatal("tr2.Assemble.InstructionsApplied = true, want false: a follow-up's own resent instructions must not be reported as applied")
+	}
+	systemCount := 0
+	for _, m := range tr2.Messages {
+		if m.Role == translate.ChatRoleSystem {
+			systemCount++
+		}
+	}
+	if systemCount != 1 {
+		t.Fatalf("tr2.Messages contains %d system messages, want exactly 1 (tr1's own, not a duplicate from tr2's resend)", systemCount)
+	}
+}
+
+// TestSavePrefixSnapshotDeltaSnapshotSequenceIsWalkableEndToEnd builds a
+// three-turn chain under SnapshotInterval=2 and checks both what
+// savePrefix chose to write at each hop (snapshot, then delta, then a
+// fresh snapshot once the interval was reached) and, independently, that
+// the resulting mixed chain is genuinely walkable and hash-verifies
+// through the real recursive WalkPrefixChain query a follow-up turn
+// depends on — not merely that each row looks right in isolation.
+func TestSavePrefixSnapshotDeltaSnapshotSequenceIsWalkableEndToEnd(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 2)
+	const owner = "owner-persist-snapshot-cycle"
+
+	tr1 := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"one"}`)
+	mustFinishTurn(t, s, tr1, "one-answer")
+	blob1, err := db.Store.GetPrefixBlob(context.Background(), tr1.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(tr1): %v", err)
+	}
+	if blob1.Kind != store.BlobSnapshot {
+		t.Fatalf("tr1 blob kind = %v, want a snapshot (root turn)", blob1.Kind)
+	}
+
+	tr2 := mustOpenTurn(t, s, owner, "b", fmt.Sprintf(`{"model":"m","input":"two","previous_response_id":%q}`, tr1.ID))
+	mustFinishTurn(t, s, tr2, "two-answer")
+	blob2, err := db.Store.GetPrefixBlob(context.Background(), tr2.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(tr2): %v", err)
+	}
+	if blob2.Kind != store.BlobDelta {
+		t.Fatalf("tr2 blob kind = %v, want a delta (chain length 1 is under the interval of 2)", blob2.Kind)
+	}
+	if blob2.ParentID == nil || *blob2.ParentID != tr1.ID {
+		t.Fatalf("tr2 blob parent = %v, want %q", blob2.ParentID, tr1.ID)
+	}
+
+	tr3 := mustOpenTurn(t, s, owner, "b", fmt.Sprintf(`{"model":"m","input":"three","previous_response_id":%q}`, tr2.ID))
+	if !tr3.History.FromPrefix {
+		t.Fatal("tr3.History.FromPrefix = false, want true: the snapshot+delta chain behind tr2 must be walkable and hash-verify")
+	}
+	if tr3.History.PrefixChainLen != 2 {
+		t.Fatalf("tr3.History.PrefixChainLen = %d, want 2 (tr1's snapshot plus tr2's delta)", tr3.History.PrefixChainLen)
+	}
+	mustFinishTurn(t, s, tr3, "three-answer")
+	blob3, err := db.Store.GetPrefixBlob(context.Background(), tr3.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(tr3): %v", err)
+	}
+	if blob3.Kind != store.BlobSnapshot {
+		t.Fatalf("tr3 blob kind = %v, want a fresh snapshot (chain length reached the interval of 2)", blob3.Kind)
+	}
+}
+
+// --- what finishTurn actually persists ---
+
+// TestFinishTurnPersistsUsageStatusAndItemsExactly checks the four things
+// finishTurn's own doc comment claims it writes, each by decoded value: the
+// terminal status and a real CompletedAt no earlier than the turn's own
+// CreatedAt, the exact usage numbers resp.Usage carried, and both the
+// input and the output item rows, decoded back through translate.FromStored
+// and checked by role and by id, not merely counted.
+func TestFinishTurnPersistsUsageStatusAndItemsExactly(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-finish-fields"
+
+	tr := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"hi"}`)
+	outputItem := mustFinishTurn(t, s, tr, "hello back")
+
+	got, err := db.Store.GetResponse(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("GetResponse: %v", err)
+	}
+	if got.Status != store.StatusCompleted {
+		t.Fatalf("Status = %q, want %q", got.Status, store.StatusCompleted)
+	}
+	if got.CompletedAt == nil {
+		t.Fatal("CompletedAt = nil, want set")
+	}
+	if got.CompletedAt.Before(tr.CreatedAt) {
+		t.Fatalf("CompletedAt %v is before CreatedAt %v", *got.CompletedAt, tr.CreatedAt)
+	}
+
+	var usage translate.Usage
+	if err := json.Unmarshal(got.Usage, &usage); err != nil {
+		t.Fatalf("unmarshal usage %s: %v", got.Usage, err)
+	}
+	if usage.InputTokens != 11 || usage.OutputTokens != 3 || usage.TotalTokens != 14 {
+		t.Fatalf("usage = %+v, want {InputTokens:11 OutputTokens:3 TotalTokens:14}", usage)
+	}
+
+	items, err := db.Store.ListResponseItems(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("len(items) = %d, want 2 (1 input + 1 output)", len(items))
+	}
+	var sawInput, sawOutput bool
+	for _, it := range items {
+		decoded, err := translate.FromStored(it.Type, it.Payload)
+		if err != nil {
+			t.Fatalf("FromStored(%s): %v", it.Payload, err)
+		}
+		switch it.Origin {
+		case store.OriginInput:
+			sawInput = true
+			if decoded.Message == nil || decoded.Message.Role != translate.ChatRoleUser {
+				t.Fatalf("input item decoded = %+v, want a user message", decoded)
+			}
+		case store.OriginOutput:
+			sawOutput = true
+			if decoded.Message == nil || decoded.Message.Role != translate.ChatRoleAssistant {
+				t.Fatalf("output item decoded = %+v, want an assistant message", decoded)
+			}
+			if decoded.ID() != outputItem.ID() {
+				t.Fatalf("output item id = %q, want %q", decoded.ID(), outputItem.ID())
+			}
+		default:
+			t.Fatalf("item %+v has an unexpected Origin", it)
+		}
+	}
+	if !sawInput || !sawOutput {
+		t.Fatalf("sawInput=%v sawOutput=%v, want both true", sawInput, sawOutput)
+	}
+}
+
+// TestFinishTurnPersistsFailureStatusAndError proves the failure branch of
+// the same status write: resp.Error reaches the stored row, decodable back
+// into the exact code and message it carried.
+func TestFinishTurnPersistsFailureStatusAndError(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-finish-failure"
+
+	tr := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"hi"}`)
+	resp := &translate.Response{
+		Status: translate.StatusFailed,
+		Usage:  translate.UsageFromChat(nil),
+		Error:  &translate.ResponseError{Code: translate.CodeServerError, Message: "upstream exploded"},
+	}
+	s.finishTurn(context.Background(), tr, resp, nil, nil)
+
+	got, err := db.Store.GetResponse(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("GetResponse: %v", err)
+	}
+	if got.Status != store.StatusFailed {
+		t.Fatalf("Status = %q, want %q", got.Status, store.StatusFailed)
+	}
+	var errObj translate.ResponseError
+	if err := json.Unmarshal(got.Error, &errObj); err != nil {
+		t.Fatalf("unmarshal error %s: %v", got.Error, err)
+	}
+	if errObj.Code != translate.CodeServerError || errObj.Message != "upstream exploded" {
+		t.Fatalf("error = %+v, want {Code:%q Message:%q}", errObj, translate.CodeServerError, "upstream exploded")
+	}
+}

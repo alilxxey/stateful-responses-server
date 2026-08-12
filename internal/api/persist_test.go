@@ -1,0 +1,885 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/ids"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+)
+
+// testMaxRequestBytes is large enough that no fixture body in this file
+// ever brushes against it; decodeCreate treats a zero Deps.MaxRequestBytes
+// (New's own zero value, left undefaulted since only cmd/server's real
+// config ever sets it) as a zero-byte cap, so any test driving decodeCreate
+// through a *Server built here must set this explicitly.
+const testMaxRequestBytes = 1 << 20
+
+// jsonStr encodes s as a JSON string literal, for building ChatMessage.Content
+// fixtures without pulling in a JSON-string-marshalling helper this file does
+// not otherwise need.
+func jsonStr(s string) json.RawMessage {
+	b, err := json.Marshal(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// pxMsg builds a message item, distinct in name from history_integration_test.go's
+// own fxMsg (that file's helpers are //go:build integration and would collide
+// with a same-named declaration here once both files compile together under
+// that tag).
+func pxMsg(role, text string) translate.Item {
+	var part translate.ContentPart
+	if role == translate.ChatRoleAssistant {
+		part = translate.NewOutputText(text)
+	} else {
+		part = translate.NewInputText(text)
+	}
+	return translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{Role: role, Content: []translate.ContentPart{part}}}
+}
+
+// --- itemIDStampPrefix / stampItemIDs ---
+
+// TestItemIDStampPrefixNamesTheRightPrefixPerVariant pins the exact prefix
+// string itemIDStampPrefix returns for each modelled item kind, and its
+// deliberate refusal on item_reference and on an item with no variant set
+// (Unknown): asserting the returned VALUE, not merely that ok came back
+// true, is what would catch a copy-paste mistake that wired, say,
+// PrefixFunctionCall onto the reasoning case.
+func TestItemIDStampPrefixNamesTheRightPrefixPerVariant(t *testing.T) {
+	cases := []struct {
+		name       string
+		item       translate.Item
+		wantPrefix string
+		wantOK     bool
+	}{
+		{"message", pxMsg(translate.ChatRoleUser, "hi"), ids.PrefixMessage, true},
+		{"function_call", translate.Item{FunctionCall: &translate.FunctionCallItem{CallID: "call_1", Name: "f"}}, ids.PrefixFunctionCall, true},
+		{"function_call_output", translate.Item{FunctionCallOutput: &translate.FunctionCallOutputItem{CallID: "call_1", Output: "ok"}}, ids.PrefixFunctionCallOutput, true},
+		{"reasoning", translate.Item{Reasoning: &translate.ReasoningItem{}}, ids.PrefixReasoning, true},
+		{"item_reference", translate.Item{Reference: &translate.ItemReference{ID: "resp_target"}}, "", false},
+		{"unknown", translate.Item{Type: "future_kind", Unknown: json.RawMessage(`{"type":"future_kind"}`)}, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			prefix, ok := itemIDStampPrefix(c.item)
+			if ok != c.wantOK {
+				t.Fatalf("itemIDStampPrefix(%s) ok = %v, want %v", c.name, ok, c.wantOK)
+			}
+			if prefix != c.wantPrefix {
+				t.Fatalf("itemIDStampPrefix(%s) prefix = %q, want %q", c.name, prefix, c.wantPrefix)
+			}
+		})
+	}
+}
+
+// TestStampItemIDsMintsMissingAndPreservesExisting drives the full slice
+// path: every id-less modelled item gets a fresh, correctly-prefixed id;
+// an item that already carries one keeps that EXACT string (not merely
+// "still non-empty" — a mutant that re-stamped every item regardless would
+// still leave every id non-empty, and only comparing the literal string
+// catches it); a bare item_reference is left exactly as it arrived, empty
+// id included, because inventing one for it would silently redirect a
+// reference rather than give it an identity; and an Unknown item is left
+// byte-identical, proving stampItemIDs never touches its raw payload.
+func TestStampItemIDsMintsMissingAndPreservesExisting(t *testing.T) {
+	unknownRaw := json.RawMessage(`{"type":"future_kind","x":1}`)
+	items := []translate.Item{
+		pxMsg(translate.ChatRoleUser, "no id yet"),
+		{Message: &translate.MessageItem{ID: "msg_keepme", Role: translate.ChatRoleUser, Content: []translate.ContentPart{translate.NewInputText("already has one")}}},
+		{FunctionCall: &translate.FunctionCallItem{CallID: "call_1", Name: "f", Arguments: "{}"}},
+		{FunctionCallOutput: &translate.FunctionCallOutputItem{CallID: "call_1", Output: "done"}},
+		{Reasoning: &translate.ReasoningItem{}},
+		{Reference: &translate.ItemReference{ID: "resp_target_untouched"}},
+		{Reference: &translate.ItemReference{}}, // malformed: empty target, must stay empty
+		{Type: "future_kind", Unknown: unknownRaw},
+	}
+
+	stampItemIDs(items)
+
+	if !strings.HasPrefix(items[0].ID(), ids.PrefixMessage) {
+		t.Fatalf("items[0].ID() = %q, want prefix %q", items[0].ID(), ids.PrefixMessage)
+	}
+	if items[1].ID() != "msg_keepme" {
+		t.Fatalf("items[1].ID() = %q, want unchanged %q", items[1].ID(), "msg_keepme")
+	}
+	if !strings.HasPrefix(items[2].ID(), ids.PrefixFunctionCall) {
+		t.Fatalf("items[2].ID() = %q, want prefix %q", items[2].ID(), ids.PrefixFunctionCall)
+	}
+	if !strings.HasPrefix(items[3].ID(), ids.PrefixFunctionCallOutput) {
+		t.Fatalf("items[3].ID() = %q, want prefix %q", items[3].ID(), ids.PrefixFunctionCallOutput)
+	}
+	if !strings.HasPrefix(items[4].ID(), ids.PrefixReasoning) {
+		t.Fatalf("items[4].ID() = %q, want prefix %q", items[4].ID(), ids.PrefixReasoning)
+	}
+	if items[5].ID() != "resp_target_untouched" {
+		t.Fatalf("items[5] (item_reference) ID() = %q, want unchanged %q", items[5].ID(), "resp_target_untouched")
+	}
+	if items[6].ID() != "" {
+		t.Fatalf("items[6] (malformed item_reference) ID() = %q, want it left empty rather than stamped", items[6].ID())
+	}
+	if !bytes.Equal(items[7].Unknown, unknownRaw) {
+		t.Fatalf("items[7] (Unknown) payload = %s, want unchanged %s", items[7].Unknown, unknownRaw)
+	}
+
+	seen := map[string]bool{}
+	for i, it := range items {
+		id := it.ID()
+		if id == "" {
+			continue
+		}
+		if seen[id] {
+			t.Fatalf("items[%d] minted a duplicate id %q", i, id)
+		}
+		seen[id] = true
+	}
+}
+
+// --- itemRows ---
+
+// TestItemRowsFieldValues builds two items and asserts every resulting
+// store.Item field by value: response id, owner id, origin, seq (by
+// position), type/role/call_id (from ToStored) and created-at, so a mutant
+// that swapped, say, Seq for a constant 0 or ResponseID for OwnerID fails
+// here rather than merely producing a slice of the right length.
+func TestItemRowsFieldValues(t *testing.T) {
+	createdAt := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+	items := []translate.Item{
+		pxMsg(translate.ChatRoleUser, "hello"),
+		{FunctionCall: &translate.FunctionCallItem{CallID: "call_abc", Name: "lookup", Arguments: `{"x":1}`}},
+	}
+	items[0].SetID("msg_fixed")
+	items[1].SetID("fc_fixed")
+
+	rows, err := itemRows("resp_1", "owner_1", store.OriginOutput, items, createdAt)
+	if err != nil {
+		t.Fatalf("itemRows: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("len(rows) = %d, want 2", len(rows))
+	}
+
+	r0 := rows[0]
+	if r0.ID != "msg_fixed" || r0.ResponseID != "resp_1" || r0.OwnerID != "owner_1" ||
+		r0.Origin != store.OriginOutput || r0.Seq != 0 || r0.Type != translate.ItemTypeMessage ||
+		r0.Role == nil || *r0.Role != translate.ChatRoleUser || !r0.CreatedAt.Equal(createdAt) {
+		t.Fatalf("rows[0] = %+v, fields did not match the expected message row", r0)
+	}
+
+	r1 := rows[1]
+	if r1.ID != "fc_fixed" || r1.ResponseID != "resp_1" || r1.OwnerID != "owner_1" ||
+		r1.Origin != store.OriginOutput || r1.Seq != 1 || r1.Type != translate.ItemTypeFunctionCall ||
+		r1.CallID == nil || *r1.CallID != "call_abc" || !r1.CreatedAt.Equal(createdAt) {
+		t.Fatalf("rows[1] = %+v, fields did not match the expected function_call row", r1)
+	}
+}
+
+// TestItemRowsPropagatesEncodeErrorNamingTheIndex proves a batch that fails
+// to encode is reported with the offending index rather than silently
+// dropped or panicking: an Item with no variant and no Unknown payload is
+// the one shape translate.ToStored cannot serialise (Item.MarshalJSON's own
+// "no variant set" case).
+func TestItemRowsPropagatesEncodeErrorNamingTheIndex(t *testing.T) {
+	items := []translate.Item{
+		pxMsg(translate.ChatRoleUser, "fine"),
+		{}, // no variant, no Unknown: MarshalJSON fails
+	}
+	_, err := itemRows("resp_1", "owner_1", store.OriginInput, items, time.Now())
+	if err == nil {
+		t.Fatal("itemRows err = nil, want an error naming the broken item")
+	}
+	if !strings.Contains(err.Error(), "item 1") {
+		t.Fatalf("itemRows err = %v, want it to name index 1", err)
+	}
+}
+
+// --- openTurn ---
+
+// mustDecodeCreateRequest runs the real decodeCreate path against body, the
+// same decoding a live request goes through, so a persist_test.go fixture
+// is never a hand-built createRequest that happens to look right.
+func mustDecodeCreateRequest(t *testing.T, s *Server, body string) *createRequest {
+	t.Helper()
+	req, st := decodeCreateRequest(body)
+	req = req.WithContext(withRequestState(req.Context(), st))
+	cr, apiErr := s.decodeCreate(req)
+	if apiErr != nil {
+		t.Fatalf("decodeCreate(%s): %+v", body, apiErr)
+	}
+	return cr
+}
+
+// TestOpenTurnStoreFalseTouchesNoStoreAtAll drives openTurn on a store:false
+// request against testpg.PanicStore, the same "any call at all fails this
+// test loudly, naming the method" technique internal/store/testpg's own
+// package uses. A nil previousID already keeps resolveHistory off the
+// store, so the only way this test can pass is if the response-row write
+// openTurn performs when req.Store is true is genuinely skipped, not merely
+// coincidentally never reached.
+func TestOpenTurnStoreFalseTouchesNoStoreAtAll(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{}), MaxRequestBytes: testMaxRequestBytes})
+	cr := mustDecodeCreateRequest(t, s, `{"model":"m","store":false,"input":"hi"}`)
+
+	tr, apiErr := s.openTurn(context.Background(), "owner-1", "bearer-1", cr)
+	if apiErr != nil {
+		t.Fatalf("openTurn err = %+v, want nil", apiErr)
+	}
+	if tr.Assemble.Store {
+		t.Fatalf("turn.Assemble.Store = true, want false")
+	}
+	if len(tr.Messages) != 1 || tr.Messages[0].Role != translate.ChatRoleUser {
+		t.Fatalf("turn.Messages = %+v, want a single rendered user message", tr.Messages)
+	}
+}
+
+// recordingCreateStore panics on every method except CreateResponse (via
+// embedding testpg.PanicStore and overriding just that one), which it
+// records instead of writing anywhere: it proves both that CreateResponse
+// is the ONLY store call openTurn makes on the store:true root-turn path,
+// and exactly what was passed to it.
+type recordingCreateStore struct {
+	testpg.PanicStore
+	captured *store.NewResponse
+}
+
+func (r *recordingCreateStore) CreateResponse(_ context.Context, in store.NewResponse) (store.Response, error) {
+	cp := in
+	r.captured = &cp
+	return store.Response{ID: in.ID, OwnerID: in.OwnerID, Status: in.Status}, nil
+}
+
+// TestOpenTurnStoreTrueWritesResponseRowWithInProgressAndInstructions pins
+// the property the responses.instructions column exists for: openTurn must
+// set NewResponse.Instructions, not merely write a row, or a from-items
+// history rebuild has no way to recover a conversation's own system prompt
+// once its prefix cache ever goes cold. Checking the captured struct's own
+// field VALUES — status, instructions,
+// model, created-at, previous_response_id — is what a mutant dropping just
+// the Instructions assignment (leaving every other field correct, the row
+// still written, every existing test still green) cannot survive.
+func TestOpenTurnStoreTrueWritesResponseRowWithInProgressAndInstructions(t *testing.T) {
+	rs := &recordingCreateStore{}
+	s := New(Deps{Store: storeHandleFor(rs), MaxRequestBytes: testMaxRequestBytes})
+	cr := mustDecodeCreateRequest(t, s, `{"model":"test-model","instructions":"be terse","input":"hi"}`)
+
+	tr, apiErr := s.openTurn(context.Background(), "owner-1", "bearer-1", cr)
+	if apiErr != nil {
+		t.Fatalf("openTurn err = %+v, want nil", apiErr)
+	}
+	if rs.captured == nil {
+		t.Fatal("CreateResponse was never called")
+	}
+	got := *rs.captured
+
+	if got.ID != tr.ID {
+		t.Fatalf("NewResponse.ID = %q, want %q", got.ID, tr.ID)
+	}
+	if got.OwnerID != "owner-1" {
+		t.Fatalf("NewResponse.OwnerID = %q, want %q", got.OwnerID, "owner-1")
+	}
+	if got.Status != store.StatusInProgress {
+		t.Fatalf("NewResponse.Status = %q, want %q", got.Status, store.StatusInProgress)
+	}
+	if got.Instructions == nil || *got.Instructions != "be terse" {
+		t.Fatalf("NewResponse.Instructions = %v, want a pointer to %q", got.Instructions, "be terse")
+	}
+	if got.Model != "test-model" {
+		t.Fatalf("NewResponse.Model = %q, want %q", got.Model, "test-model")
+	}
+	if got.PreviousResponseID != nil {
+		t.Fatalf("NewResponse.PreviousResponseID = %v, want nil for a root turn", got.PreviousResponseID)
+	}
+	if !got.CreatedAt.Equal(tr.CreatedAt) {
+		t.Fatalf("NewResponse.CreatedAt = %v, want %v", got.CreatedAt, tr.CreatedAt)
+	}
+	if !tr.Assemble.InstructionsApplied {
+		t.Fatal("turn.Assemble.InstructionsApplied = false, want true: a root turn with instructions set must apply them")
+	}
+	if len(tr.Messages) == 0 || tr.Messages[0].Role != translate.ChatRoleSystem {
+		t.Fatalf("turn.Messages[0] = %+v, want a leading system message", tr.Messages)
+	}
+	var leading string
+	if err := json.Unmarshal(tr.Messages[0].Content, &leading); err != nil || leading != "be terse" {
+		t.Fatalf("turn.Messages[0].Content = %s, want %q", tr.Messages[0].Content, "be terse")
+	}
+}
+
+// TestOpenTurnStampsInputItemIDsInPlace proves openTurn actually calls
+// stampItemIDs on the request's own input items, not merely that
+// stampItemIDs works in isolation: a real client's bare-string input parses
+// to a message item with no id (translate.ParseInput's own single-user-turn
+// case never sets one), and after openTurn returns, cr.InputItems — the
+// SAME slice persistInput goes on to write — must carry a real, correctly
+// prefixed id, checked by value and not merely "non-empty".
+func TestOpenTurnStampsInputItemIDsInPlace(t *testing.T) {
+	rs := &recordingCreateStore{}
+	s := New(Deps{Store: storeHandleFor(rs), MaxRequestBytes: testMaxRequestBytes})
+	cr := mustDecodeCreateRequest(t, s, `{"model":"m","input":"hi"}`)
+	if cr.InputItems[0].ID() != "" {
+		t.Fatalf("fixture is not discriminating: decodeCreate already produced an id %q", cr.InputItems[0].ID())
+	}
+
+	if _, apiErr := s.openTurn(context.Background(), "owner-1", "bearer-1", cr); apiErr != nil {
+		t.Fatalf("openTurn err = %+v, want nil", apiErr)
+	}
+
+	got := cr.InputItems[0].ID()
+	if !strings.HasPrefix(got, ids.PrefixMessage) {
+		t.Fatalf("cr.InputItems[0].ID() = %q, want prefix %q", got, ids.PrefixMessage)
+	}
+}
+
+// TestOpenTurnNoInstructionsLeavesTheColumnNil is
+// TestOpenTurnStoreTrueWritesResponseRowWithInProgressAndInstructions's own
+// negative case: a caller that never set instructions must store a genuine
+// nil, not a pointer to an empty string — the two are different claims
+// (store.Response.Instructions's own doc comment draws exactly this
+// distinction) and collapsing them would misreport "instructions were sent
+// empty on purpose" for a caller that never sent them at all.
+func TestOpenTurnNoInstructionsLeavesTheColumnNil(t *testing.T) {
+	rs := &recordingCreateStore{}
+	s := New(Deps{Store: storeHandleFor(rs), MaxRequestBytes: testMaxRequestBytes})
+	cr := mustDecodeCreateRequest(t, s, `{"model":"test-model","input":"hi"}`)
+
+	if _, apiErr := s.openTurn(context.Background(), "owner-1", "bearer-1", cr); apiErr != nil {
+		t.Fatalf("openTurn err = %+v, want nil", apiErr)
+	}
+	if rs.captured == nil {
+		t.Fatal("CreateResponse was never called")
+	}
+	if rs.captured.Instructions != nil {
+		t.Fatalf("NewResponse.Instructions = %q, want nil", *rs.captured.Instructions)
+	}
+}
+
+// TestOpenTurnDegradedStartReturnsTruthfulErrorNotPanic proves a store:true
+// request arriving with no store handle published at all (Deps{}, the
+// shape a degraded start leaves persistence in) gets an honest 503-shaped
+// apiError, both when history resolution is what reaches the missing store
+// first (a non-nil previous_response_id) and when the response-row write
+// is (a nil one, root turn).
+func TestOpenTurnDegradedStartReturnsTruthfulErrorNotPanic(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: testMaxRequestBytes})
+
+	t.Run("root turn: response-row write reaches the missing store", func(t *testing.T) {
+		cr := mustDecodeCreateRequest(t, s, `{"model":"m","input":"hi"}`)
+		tr, apiErr := s.openTurn(context.Background(), "owner-1", "bearer-1", cr)
+		if tr != nil {
+			t.Fatalf("openTurn turn = %+v, want nil on failure", tr)
+		}
+		if apiErr == nil || apiErr.status != 503 {
+			t.Fatalf("openTurn apiErr = %+v, want a 503", apiErr)
+		}
+	})
+
+	t.Run("follow-up turn: history resolution reaches the missing store first", func(t *testing.T) {
+		cr := mustDecodeCreateRequest(t, s, `{"model":"m","input":"hi","previous_response_id":"resp_missing"}`)
+		tr, apiErr := s.openTurn(context.Background(), "owner-1", "bearer-1", cr)
+		if tr != nil {
+			t.Fatalf("openTurn turn = %+v, want nil on failure", tr)
+		}
+		if apiErr == nil || apiErr.status != 503 {
+			t.Fatalf("openTurn apiErr = %+v, want a 503", apiErr)
+		}
+	})
+}
+
+// --- persistInput ---
+
+// TestPersistInputStoreFalseTouchesNoStoreAtAll mirrors
+// TestOpenTurnStoreFalseTouchesNoStoreAtAll for persistInput's own half of
+// the same write-nothing contract.
+func TestPersistInputStoreFalseTouchesNoStoreAtAll(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req: &createRequest{Store: false, InputItems: []translate.Item{pxMsg(translate.ChatRoleUser, "hi")}},
+	}
+	if err := s.persistInput(context.Background(), tr); err != nil {
+		t.Fatalf("persistInput err = %v, want nil", err)
+	}
+}
+
+// TestPersistInputEmptyInputItemsTouchesNoStoreAtAll proves the early
+// return covers "nothing to write" as well as "not storing at all": a
+// store:true turn whose caller sent no input items must not pay a round
+// trip to append zero rows.
+func TestPersistInputEmptyInputItemsTouchesNoStoreAtAll(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req: &createRequest{Store: true, InputItems: nil},
+	}
+	if err := s.persistInput(context.Background(), tr); err != nil {
+		t.Fatalf("persistInput err = %v, want nil", err)
+	}
+}
+
+// TestPersistInputDegradedStartReturnsTruthfulErrorNotPanic mirrors
+// openTurn's own degraded-start proof for persistInput.
+func TestPersistInputDegradedStartReturnsTruthfulErrorNotPanic(t *testing.T) {
+	s := New(Deps{})
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req: &createRequest{Store: true, InputItems: []translate.Item{pxMsg(translate.ChatRoleUser, "hi")}},
+	}
+	err := s.persistInput(context.Background(), tr)
+	if !errors.Is(err, errStoreUnavailable) {
+		t.Fatalf("persistInput err = %v, want errStoreUnavailable", err)
+	}
+}
+
+// --- finishTurn ---
+
+// TestFinishTurnStoreFalseTouchesNoStoreAndRecordsNoPersistPhase proves
+// finishTurn's own early return covers both dimensions of "did nothing":
+// no store call at all (PanicStore), and no obs.PhasePersist observation
+// either — the same "skip the timer entirely on a genuine no-op fast path"
+// discipline resolveHistory's own nil-previousID case already established,
+// checked here by an exact histogram-count delta rather than merely "did
+// not panic". The query names streaming explicitly, matching tr.Req.Stream
+// below: obs.OverheadSeconds is a package-wide series shared with every
+// other test in this file, several of which legitimately do observe
+// phase=persist under the other streaming value, so an unqualified query
+// would be ambiguous by the time this test happens to run.
+func TestFinishTurnStoreFalseTouchesNoStoreAndRecordsNoPersistPhase(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
+	before := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
+
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req:      &createRequest{Store: false, Stream: false},
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+	s.finishTurn(context.Background(), tr, resp, nil, nil)
+
+	after := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
+	if after != before {
+		t.Fatalf("overhead_seconds{phase=persist,streaming=false} count = %d, want unchanged %d: store:false must skip the phase timer entirely", after, before)
+	}
+}
+
+// TestFinishTurnDegradedStartLogsAndReturnsWithoutPanicking proves finishTurn
+// honours "logged, not propagated, not fatal" for a store that vanished (or
+// never existed) by the time the detached goroutine reaches it: no panic,
+// and a real warning actually reaches the logger rather than the failure
+// being swallowed in silence.
+func TestFinishTurnDegradedStartLogsAndReturnsWithoutPanicking(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	s := New(Deps{Logger: logger})
+
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req:      &createRequest{Store: true, Stream: false},
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+
+	s.finishTurn(context.Background(), tr, resp, nil, nil) // must not panic
+
+	if !strings.Contains(buf.String(), "resp_1") {
+		t.Fatalf("log output = %q, want it to name the response id that could not be persisted", buf.String())
+	}
+}
+
+// noopStore embeds testpg.PanicStore for every method finishTurn's own full
+// sequence does not exercise, and overrides the four it does with a
+// trivial success, so finishTurn can be driven end to end — item writes,
+// usage, terminal status, and savePrefix's own blob write — without a real
+// database.
+type noopStore struct {
+	testpg.PanicStore
+}
+
+func (noopStore) AppendItems(_ context.Context, _ []store.Item) error { return nil }
+func (noopStore) SetResponseUsage(_ context.Context, _, _ string, _ json.RawMessage) error {
+	return nil
+}
+func (noopStore) SetResponseStatus(_ context.Context, _, _ string, _ store.StatusUpdate) error {
+	return nil
+}
+func (noopStore) PutPrefixBlob(_ context.Context, _ store.PrefixBlob) error { return nil }
+
+// TestFinishTurnDetachedSealedContextNeverWritesRequestStateAndUsesPlainStreamingField
+// proves the rule requestState's own doc comment states for a marker
+// reaching sealed state from another goroutine: it builds a requestState,
+// seals it (exactly what accessLog's deferred func does before a handler's
+// detached goroutine could plausibly run), derives a context.WithoutCancel
+// from it — still able to resolve the sealed state by value lookup, the
+// same reachability requestState's own doc comment warns about — and drives
+// the REAL finishTurn (full item/usage/status/prefix sequence, via
+// noopStore) on it.
+//
+// Two independent properties are checked, not one: LateRequestStateWriteTotal
+// must not move for owner, store OR streaming (a marker call reaching sealed
+// state would count there, not merely return quietly), and the
+// obs.PhasePersist observation's own "streaming" label must come out true —
+// matching t.Req.Stream, a plain field on the turn — even though the sealed
+// requestState in ctx was deliberately marked streaming=false first. A
+// regression that read streaming back off ctx (streamingFromContext, safe
+// to call in isolation but not the value this function is supposed to use)
+// would still avoid the late-write counter (a read is not a marker) while
+// silently mislabelling the metric; only checking the label's own value
+// catches that.
+func TestFinishTurnDetachedSealedContextNeverWritesRequestStateAndUsesPlainStreamingField(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(noopStore{})})
+
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
+	markOwner(ctx, "owner-x", "bearer-x")
+	markStore(ctx, true)
+	markStreaming(ctx, false) // deliberately the OPPOSITE of tr.Req.Stream below
+	st.seal()
+	detached := context.WithoutCancel(ctx)
+
+	lateBefore := map[string]float64{
+		obs.RequestStateFieldOwner:     obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": obs.RequestStateFieldOwner}),
+		obs.RequestStateFieldStore:     obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": obs.RequestStateFieldStore}),
+		obs.RequestStateFieldStreaming: obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": obs.RequestStateFieldStreaming}),
+	}
+	persistTrueBefore := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "true"})
+
+	tr := &turn{
+		ID: "resp_detached_1", OwnerID: "owner-x", Bearer: "bearer-x",
+		Req:       &createRequest{Store: true, Stream: true, Req: &translate.ResponseRequest{Model: "m"}},
+		CreatedAt: time.Now().UTC(),
+		Messages:  []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+
+	s.finishTurn(detached, tr, resp, nil, nil)
+
+	for field, want := range lateBefore {
+		got := obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": field})
+		if got != want {
+			t.Fatalf("late_request_state_write_total{field=%q} = %v, want unchanged %v: finishTurn touched sealed request state", field, got, want)
+		}
+	}
+
+	persistTrueAfter := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "true"})
+	if persistTrueAfter != persistTrueBefore+1 {
+		t.Fatalf("overhead_seconds{phase=persist,streaming=true} count = %d, want %d: finishTurn must time itself against t.Req.Stream, not the (opposite, sealed) value in ctx's own request state",
+			persistTrueAfter, persistTrueBefore+1)
+	}
+}
+
+// TestFinishTurnDetachedSealedContextMirrorImage runs the previous test's
+// proof in the opposite direction (Req.Stream=false, sealed requestState
+// streaming=true), so the pair together rules out a mutant that hardcodes
+// either boolean rather than genuinely reading t.Req.Stream.
+func TestFinishTurnDetachedSealedContextMirrorImage(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(noopStore{})})
+
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
+	markStreaming(ctx, true) // deliberately the OPPOSITE of tr.Req.Stream below
+	st.seal()
+	detached := context.WithoutCancel(ctx)
+
+	persistFalseBefore := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
+
+	tr := &turn{
+		ID: "resp_detached_2", OwnerID: "owner-x",
+		Req:       &createRequest{Store: true, Stream: false, Req: &translate.ResponseRequest{Model: "m"}},
+		CreatedAt: time.Now().UTC(),
+		Messages:  []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+
+	s.finishTurn(detached, tr, resp, nil, nil)
+
+	persistFalseAfter := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
+	if persistFalseAfter != persistFalseBefore+1 {
+		t.Fatalf("overhead_seconds{phase=persist,streaming=false} count = %d, want %d", persistFalseAfter, persistFalseBefore+1)
+	}
+}
+
+// --- savePrefix ---
+
+// recordingPrefixStore captures the single PutPrefixBlob call savePrefix
+// makes, panicking on every other method, so savePrefix's own snapshot-vs-
+// delta decision, hash computation and body slicing can be pinned without a
+// real database.
+type recordingPrefixStore struct {
+	testpg.PanicStore
+	captured *store.PrefixBlob
+}
+
+func (r *recordingPrefixStore) PutPrefixBlob(_ context.Context, blob store.PrefixBlob) error {
+	cp := blob
+	r.captured = &cp
+	return nil
+}
+
+// TestSavePrefixRootTurnWritesAFullSnapshot proves a turn with no
+// ParentResponseID (a new conversation's own first turn) always gets a full
+// snapshot, regardless of SnapshotInterval, with the exact concatenated
+// bytes and hash a fresh, independent render of the same inputs produces.
+func TestSavePrefixRootTurnWritesAFullSnapshot(t *testing.T) {
+	rs := &recordingPrefixStore{}
+	s := New(Deps{Store: storeHandleFor(rs), SnapshotInterval: 5})
+
+	tr := &turn{
+		ID:       "resp_snap_1",
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+		History:  resolvedHistory{}, // zero value: ParentResponseID nil
+	}
+	assistant := []translate.ChatMessage{{Role: translate.ChatRoleAssistant, Content: jsonStr("hello")}}
+
+	if err := s.savePrefix(context.Background(), tr, assistant); err != nil {
+		t.Fatalf("savePrefix err = %v, want nil", err)
+	}
+	if rs.captured == nil {
+		t.Fatal("PutPrefixBlob was never called")
+	}
+	got := *rs.captured
+
+	wantStored := translate.ConcatMessages(tr.Messages, assistant)
+	wantRaw, err := translate.MarshalMessages(wantStored)
+	if err != nil {
+		t.Fatalf("MarshalMessages: %v", err)
+	}
+	wantHash := translate.PromptHash(wantStored)
+
+	if got.ResponseID != tr.ID {
+		t.Fatalf("ResponseID = %q, want %q", got.ResponseID, tr.ID)
+	}
+	if got.Kind != store.BlobSnapshot {
+		t.Fatalf("Kind = %v, want BlobSnapshot", got.Kind)
+	}
+	if got.ParentID != nil {
+		t.Fatalf("ParentID = %v, want nil", got.ParentID)
+	}
+	if got.RawLen != int32(len(wantRaw)) {
+		t.Fatalf("RawLen = %d, want %d", got.RawLen, len(wantRaw))
+	}
+	if !bytes.Equal(got.PromptHash, wantHash) {
+		t.Fatalf("PromptHash = %x, want %x", got.PromptHash, wantHash)
+	}
+	gotRaw, err := store.DecompressBlob(nil, got.Body)
+	if err != nil {
+		t.Fatalf("DecompressBlob: %v", err)
+	}
+	if !bytes.Equal(gotRaw, wantRaw) {
+		t.Fatalf("decompressed body = %s, want %s", gotRaw, wantRaw)
+	}
+}
+
+// TestSavePrefixFollowUpTurnWithinIntervalWritesADeltaOfOnlyTheSuffix proves
+// the delta path: the stored body carries only the bytes beyond
+// t.History.Messages (what THIS turn actually added), while PromptHash is
+// still computed over the FULL concatenated array, never over the delta's
+// own narrower bytes — the one detail a mutant hashing "whatever raw ended
+// up being" instead of "stored" would get wrong silently, since both
+// produce a valid-looking hash.
+func TestSavePrefixFollowUpTurnWithinIntervalWritesADeltaOfOnlyTheSuffix(t *testing.T) {
+	rs := &recordingPrefixStore{}
+	s := New(Deps{Store: storeHandleFor(rs), SnapshotInterval: 5})
+
+	parent := "resp_parent_1"
+	sysMsg := translate.ChatMessage{Role: translate.ChatRoleSystem, Content: jsonStr("sys")}
+	userMsg := translate.ChatMessage{Role: translate.ChatRoleUser, Content: jsonStr("q2")}
+	tr := &turn{
+		ID:       "resp_child_1",
+		Messages: []translate.ChatMessage{sysMsg, userMsg},
+		History: resolvedHistory{
+			Messages:         []translate.ChatMessage{sysMsg},
+			ParentResponseID: &parent,
+			PrefixChainLen:   1,
+			ReusedBytes:      7,
+		},
+	}
+	assistant := []translate.ChatMessage{{Role: translate.ChatRoleAssistant, Content: jsonStr("a2")}}
+
+	if err := s.savePrefix(context.Background(), tr, assistant); err != nil {
+		t.Fatalf("savePrefix err = %v, want nil", err)
+	}
+	if rs.captured == nil {
+		t.Fatal("PutPrefixBlob was never called")
+	}
+	got := *rs.captured
+
+	wantStored := translate.ConcatMessages(tr.Messages, assistant) // [sys, q2, a2]
+	wantSuffix := wantStored[len(tr.History.Messages):]            // [q2, a2]
+	wantSuffixRaw, err := translate.MarshalMessages(wantSuffix)
+	if err != nil {
+		t.Fatalf("MarshalMessages(suffix): %v", err)
+	}
+	wantFullHash := translate.PromptHash(wantStored)
+
+	if got.Kind != store.BlobDelta {
+		t.Fatalf("Kind = %v, want BlobDelta", got.Kind)
+	}
+	if got.ParentID == nil || *got.ParentID != parent {
+		t.Fatalf("ParentID = %v, want %q", got.ParentID, parent)
+	}
+	if got.RawLen != int32(len(wantSuffixRaw)) {
+		t.Fatalf("RawLen = %d, want %d (the suffix, not the full array)", got.RawLen, len(wantSuffixRaw))
+	}
+	gotRaw, err := store.DecompressBlob(nil, got.Body)
+	if err != nil {
+		t.Fatalf("DecompressBlob: %v", err)
+	}
+	if !bytes.Equal(gotRaw, wantSuffixRaw) {
+		t.Fatalf("decompressed body = %s, want the suffix only: %s", gotRaw, wantSuffixRaw)
+	}
+	if !bytes.Equal(got.PromptHash, wantFullHash) {
+		t.Fatalf("PromptHash = %x, want the hash of the FULL stored array %x, not of the delta body alone", got.PromptHash, wantFullHash)
+	}
+}
+
+// TestSavePrefixSnapshotIntervalBoundary pins the exact off-by-one this
+// file's own PrefixChainLen < SnapshotInterval comparison must get right:
+// one hop short of the interval is still a delta, and landing exactly on it
+// resets to a fresh snapshot rather than letting the delta chain grow
+// without bound.
+func TestSavePrefixSnapshotIntervalBoundary(t *testing.T) {
+	parent := "resp_parent_2"
+	base := translate.ChatMessage{Role: translate.ChatRoleUser, Content: jsonStr("base")}
+	assistant := []translate.ChatMessage{{Role: translate.ChatRoleAssistant, Content: jsonStr("a")}}
+
+	cases := []struct {
+		name           string
+		prefixChainLen int
+		wantKind       store.BlobKind
+	}{
+		{"one short of the interval: delta", 1, store.BlobDelta},
+		{"exactly at the interval: fresh snapshot", 2, store.BlobSnapshot},
+		{"past the interval: fresh snapshot", 3, store.BlobSnapshot},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rs := &recordingPrefixStore{}
+			s := New(Deps{Store: storeHandleFor(rs), SnapshotInterval: 2})
+			tr := &turn{
+				ID:       "resp_boundary",
+				Messages: []translate.ChatMessage{base},
+				History: resolvedHistory{
+					Messages:         []translate.ChatMessage{base},
+					ParentResponseID: &parent,
+					PrefixChainLen:   c.prefixChainLen,
+				},
+			}
+			if err := s.savePrefix(context.Background(), tr, assistant); err != nil {
+				t.Fatalf("savePrefix err = %v, want nil", err)
+			}
+			if rs.captured.Kind != c.wantKind {
+				t.Fatalf("PrefixChainLen=%d: Kind = %v, want %v", c.prefixChainLen, rs.captured.Kind, c.wantKind)
+			}
+		})
+	}
+}
+
+// TestSavePrefixObservesPrefixReuseWithTotalAsDenominator pins the argument
+// order savePrefix calls obs.ObservePrefixReuse with: totalTokens (the full
+// rendered size of what this turn just made durable) first, reusedTokens
+// (t.History.ReusedBytes) second — the order obs.ObservePrefixReuse's own
+// signature declares. Checking the computed histogram SUM delta against an
+// independently computed ratio, not merely that the count moved, is what
+// catches the two arguments having been swapped: a swap still records
+// exactly one observation, just the wrong number.
+func TestSavePrefixObservesPrefixReuseWithTotalAsDenominator(t *testing.T) {
+	rs := &recordingPrefixStore{}
+	s := New(Deps{Store: storeHandleFor(rs), SnapshotInterval: 5})
+
+	sysMsg := translate.ChatMessage{Role: translate.ChatRoleSystem, Content: jsonStr("a reused system prompt")}
+	userMsg := translate.ChatMessage{Role: translate.ChatRoleUser, Content: jsonStr("a brand new question")}
+	parent := "resp_parent_3"
+	tr := &turn{
+		ID:       "resp_ratio_1",
+		Messages: []translate.ChatMessage{sysMsg, userMsg},
+		History: resolvedHistory{
+			Messages:         []translate.ChatMessage{sysMsg},
+			ParentResponseID: &parent,
+			PrefixChainLen:   1,
+			ReusedBytes:      42, // a fixed, arbitrary value distinct from the real rendered size below
+		},
+	}
+	assistant := []translate.ChatMessage{{Role: translate.ChatRoleAssistant, Content: jsonStr("an answer")}}
+
+	fullBytes, err := translate.MarshalMessages(translate.ConcatMessages(tr.Messages, assistant))
+	if err != nil {
+		t.Fatalf("MarshalMessages: %v", err)
+	}
+	fullLen := len(fullBytes)
+	if fullLen <= tr.History.ReusedBytes {
+		t.Fatalf("test fixture is not discriminating: fullLen=%d must exceed ReusedBytes=%d", fullLen, tr.History.ReusedBytes)
+	}
+	wantRatio := float64(tr.History.ReusedBytes) / float64(fullLen)
+
+	sumBefore := obstest.HistogramSum(t, "prefix_reuse_ratio", nil)
+	countBefore := obstest.HistogramCount(t, "prefix_reuse_ratio", nil)
+
+	if err := s.savePrefix(context.Background(), tr, assistant); err != nil {
+		t.Fatalf("savePrefix err = %v, want nil", err)
+	}
+
+	sumAfter := obstest.HistogramSum(t, "prefix_reuse_ratio", nil)
+	countAfter := obstest.HistogramCount(t, "prefix_reuse_ratio", nil)
+
+	if countAfter != countBefore+1 {
+		t.Fatalf("prefix_reuse_ratio count = %d, want %d", countAfter, countBefore+1)
+	}
+	gotRatio := sumAfter - sumBefore
+	const epsilon = 1e-9
+	if diff := gotRatio - wantRatio; diff > epsilon || diff < -epsilon {
+		t.Fatalf("prefix_reuse_ratio observed = %v, want %v (reused=%d, total=%d): argument order must be (total, reused)",
+			gotRatio, wantRatio, tr.History.ReusedBytes, fullLen)
+	}
+}
+
+// TestSavePrefixDegradedStartReturnsTruthfulErrorNotPanic mirrors openTurn's
+// and persistInput's own degraded-start proof for savePrefix.
+func TestSavePrefixDegradedStartReturnsTruthfulErrorNotPanic(t *testing.T) {
+	s := New(Deps{})
+	tr := &turn{
+		ID:       "resp_1",
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	err := s.savePrefix(context.Background(), tr, nil)
+	if !errors.Is(err, errStoreUnavailable) {
+		t.Fatalf("savePrefix err = %v, want errStoreUnavailable", err)
+	}
+}
+
+// failingPrefixStore returns a fixed error from PutPrefixBlob, so a caller
+// (here, the test itself; in production, finishTurn) can be proven to see
+// it rather than have it swallowed.
+type failingPrefixStore struct {
+	testpg.PanicStore
+	err error
+}
+
+func (f failingPrefixStore) PutPrefixBlob(_ context.Context, _ store.PrefixBlob) error {
+	return f.err
+}
+
+// TestSavePrefixPropagatesPutPrefixBlobFailure proves a real write failure
+// (as opposed to the store being entirely absent) is returned to the
+// caller rather than swallowed.
+func TestSavePrefixPropagatesPutPrefixBlobFailure(t *testing.T) {
+	sentinel := errors.New("boom: disk full")
+	s := New(Deps{Store: storeHandleFor(failingPrefixStore{err: sentinel})})
+	tr := &turn{
+		ID:       "resp_1",
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	err := s.savePrefix(context.Background(), tr, nil)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("savePrefix err = %v, want it to wrap %v", err, sentinel)
+	}
+}
