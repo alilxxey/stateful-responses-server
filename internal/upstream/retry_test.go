@@ -310,31 +310,31 @@ func countingStallingSSEServer(t *testing.T, firstFrame string) (*httptest.Serve
 	return srv, &hits
 }
 
-// TestStreamNeverReissuesRequestAfterAnyByteIsDelivered is the direct proof
+// TestStreamNeverReissuesRequestOnceA2xxResponseExists is the direct proof
 // for the property the establishment loop's own doc comment describes but
-// does not, by itself, guarantee against a future edit: once a single byte
-// of an established response has reached this package, no failure
-// discovered afterward -- however it is discovered, however much retry
-// budget remains -- may open a second connection. The upstream has already
-// produced, and may already have been billed for, whatever it sent; a
-// second request would both pay for that generation twice and hand the
-// caller a duplicated event sequence starting over from nothing. Every
-// subtest below leaves real retry budget unspent (MaxRetries well above
-// zero) specifically so a violation would be free to use it -- a suite that
-// only ran with MaxRetries=0 would prove nothing about this property,
-// since no retry could happen regardless of what triggered it.
+// does not, by itself, guarantee against a future edit: once a 2xx response
+// exists, the request is never re-issued, regardless of how many body
+// bytes arrived before whatever failure is discovered afterward -- however
+// it is discovered, however much retry budget remains. The upstream begins
+// generating, and may already be billed for, output the instant it answers
+// with a 2xx status line, before this package has read a single body byte
+// and independent of whether any of that output ever actually reaches the
+// client; a second request would both pay for that generation twice and
+// hand the caller a duplicated event sequence starting over from nothing.
+// Every subtest below leaves real retry budget unspent (MaxRetries well
+// above zero) specifically so a violation would be free to use it -- a
+// suite that only ran with MaxRetries=0 would prove nothing about this
+// property, since no retry could happen regardless of what triggered it.
 //
-// One case below is deliberately not asserted to forbid a second request:
-// headers_only_no_body_byte_is_not_pinned_as_forbidden. A response whose
-// status line and headers arrive but that closes before a single body byte
-// does is not, today, distinguished from any other established response --
-// the establishment loop already commits the moment a 2xx status is read,
-// before it ever touches the body -- but nothing in the reasoning above
-// requires that to stay true. A future change that deliberately retried a
-// response which delivered nothing at all would not be violating the
-// guarantee this test proves; pinning that case here as forbidden would
-// block exactly that legitimate change.
-func TestStreamNeverReissuesRequestAfterAnyByteIsDelivered(t *testing.T) {
+// headers_only_no_body_byte_still_forbids_retry is included, and pinned
+// with the same exactness as the others, because the reasoning above never
+// mentioned a body byte in the first place: it turns on the 2xx response
+// existing, which is already true the instant the status line is read.
+// The production code matches this exactly -- established is set before
+// the body is ever touched, so the zero-byte and many-byte cases travel
+// the identical, single code path, and there is no boundary here for a
+// byte count to draw.
+func TestStreamNeverReissuesRequestOnceA2xxResponseExists(t *testing.T) {
 	t.Run("mid_frame_kill_no_complete_frame_ever_arrives", func(t *testing.T) {
 		server, hits, wrote := hijackedRawSSEServer(t, "data: partial fr", false)
 		defer server.Close()
@@ -468,7 +468,7 @@ func TestStreamNeverReissuesRequestAfterAnyByteIsDelivered(t *testing.T) {
 		}
 	})
 
-	t.Run("headers_only_no_body_byte_is_not_pinned_as_forbidden", func(t *testing.T) {
+	t.Run("headers_only_no_body_byte_still_forbids_retry", func(t *testing.T) {
 		server, hits, wrote := hijackedRawSSEServer(t, "", false)
 		defer server.Close()
 
@@ -488,9 +488,11 @@ func TestStreamNeverReissuesRequestAfterAnyByteIsDelivered(t *testing.T) {
 		if st.Err() == nil {
 			t.Fatal("Err() = nil, want a classified failure for the empty body")
 		}
-		// Not asserted: see this test's own doc comment for why forbidding
-		// a retry in this specific, nothing-ever-delivered case is out of
-		// scope for what this suite guarantees.
-		t.Logf("upstream received %d requests for this scenario (deliberately not pinned)", hits.Load())
+		if IsRetryable(st.Err()) {
+			t.Fatal("IsRetryable(Err()) = true, want false")
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("upstream received %d requests, want exactly 1: the 2xx status line already existed before the body ever failed to deliver anything, and that alone is enough to forbid reissuing the request", got)
+		}
 	})
 }
