@@ -9,19 +9,9 @@ import "net/http"
 // createResponse is not among them: it validates its own request before
 // answering anything, so it lives in create.go next to the decoding logic
 // it depends on, rather than here with the handlers that only ever answer
-// 501 unconditionally.
-
-func (s *Server) getResponse(w http.ResponseWriter, _ *http.Request) {
-	writeNotImplemented(w, "GET /v1/responses/{response_id}")
-}
-
-func (s *Server) deleteResponse(w http.ResponseWriter, _ *http.Request) {
-	writeNotImplemented(w, "DELETE /v1/responses/{response_id}")
-}
-
-func (s *Server) listInputItems(w http.ResponseWriter, _ *http.Request) {
-	writeNotImplemented(w, "GET /v1/responses/{response_id}/input_items")
-}
+// 501 unconditionally. getResponse, deleteResponse and listInputItems have
+// left this file the same way, for the same reason: get_response.go now
+// owns their real implementation.
 
 func (s *Server) cancelResponse(w http.ResponseWriter, _ *http.Request) {
 	writeNotImplemented(w, "POST /v1/responses/{response_id}/cancel")
