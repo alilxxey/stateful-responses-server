@@ -423,7 +423,7 @@ func TestResolveHistoryForeignOrMissingPreviousIDIsNotFound(t *testing.T) {
 	})
 }
 
-// --- CRITICAL 2: the prefix path must never cross a tenant boundary ---
+// --- the prefix path must never cross a tenant boundary ---
 
 // TestRebuildFromPrefixRefusesBlobChainThatCrossesTenantBoundary manufactures
 // exactly the divergence prefix_blobs' own missing owner_id column allows:
@@ -441,12 +441,12 @@ func TestResolveHistoryForeignOrMissingPreviousIDIsNotFound(t *testing.T) {
 //
 // The tampered delta's own stored hash is computed correctly, over
 // foreignRoot's own real messages plus the tampered continuation, exactly
-// the way a genuine delta's hash would be: measured directly, an earlier
-// version of this test left the hash deliberately wrong, and the hash
-// check alone caught the tampering before the tenancy check under test
-// ever ran, which meant a mutant that disabled the tenancy check outright
-// still passed this test. Making the chain internally hash-consistent is
-// what forces the tenancy check to be the only thing standing between
+// the way a genuine delta's hash would be. That is deliberate, not
+// incidental: a wrong hash here would let the hash-verification gate alone
+// catch the tampering before the tenancy check under test ever runs, so a
+// mutant that disabled tenancy checking outright would still pass this
+// test for the wrong reason. Making the chain internally hash-consistent
+// is what forces the tenancy check to be the only thing standing between
 // ownerA's request and ownerB's content.
 func TestRebuildFromPrefixRefusesBlobChainThatCrossesTenantBoundary(t *testing.T) {
 	db := testpg.Open(t)
@@ -510,6 +510,144 @@ func TestRebuildFromPrefixRefusesBlobChainThatCrossesTenantBoundary(t *testing.T
 	}
 	if string(gotBytes) != string(wantBytes) {
 		t.Fatalf("items fallback after a tenant-boundary blob diverged from a clean render:\ngot  %s\nwant %s", gotBytes, wantBytes)
+	}
+}
+
+// TestRebuildFromPrefixRefusesForeignBlobInTheMiddleOfAnOwnedChain closes a
+// gap the test above cannot: there, the foreign response sits at the root,
+// which WalkPrefixChain's own apply order (snapshot first) always places
+// first in the slice rebuildFromPrefix checks - so a broken implementation
+// that only ever inspected the first entry would still have been rejected
+// by that fixture alone, for the wrong reason. Here the foreign response is
+// a delta in the MIDDLE of an otherwise entirely legitimate chain: an owned
+// snapshot behind it, an owned delta in front of it. A check that only
+// looked at the first (or only the last) entry would see a legitimate id
+// both times and never reach the one in between at all. Every hash in this
+// chain is computed correctly over the full accumulated array at each hop,
+// the same way TestRebuildFromPrefixRefusesBlobChainThatCrossesTenantBoundary's
+// own tampered chain is, so the hash-verification gate cannot be doing the
+// tenancy check's job here either.
+func TestRebuildFromPrefixRefusesForeignBlobInTheMiddleOfAnOwnedChain(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	const ownerA, ownerB = "owner-tenant-mid-a", "owner-tenant-mid-b"
+
+	root := fixtureTurn{id: "mid-root-" + ids.Mint(""), input: []translate.Item{fxMsg(translate.ChatRoleUser, "the conversation's own first question")}}
+	head := fixtureTurn{id: "mid-head-" + ids.Mint(""), input: []translate.Item{fxMsg(translate.ChatRoleUser, "a real follow-up from ownerA")}}
+	foreignMiddle := fixtureTurn{id: "mid-foreign-" + ids.Mint(""), input: []translate.Item{fxMsg(translate.ChatRoleUser, "ownerB only own reply, never sent by ownerA")}}
+
+	// root and head are chained through previous_response_id exactly the
+	// way a real, legitimate two-turn conversation would be; foreignMiddle
+	// is never linked into that chain at all - it belongs to a different
+	// owner and is reachable only through the blob chain built below.
+	if _, err := db.Store.CreateResponse(ctx, store.NewResponse{
+		ID: root.id, OwnerID: ownerA, Model: "test-model", Status: store.StatusCompleted,
+	}); err != nil {
+		t.Fatalf("CreateResponse(root): %v", err)
+	}
+	mustStoreTurn(t, ctx, db.Store, ownerA, root)
+
+	if _, err := db.Store.CreateResponse(ctx, store.NewResponse{
+		ID: foreignMiddle.id, OwnerID: ownerB, Model: "test-model", Status: store.StatusCompleted,
+	}); err != nil {
+		t.Fatalf("CreateResponse(foreignMiddle): %v", err)
+	}
+	mustStoreTurn(t, ctx, db.Store, ownerB, foreignMiddle)
+
+	rootID := root.id
+	if _, err := db.Store.CreateResponse(ctx, store.NewResponse{
+		ID: head.id, OwnerID: ownerA, Model: "test-model", Status: store.StatusCompleted,
+		PreviousResponseID: &rootID,
+	}); err != nil {
+		t.Fatalf("CreateResponse(head): %v", err)
+	}
+	mustStoreTurn(t, ctx, db.Store, ownerA, head)
+
+	opts := failOnDrift(t)
+	rootMessages := translate.RenderMessages(root.historyItems(), opts)
+	rootBody, err := translate.MarshalMessages(rootMessages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(root): %v", err)
+	}
+	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: root.id, Kind: store.BlobSnapshot,
+		Body: store.CompressBlob(nil, rootBody), RawLen: int32(len(rootBody)),
+		PromptHash: translate.PromptHash(rootMessages),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob(root): %v", err)
+	}
+
+	throughForeign := translate.AppendMessages(rootMessages, foreignMiddle.historyItems(), opts)
+	foreignDelta := throughForeign[len(rootMessages):]
+	foreignBody, err := translate.MarshalMessages(foreignDelta)
+	if err != nil {
+		t.Fatalf("MarshalMessages(foreignMiddle delta): %v", err)
+	}
+	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: foreignMiddle.id, Kind: store.BlobDelta, ParentID: &rootID,
+		Body: store.CompressBlob(nil, foreignBody), RawLen: int32(len(foreignBody)),
+		PromptHash: translate.PromptHash(throughForeign),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob(foreignMiddle): %v", err)
+	}
+
+	throughHead := translate.AppendMessages(throughForeign, head.historyItems(), opts)
+	headDelta := throughHead[len(throughForeign):]
+	headBody, err := translate.MarshalMessages(headDelta)
+	if err != nil {
+		t.Fatalf("MarshalMessages(head delta): %v", err)
+	}
+	foreignMiddleID := foreignMiddle.id
+	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: head.id, Kind: store.BlobDelta, ParentID: &foreignMiddleID,
+		Body: store.CompressBlob(nil, headBody), RawLen: int32(len(headBody)),
+		PromptHash: translate.PromptHash(throughHead),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob(head): %v", err)
+	}
+
+	// Setup check: the fixture only proves anything about mid-chain
+	// checking if the blob chain's own apply order really does put the
+	// foreign response second of three, between two of ownerA's own -
+	// otherwise a resort bug elsewhere could silently turn this back into
+	// the root-position case the sibling test already covers.
+	blobs, err := db.Store.WalkPrefixChain(ctx, head.id, 50)
+	if err != nil {
+		t.Fatalf("setup check: WalkPrefixChain: %v", err)
+	}
+	if len(blobs) != 3 || blobs[0].ResponseID != root.id || blobs[1].ResponseID != foreignMiddle.id || blobs[2].ResponseID != head.id {
+		got := make([]string, len(blobs))
+		for i, b := range blobs {
+			got[i] = b.ResponseID
+		}
+		t.Fatalf("setup check: WalkPrefixChain apply order = %v, want [%s, %s, %s] (owned root, foreign middle, owned head): this fixture proves nothing about mid-chain checking until the foreign response actually sits in the middle", got, root.id, foreignMiddle.id, head.id)
+	}
+
+	headID := head.id
+	got, err := s.resolveHistory(ctx, ownerA, &headID)
+	if err != nil {
+		t.Fatalf("resolveHistory: %v", err)
+	}
+	if got.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = true, want false: the prefix chain's own middle entry belongs to a different owner and must be refused, even with a legitimate id on both sides of it")
+	}
+
+	gotBytes, err := translate.MarshalMessages(got.Messages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(got): %v", err)
+	}
+	if bytes.Contains(gotBytes, []byte("ownerB")) {
+		t.Fatalf("resolveHistory result contains ownerB's own content from the middle of the chain, a cross-tenant leak: %s", gotBytes)
+	}
+
+	want := translate.RenderMessages(chainHistoryItems([]fixtureTurn{root, head}), chainRenderOptions([]fixtureTurn{root, head}, failOnDrift(t)))
+	wantBytes, err := translate.MarshalMessages(want)
+	if err != nil {
+		t.Fatalf("MarshalMessages(want): %v", err)
+	}
+	if string(gotBytes) != string(wantBytes) {
+		t.Fatalf("items fallback after a mid-chain tenant-boundary blob diverged from a clean render of ownerA's own real chain:\ngot  %s\nwant %s", gotBytes, wantBytes)
 	}
 }
 
@@ -816,14 +954,17 @@ func TestRebuildFromItemsEnforcesMaxHistoryItemsBoundWithATruthfulError(t *testi
 	}
 }
 
-// TestRebuildFromPrefixEnforcesMaxHistoryItemsBoundTooWithATruthfulError is
-// finding 7/IMPORTANT 5's own acceptance test: MaxHistoryItems must fail a
-// conversation past it the same way regardless of which path serves it. A
-// real, hash-verified prefix chain exists here - the fast path would
-// otherwise happily serve it - so a bound checked only on the items path
-// would let this succeed, and a client would see a conversation flip
-// between working and permanently erroring purely based on whether its
-// prefix cache happened to still be warm.
+// TestRebuildFromPrefixEnforcesMaxHistoryItemsBoundTooWithATruthfulError
+// pins that MaxHistoryItems fails a conversation past it the same way
+// regardless of which path serves it, against the SAME unit
+// TestRebuildFromItemsEnforcesMaxHistoryItemsBoundWithATruthfulError checks
+// above: real stored rows, not the rendered message count a real,
+// hash-verified prefix chain would otherwise happily serve without ever
+// reading a row. A bound checked against message count on this path and
+// row count on the other would let the two paths disagree on the exact
+// same conversation whenever rendering collapses several rows into one
+// message; TestWarmAndColdPathsAgreeOnMaxHistoryItemsForTheSameConversation
+// pins that specific case directly.
 func TestRebuildFromPrefixEnforcesMaxHistoryItemsBoundTooWithATruthfulError(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
@@ -834,22 +975,106 @@ func TestRebuildFromPrefixEnforcesMaxHistoryItemsBoundTooWithATruthfulError(t *t
 	mustWritePrefixChain(t, ctx, db.Store, turns, failOnDrift(t))
 	headID := turns[len(turns)-1].id
 
-	want := translate.RenderMessages(chainHistoryItems(turns), chainRenderOptions(turns, failOnDrift(t)))
-	messageCount := len(want)
+	totalItems := 0
+	for _, ft := range turns {
+		totalItems += len(ft.input) + len(ft.output)
+	}
 
-	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: messageCount - 1, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: totalItems - 1, PrefixWalkDepth: 50})
 	_, err := s.resolveHistory(ctx, owner, &headID)
 	if !errors.Is(err, errHistoryBoundExceeded) {
 		t.Fatalf("resolveHistory (prefix path, one under the bound) err = %v, want errHistoryBoundExceeded", err)
 	}
 
-	sExact := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: messageCount, PrefixWalkDepth: 50})
+	sExact := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: totalItems, PrefixWalkDepth: 50})
 	got, err := sExact.resolveHistory(ctx, owner, &headID)
 	if err != nil {
 		t.Fatalf("resolveHistory (prefix path, exactly at the bound) = %v, want success", err)
 	}
 	if !got.FromPrefix {
 		t.Fatal("resolveHistory.FromPrefix = false, want true: a real, hash-verified prefix chain was written and the bound was not actually exceeded")
+	}
+}
+
+// TestWarmAndColdPathsAgreeOnMaxHistoryItemsForTheSameConversation is the
+// acceptance test for enforcing MaxHistoryItems in one unit on both paths.
+// standardConversation's own root turn renders its reasoning-plus-two-calls
+// output as one assistant message from three stored rows, and its leading
+// Instructions message renders from a column, not a row at all - between
+// them the fixture's real row count is provably higher than its rendered
+// message count, which is exactly the shape that used to let the two paths
+// disagree: a bound compared against message count on the fast path and row
+// count on the slow one accepts and rejects the identical conversation
+// depending only on which path happened to serve it. This drives the exact
+// same stored chain through both paths - one with a real, hash-verified
+// prefix chain, one forced through items by never writing one - at a bound
+// set to each side of the gap, and asserts the two paths answer identically
+// every time: both reject one under the true row count, both succeed
+// exactly at it.
+func TestWarmAndColdPathsAgreeOnMaxHistoryItemsForTheSameConversation(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	const owner = "owner-warm-cold-bound"
+
+	warmTurns := standardConversation("warm-cold-warm")
+	mustStoreChain(t, ctx, db.Store, owner, warmTurns)
+	mustWritePrefixChain(t, ctx, db.Store, warmTurns, failOnDrift(t))
+	warmHeadID := warmTurns[len(warmTurns)-1].id
+
+	coldTurns := standardConversation("warm-cold-cold")
+	mustStoreChain(t, ctx, db.Store, owner, coldTurns)
+	coldHeadID := coldTurns[len(coldTurns)-1].id
+
+	totalItems := 0
+	for _, ft := range warmTurns {
+		totalItems += len(ft.input) + len(ft.output)
+	}
+	renderedMessages := len(translate.RenderMessages(chainHistoryItems(warmTurns), chainRenderOptions(warmTurns, failOnDrift(t))))
+
+	// Setup check: the fixture only proves anything about unit agreement if
+	// its real row count and its rendered message count actually differ, and
+	// specifically if the row count is the larger of the two - otherwise a
+	// bound sitting between them would not distinguish "checked against
+	// messages" from "checked against rows" at all.
+	if renderedMessages >= totalItems {
+		t.Fatalf("setup check: standardConversation renders %d messages from %d stored rows; want strictly fewer messages than rows, or this fixture proves nothing about which unit the bound uses", renderedMessages, totalItems)
+	}
+
+	atMessageCountOnly := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: renderedMessages, PrefixWalkDepth: 50})
+	_, warmErr := atMessageCountOnly.resolveHistory(ctx, owner, &warmHeadID)
+	_, coldErr := atMessageCountOnly.resolveHistory(ctx, owner, &coldHeadID)
+	if (warmErr == nil) != (coldErr == nil) {
+		t.Fatalf("MaxHistoryItems=%d (the rendered message count, one below the real row count): warm path err=%v, cold path err=%v - the two paths must agree", renderedMessages, warmErr, coldErr)
+	}
+	if warmErr == nil {
+		t.Fatalf("MaxHistoryItems=%d: both paths succeeded, want both to reject: the real row count (%d) exceeds this bound", renderedMessages, totalItems)
+	}
+	if !errors.Is(warmErr, errHistoryBoundExceeded) || !errors.Is(coldErr, errHistoryBoundExceeded) {
+		t.Fatalf("MaxHistoryItems=%d: want errHistoryBoundExceeded on both paths, got warm=%v cold=%v", renderedMessages, warmErr, coldErr)
+	}
+
+	atRowCount := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: totalItems, PrefixWalkDepth: 50})
+	warmAtRows, warmErr := atRowCount.resolveHistory(ctx, owner, &warmHeadID)
+	coldAtRows, coldErr := atRowCount.resolveHistory(ctx, owner, &coldHeadID)
+	if warmErr != nil || coldErr != nil {
+		t.Fatalf("MaxHistoryItems=%d (the real row count): want both paths to succeed, got warm=%v cold=%v", totalItems, warmErr, coldErr)
+	}
+	if !warmAtRows.FromPrefix {
+		t.Fatal("warm path: FromPrefix = false, want true (a real, hash-verified prefix chain was written for this conversation)")
+	}
+	if coldAtRows.FromPrefix {
+		t.Fatal("cold path: FromPrefix = true, want false (no prefix blob was ever written for this conversation)")
+	}
+	// warmTurns and coldTurns are two independently stored conversations,
+	// not one shared conversation two paths replay - each response id and
+	// call id is minted fresh per prefix (mustStoreChain/standardConversation
+	// cannot share a primary key across them), so their rendered bytes
+	// legitimately differ in those literal strings. What must agree is the
+	// shape both bound checks are actually measuring: the same structure,
+	// built from standardConversation the same way, produces the same
+	// message count on both paths.
+	if len(warmAtRows.Messages) != len(coldAtRows.Messages) {
+		t.Fatalf("warm rendered %d messages, cold rendered %d, want equal: both are standardConversation's own shape", len(warmAtRows.Messages), len(coldAtRows.Messages))
 	}
 }
 
@@ -948,10 +1173,11 @@ func TestRebuildFromItemsWiresUnknownRoleAndUnknownItemMetrics(t *testing.T) {
 	}
 }
 
-// TestRebuildFromItemsWiresOnUnknownCallIDMetric is IMPORTANT 6's own
-// acceptance test: render.go's Turn boundary rules state as a contract that
-// every item this function discards is reported through exactly one of its
-// three drift callbacks, "nothing is ever dropped silently" - and
+// TestRebuildFromItemsWiresOnUnknownCallIDMetric pins that a dropped ghost
+// call result is counted, not merely absent: render.go's Turn boundary
+// rules state as a contract that every item this function discards is
+// reported through exactly one of its three drift callbacks, "nothing is
+// ever dropped silently" - and
 // rebuildFromItems is the one call site in this tree that replays a
 // client's own stored history, so a ghost function_call_output vanishing
 // here uncounted is exactly the silent drop that contract rules out. The
@@ -989,7 +1215,7 @@ func TestRebuildFromItemsWiresOnUnknownCallIDMetric(t *testing.T) {
 	}
 }
 
-// --- IMPORTANT 7: the two size metrics must not read backwards ---
+// --- the two size metrics must not read backwards ---
 
 // TestResolveHistoryMetricValuesReadCorrectlyOnBothPaths pins two facts by
 // value rather than by presence: Items is non-zero and equals len(Messages)

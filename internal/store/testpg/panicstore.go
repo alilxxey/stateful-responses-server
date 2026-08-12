@@ -81,6 +81,11 @@ func (PanicStore) ListItemsForResponses(_ context.Context, _ string, _ []string)
 	return nil, nil
 }
 
+func (PanicStore) CountItemsForResponses(_ context.Context, _ string, _ []string) (int64, error) {
+	touched("CountItemsForResponses")
+	return 0, nil
+}
+
 func (PanicStore) ListInputItems(_ context.Context, _ string, _ store.InputItemPage) ([]store.Item, error) {
 	touched("ListInputItems")
 	return nil, nil

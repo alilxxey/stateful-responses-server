@@ -222,6 +222,21 @@ func (p *Postgres) ListItemsForResponses(ctx context.Context, ownerID string, re
 	return itemsFromRows(rows), nil
 }
 
+// CountItemsForResponses is ListItemsForResponses' own row count, without
+// the fetch: same owner filter, same response_id set, one aggregate
+// instead of every row's payload.
+func (p *Postgres) CountItemsForResponses(ctx context.Context, ownerID string, responseIDs []string) (int64, error) {
+	start := time.Now()
+	count, err := p.q.CountItemsForResponses(ctx, sqlcgen.CountItemsForResponsesParams{
+		ResponseIds: responseIDs,
+		OwnerID:     ownerID,
+	})
+	if err := observe("count_items_for_responses", start, err); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // ListInputItems returns exactly the rows the underlying query answers, no
 // more and no fewer. has_more is a property of the page boundary, not of
 // this method: the handler asks for Limit+1 and trims the extra row itself.

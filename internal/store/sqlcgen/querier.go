@@ -29,6 +29,13 @@ type Querier interface {
 	// nullability inference correct for owner_id/model, which an inline derived
 	// table or LATERAL subquery does not -- verified while writing this query.
 	ClaimJob(ctx context.Context, lockedBy *string) (ClaimJobRow, error)
+	// Row count for a whole chain, without fetching or decoding a single
+	// payload: a rendered message never outnumbers the stored rows that
+	// produced it (several rows routinely collapse into one rendered message,
+	// never the reverse), so this row count is the one ceiling a bound check
+	// can apply identically whether it is measuring a fresh render or a
+	// decompressed prefix blob that has no rows of its own left to count.
+	CountItemsForResponses(ctx context.Context, arg CountItemsForResponsesParams) (int64, error)
 	CountJobsByState(ctx context.Context) ([]CountJobsByStateRow, error)
 	DeleteConversation(ctx context.Context, arg DeleteConversationParams) (int64, error)
 	DeleteConversationItem(ctx context.Context, arg DeleteConversationItemParams) (int64, error)

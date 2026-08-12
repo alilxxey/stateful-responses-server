@@ -11,6 +11,31 @@ import (
 	"time"
 )
 
+const countItemsForResponses = `-- name: CountItemsForResponses :one
+select count(*)
+from items
+where response_id = any ($1::text[])
+  and owner_id = $2
+`
+
+type CountItemsForResponsesParams struct {
+	ResponseIds []string
+	OwnerID     string
+}
+
+// Row count for a whole chain, without fetching or decoding a single
+// payload: a rendered message never outnumbers the stored rows that
+// produced it (several rows routinely collapse into one rendered message,
+// never the reverse), so this row count is the one ceiling a bound check
+// can apply identically whether it is measuring a fresh render or a
+// decompressed prefix blob that has no rows of its own left to count.
+func (q *Queries) CountItemsForResponses(ctx context.Context, arg CountItemsForResponsesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countItemsForResponses, arg.ResponseIds, arg.OwnerID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteConversationItem = `-- name: DeleteConversationItem :execrows
 delete from items
 where id = $1

@@ -363,6 +363,12 @@ type ItemStore interface {
 	// error, so a partially foreign id list degrades to a shorter history.
 	ListItemsForResponses(ctx context.Context, ownerID string, responseIDs []string) ([]Item, error)
 
+	// CountItemsForResponses reports how many rows a chain carries without
+	// fetching a single one, for a bound check that must reject an
+	// oversized chain before paying for the fetch and decode it would
+	// otherwise take. Owner-filtered the same way ListItemsForResponses is.
+	CountItemsForResponses(ctx context.Context, ownerID string, responseIDs []string) (int64, error)
+
 	// ListInputItems serves GET /v1/responses/{id}/input_items.
 	ListInputItems(ctx context.Context, ownerID string, page InputItemPage) ([]Item, error)
 

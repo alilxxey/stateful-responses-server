@@ -186,21 +186,39 @@ func chainDepthExceeded(chain []store.ChainEntry, maxDepth int) bool {
 	return chain[len(chain)-1].PreviousResponseID != nil
 }
 
+// chainResponseIDs collects chain's own response ids, the shape both
+// CountItemsForResponses and ListItemsForResponses take their owner-scoped
+// row set from.
+func chainResponseIDs(chain []store.ChainEntry) []string {
+	ids := make([]string, len(chain))
+	for i, entry := range chain {
+		ids[i] = entry.ID
+	}
+	return ids
+}
+
 // resolveHistory turns previousID into the message array a follow-up turn
 // builds on. A nil previousID is a new conversation: there is no history to
 // resolve, and this returns the zero resolvedHistory without touching the
 // store at all.
 //
-// Otherwise it resolves the response first through GetResponse under the
-// owner filter — what turns a foreign or missing identifier into 404 before
-// any prefix blob or item row is ever read — then walks the owner-filtered
-// response chain once, up front, regardless of which rebuild mode ends up
-// serving the request. That chain is not only the items path's own input
-// (as it was before): it is also what makes the prefix fast path safe to
-// trust at all (see rebuildFromPrefix), and it is where the MaxChainDepth
-// bound is enforced, once, ahead of either rebuild — a conversation past
-// that bound must fail the same way whether its prefix cache is warm or
-// cold, not only when a cache miss happens to route it through items.
+// Otherwise it walks the owner-filtered response chain once, up front,
+// regardless of which rebuild mode ends up serving the request.
+// WalkResponseChain's own anchor hop already requires id and owner to match
+// the same row GetResponse would have looked up, and returns
+// store.ErrNotFound on zero rows exactly like GetResponse does, so a
+// separate GetResponse call first would only spend a second owner-filtered
+// round trip proving what this one walk already proves as a side effect of
+// resolving it — a foreign or missing identifier becomes 404 before any
+// prefix blob or item row is ever read, with one query instead of two. That
+// chain is also what makes the prefix fast path safe to trust at all (see
+// rebuildFromPrefix), and it is where the two configured bounds are
+// enforced, once, ahead of either rebuild: MaxChainDepth via
+// chainDepthExceeded, and MaxHistoryItems via a single CountItemsForResponses
+// call whose result is compared against the exact same ceiling regardless
+// of which rebuild mode is about to run. A conversation past either bound
+// must fail the same way whether its prefix cache is warm or cold, not only
+// when a cache miss happens to route it through items.
 //
 // From there this tries the prefix fast path (rebuildFromPrefix) and falls
 // back to rebuilding from items (rebuildFromItems) whenever the fast path
@@ -220,10 +238,6 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 		return resolvedHistory{}, err
 	}
 
-	if _, err := st.GetResponse(ctx, ownerID, *previousID); err != nil {
-		return resolvedHistory{}, fmt.Errorf("api: resolve history: get response: %w", err)
-	}
-
 	chain, err := st.WalkResponseChain(ctx, ownerID, *previousID, s.deps.MaxChainDepth)
 	if err != nil {
 		return resolvedHistory{}, fmt.Errorf("api: resolve history: walk response chain: %w", err)
@@ -231,6 +245,15 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 	if chainDepthExceeded(chain, s.deps.MaxChainDepth) {
 		return resolvedHistory{}, fmt.Errorf("%w: response chain exceeds the configured max chain depth of %d",
 			errHistoryBoundExceeded, s.deps.MaxChainDepth)
+	}
+
+	itemCount, err := st.CountItemsForResponses(ctx, ownerID, chainResponseIDs(chain))
+	if err != nil {
+		return resolvedHistory{}, fmt.Errorf("api: resolve history: count items: %w", err)
+	}
+	if itemCount > int64(s.deps.MaxHistoryItems) {
+		return resolvedHistory{}, fmt.Errorf("%w: history carries %d items, exceeds the configured max history items of %d",
+			errHistoryBoundExceeded, itemCount, s.deps.MaxHistoryItems)
 	}
 
 	rebuildStart := time.Now()
@@ -261,7 +284,11 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 		// resolvedHistory.ReusedBytes' own doc comment for why an items
 		// rebuild leaves this at 0 instead. Items has no row count of its
 		// own on this path either, so it takes the same rendered-message
-		// count observability already treats as this path's stand-in.
+		// count observability already treats as this path's stand-in. This
+		// is a separate quantity from the MaxHistoryItems bound just
+		// checked above: that bound is enforced on real stored rows,
+		// specifically so it cannot be satisfied differently depending on
+		// how many rows a render happens to collapse into one message.
 		rh.ReusedBytes = len(renderedBytes)
 		rh.Items = len(rh.Messages)
 	}
@@ -297,24 +324,26 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 // ever reads rows ListItemsForResponses filters to this owner and to the
 // ids chain itself already proved belong to it.
 //
-// The result is trusted only once it clears two more bars. First, it stays
-// within deps.MaxHistoryItems: a decompressed blob carries no item rows of
-// its own to count, so the rendered message count stands in for the row
-// count the items path counts directly (see resolvedHistory.Items), and
-// exceeding the bound here is reported as errHistoryBoundExceeded, not
-// errPrefixUnusable — a conversation actually past a configured ceiling
-// must fail the same way regardless of which path served it, rather than
-// falling back only to rediscover the identical bound the slow way. Second,
-// translate.PromptHash recomputed over the concatenated messages must equal
-// the head blob's own stored hash (the last entry WalkPrefixChain returns,
-// since apply order puts the snapshot first and chain[0]'s own row last).
-// Short of that: WalkPrefixChain reporting no chain at all or one that
-// never reached a snapshot within the walk bound, a blob that fails to
-// decompress or unmarshal, or a hash that disagrees with a fresh render are
-// all reported as errPrefixUnusable — the prefix chain is only ever an
-// optimisation over rebuilding from items, which remains authoritative, so
-// a broken, untrustworthy or incomplete cache entry degrades the request
-// instead of failing it.
+// deps.MaxHistoryItems is not checked here: resolveHistory already checked
+// the real stored row count, via CountItemsForResponses, before either
+// rebuild mode ran, specifically so the bound is the same ceiling on the
+// same quantity regardless of which mode ends up serving the request — a
+// decompressed blob has no rows of its own left to count, and the rendered
+// message count it does have is routinely smaller than the row count that
+// produced it (several rows collapse into one message on assembly), so
+// checking a message count here instead would let this path answer a
+// conversation the items path would refuse for being too large.
+//
+// The result is trusted only once translate.PromptHash recomputed over the
+// concatenated messages equals the head blob's own stored hash (the last
+// entry WalkPrefixChain returns, since apply order puts the snapshot first
+// and chain[0]'s own row last). Short of that: WalkPrefixChain reporting no
+// chain at all or one that never reached a snapshot within the walk bound,
+// a blob that fails to decompress or unmarshal, or a hash that disagrees
+// with a fresh render are all reported as errPrefixUnusable — the prefix
+// chain is only ever an optimisation over rebuilding from items, which
+// remains authoritative, so a broken, untrustworthy or incomplete cache
+// entry degrades the request instead of failing it.
 func (s *Server) rebuildFromPrefix(ctx context.Context, chain []store.ChainEntry) (resolvedHistory, error) {
 	if len(chain) == 0 {
 		return resolvedHistory{}, errPrefixUnusable
@@ -417,12 +446,13 @@ func (s *Server) rebuildFromPrefix(ctx context.Context, chain []store.ChainEntry
 // loss would not self-heal: one transient cache miss would permanently
 // strip the instructions from the rest of the conversation.
 //
-// The row count is checked against deps.MaxHistoryItems before any of it is
-// decoded or rendered: a chain within depth but genuinely carrying more
-// items than the configured ceiling is reported as errHistoryBoundExceeded
-// rather than silently rendered short. A caller that received half a
-// conversation with no error to explain why cannot tell that apart from a
-// model that simply forgot the rest.
+// deps.MaxHistoryItems is not checked here: resolveHistory already checked
+// the real stored row count, via CountItemsForResponses, before either
+// rebuild mode ran (see resolveHistory's own doc comment for why that
+// check needed to move ahead of both rebuilds rather than live inside each
+// one). ListItemsForResponses below is therefore not bounded on its own
+// side either; the count check that ran first is what keeps it from ever
+// fetching an unbounded number of rows.
 func (s *Server) rebuildFromItems(ctx context.Context, ownerID string, chain []store.ChainEntry) ([]translate.ChatMessage, int, error) {
 	if len(chain) == 0 {
 		return nil, 0, nil
@@ -433,12 +463,7 @@ func (s *Server) rebuildFromItems(ctx context.Context, ownerID string, chain []s
 		return nil, 0, err
 	}
 
-	ids := make([]string, len(chain))
-	for i, entry := range chain {
-		ids[i] = entry.ID
-	}
-
-	rows, err := st.ListItemsForResponses(ctx, ownerID, ids)
+	rows, err := st.ListItemsForResponses(ctx, ownerID, chainResponseIDs(chain))
 	if err != nil {
 		return nil, 0, fmt.Errorf("api: rebuild from items: list items: %w", err)
 	}
@@ -454,11 +479,6 @@ func (s *Server) rebuildFromItems(ctx context.Context, ownerID string, chain []s
 	ordered := make([]store.Item, 0, len(rows))
 	for i := len(chain) - 1; i >= 0; i-- {
 		ordered = append(ordered, grouped[chain[i].ID]...)
-	}
-
-	if len(ordered) > s.deps.MaxHistoryItems {
-		return nil, 0, fmt.Errorf("%w: history carries %d items, exceeds the configured max history items of %d",
-			errHistoryBoundExceeded, len(ordered), s.deps.MaxHistoryItems)
 	}
 
 	history := make([]translate.HistoryItem, len(ordered))

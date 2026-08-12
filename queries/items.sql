@@ -84,6 +84,18 @@ where response_id = any (@response_ids::text[])
   and owner_id = @owner_id
 order by response_id asc, origin asc, seq asc;
 
+-- Row count for a whole chain, without fetching or decoding a single
+-- payload: a rendered message never outnumbers the stored rows that
+-- produced it (several rows routinely collapse into one rendered message,
+-- never the reverse), so this row count is the one ceiling a bound check
+-- can apply identically whether it is measuring a fresh render or a
+-- decompressed prefix blob that has no rows of its own left to count.
+-- name: CountItemsForResponses :one
+select count(*)
+from items
+where response_id = any (@response_ids::text[])
+  and owner_id = @owner_id;
+
 -- name: GetItem :one
 select *
 from items
