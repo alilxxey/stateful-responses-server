@@ -1,12 +1,184 @@
 package obs
 
-import "time"
+import (
+	"sync"
+	"time"
+)
+
+// Phase names for OverheadSeconds' "phase" label, in the order a request
+// actually moves through them: authenticate, validate the request shape,
+// replay or rebuild conversation history, reuse or render a stored prefix,
+// translate the upstream response, emit it to the client, and persist the
+// result afterward. Together they are meant to account for the request's
+// full server-side cost outside upstream time, so a regression in any one
+// of them shows up as that phase's own series growing rather than as an
+// unexplained rise in a single combined number.
+const (
+	PhaseAuth      = "auth"
+	PhaseValidate  = "validate"
+	PhaseHistory   = "history"
+	PhasePrefix    = "prefix"
+	PhaseTranslate = "translate"
+	PhaseEmit      = "emit"
+	PhasePersist   = "persist"
+)
+
+// Rebuild modes for HistoryRebuildSeconds' "mode" label: whether
+// conversation history was reconstructed from a stored prefix in one step,
+// or had to be replayed item by item because no usable prefix existed.
+const (
+	RebuildFromPrefix = "from_prefix"
+	RebuildFromItems  = "from_items"
+)
+
+// Blob kinds for BlobBytes' and ObserveBlob's "kind" label: a full
+// snapshot of a stored prefix, versus a delta appended to one already
+// stored.
+const (
+	BlobKindSnapshot = "snapshot"
+	BlobKindDelta    = "delta"
+)
+
+// Termination reasons for StreamTerminationsTotal's "reason" label, for the
+// three ways a stream can end other than delivering its normal terminating
+// event.
+const (
+	TerminationClientDisconnect = "client_disconnect"
+	TerminationUpstreamError    = "upstream_error"
+	TerminationTimeout          = "timeout"
+)
+
+// ObserveOverhead records d as time spent in phase, split by whether the
+// request was streaming. It is the primitive both Timer and any caller
+// that already measured a duration some other way record through, so
+// every overhead observation lands under the same two labels regardless
+// of how it was timed.
+func ObserveOverhead(phase string, streaming bool, d time.Duration) {
+	OverheadSeconds.WithLabelValues(phase, BoolLabel(streaming)).Observe(d.Seconds())
+}
+
+// Timer measures one phase of request handling. The phase begins the
+// instant StartPhase returns and ends the instant Stop is first called:
+// not when a deferred cleanup eventually runs relative to some other event,
+// and not by any other proxy for "the caller got around to it" — the same
+// discipline internal/upstream.Stream's finish applies to its own
+// success-path latency observation, for the same reason. A handler that
+// calls Stop explicitly on its happy path and also defers Stop as a safety
+// net for the paths that return early must still produce exactly one
+// observation, timed at whichever of those two calls actually runs first:
+// every call after the first is a no-op that returns the same memoised
+// duration instead of lengthening the phase or recording it a second time.
+type Timer struct {
+	phase     string
+	streaming bool
+	start     time.Time
+
+	once sync.Once
+	d    time.Duration
+}
+
+// StartPhase begins timing phase now. streaming records whether the
+// request being timed is a streaming one, mirroring OverheadSeconds' own
+// "streaming" label.
+func StartPhase(phase string, streaming bool) *Timer {
+	return &Timer{phase: phase, streaming: streaming, start: time.Now()}
+}
+
+// Stop ends the phase and returns its duration. Only the first call stops
+// the clock and records the observation, through ObserveOverhead (see
+// Timer's own doc comment for why); every later call returns that same
+// duration without observing again. A nil *Timer returns 0 and records
+// nothing, so a code path that skipped the work a timer would have
+// measured — and so never called StartPhase at all — can still defer Stop
+// on it unconditionally rather than guarding the defer with a nil check.
+func (t *Timer) Stop() time.Duration {
+	if t == nil {
+		return 0
+	}
+	t.once.Do(func() {
+		t.d = time.Since(t.start)
+		ObserveOverhead(t.phase, t.streaming, t.d)
+	})
+	return t.d
+}
 
 // ObserveDBQuery records the latency of one logical Postgres operation, keyed by
 // operation name rather than by SQL text, so a dashboard panel survives a query
 // rewrite that leaves the operation's meaning unchanged.
 func ObserveDBQuery(operation string, d time.Duration) {
 	DBQuerySeconds.WithLabelValues(operation).Observe(d.Seconds())
+}
+
+// ObserveHistory records replayed history size under both units
+// HistoryDepth exposes, items and tokens, from a single call: a caller
+// that just rebuilt history has both numbers already, and recording them
+// together keeps the two series describing the same rebuild rather than
+// depending on two separate call sites to stay in step with each other.
+func ObserveHistory(items, tokens int) {
+	HistoryDepth.WithLabelValues("items").Observe(float64(items))
+	HistoryDepth.WithLabelValues("tokens").Observe(float64(tokens))
+}
+
+// ObserveRebuild records how long rebuilding conversation history took, by
+// mode (RebuildFromPrefix or RebuildFromItems). Splitting the two by label
+// rather than folding them into one histogram is what makes a prefix-cache
+// regression visible as one mode's tail growing while the other holds
+// steady, instead of both blending into a single average that moves for
+// either reason.
+func ObserveRebuild(mode string, d time.Duration) {
+	HistoryRebuildSeconds.WithLabelValues(mode).Observe(d.Seconds())
+}
+
+// ObserveCachedTokens records the share of input tokens an upstream
+// reported as prefix-cache hits. inputTokens is the denominator; zero is
+// skipped rather than recorded as a 0% hit rate, since a caller that has
+// not learned the input token count yet is not the same thing as a cache
+// that is failing, and folding the two together would drag the histogram
+// toward "broken" every time that information simply is not available.
+// The ratio is clamped to the histogram's [0,1] domain because some
+// upstreams report more cached tokens than were actually sent as input;
+// left unclamped, that would land the observation in the +Inf overflow
+// bucket and make what was actually a full cache hit look like an
+// unbounded outlier instead.
+func ObserveCachedTokens(inputTokens, cachedTokens int) {
+	if inputTokens > 0 {
+		CachedTokensRatio.Observe(clampRatio(float64(cachedTokens) / float64(inputTokens)))
+	}
+}
+
+// ObservePrefixReuse records the share of a rendered prompt that came from
+// a stored prefix rather than being rebuilt from scratch. totalTokens is
+// the denominator, skipped when zero for the same reason
+// ObserveCachedTokens skips one: nothing measured yet is not the same
+// claim as nothing reused. The ratio is clamped the same way, for the same
+// upstream-overcounting reason.
+func ObservePrefixReuse(totalTokens, reusedTokens int) {
+	if totalTokens > 0 {
+		PrefixReuseRatio.Observe(clampRatio(float64(reusedTokens) / float64(totalTokens)))
+	}
+}
+
+// clampRatio holds a ratio inside ratioBuckets' [0,1] domain, for a
+// numerator that is not guaranteed by construction to stay within its
+// denominator.
+func clampRatio(ratio float64) float64 {
+	switch {
+	case ratio < 0:
+		return 0
+	case ratio > 1:
+		return 1
+	default:
+		return ratio
+	}
+}
+
+// ObserveChunkCPU records the CPU time spent translating one upstream
+// chunk. This is deliberately CPU time, not wall time: a chunk's
+// translation can be delayed by scheduling without costing any more CPU,
+// and it is the CPU cost specifically that saturates the event loop under
+// load, not how long a chunk happened to wait for its turn.
+func ObserveChunkCPU(d time.Duration) {
+	ChunkCPUSeconds.Observe(d.Seconds())
 }
 
 // ObservePoolStats publishes the pgxpool gauges. Acquired and idle are reported
@@ -20,13 +192,6 @@ func ObservePoolStats(acquired, idle, total, maxConns int32) {
 	DBPoolMaxConnections.Set(float64(maxConns))
 }
 
-// CountItemWritten records one item persisted, by item type. Alongside
-// UnknownItemTypeTotal this is the early warning that upstream traffic has
-// drifted onto a type the prompt renderer does not yet model.
-func CountItemWritten(itemType string) {
-	ItemsWrittenTotal.WithLabelValues(itemType).Inc()
-}
-
 // ObserveBlob records the stored size of a prefix blob, by kind, and its
 // compression ratio against the uncompressed length it was rendered from. A
 // zero rawLen (a caller that never set it) is skipped rather than observed as
@@ -37,4 +202,25 @@ func ObserveBlob(kind string, rawLen, compressedLen int) {
 	if rawLen > 0 {
 		BlobCompressionRatio.Observe(float64(compressedLen) / float64(rawLen))
 	}
+}
+
+// CountItemWritten records one item persisted, by item type. Alongside
+// UnknownItemTypeTotal this is the early warning that upstream traffic has
+// drifted onto a type the prompt renderer does not yet model.
+func CountItemWritten(itemType string) {
+	ItemsWrittenTotal.WithLabelValues(itemType).Inc()
+}
+
+// CountUnknownItemType records one accepted input item of a type the
+// prompt renderer does not model yet. A rising rate here against a flat
+// items_written_total is what turns an unannounced spec change into an
+// alert instead of a support ticket.
+func CountUnknownItemType(itemType string) {
+	UnknownItemTypeTotal.WithLabelValues(itemType).Inc()
+}
+
+// CountUnknownRole records one input message carrying a role the prompt
+// template ignores: the message-role counterpart of CountUnknownItemType.
+func CountUnknownRole(role string) {
+	UnknownRoleTotal.WithLabelValues(role).Inc()
 }
