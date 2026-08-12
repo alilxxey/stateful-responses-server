@@ -23,11 +23,19 @@ DATABASE_URL ?= postgres://postgres:postgres@localhost:5432/stateful_responses?s
 INTEGRATION_TAGS ?= integration
 
 GOOSE_VERSION ?= latest
-SQLC_VERSION ?= latest
+# Pinned, not latest: sqlc's own type catalog is what decides whether the
+# json/jsonb columns in migrations/00001_core_schema.sql generate as
+# json.RawMessage or silently widen to []byte (see sqlc.yaml's
+# pg_catalog.json override comment). "latest" would let a routine tooling
+# upgrade change that mapping under a checked-in file nobody touched; only
+# sqlc-check (below) catches that, and only if this is pinned to begin
+# with, since "latest" regenerating identical-looking output today is not a
+# guarantee it does so tomorrow.
+SQLC_VERSION ?= v1.31.1
 GOOSE ?= $(GO) run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION)
 SQLC ?= $(GO) run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)
 
-.PHONY: build run test test-integration lint fmt migrate-up migrate-down sqlc docker chart-lint help
+.PHONY: build run test test-integration lint fmt migrate-up migrate-down sqlc sqlc-check docker chart-lint help
 
 build: ## Build the server binary into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) $(MAIN_PKG)
@@ -57,6 +65,11 @@ migrate-down: ## Roll back the most recent migration on DATABASE_URL
 
 sqlc: ## Regenerate the typed database layer from SQL
 	$(SQLC) generate
+
+sqlc-check: ## Fail if regenerating internal/store/sqlcgen would change it
+	$(SQLC) generate
+	@git diff --exit-code -- internal/store/sqlcgen || \
+		(echo "internal/store/sqlcgen is stale: run 'make sqlc' and commit the result" >&2; exit 1)
 
 docker: ## Build the container image locally
 	docker build -f $(DOCKERFILE) -t $(IMAGE) \

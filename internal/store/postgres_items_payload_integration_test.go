@@ -11,6 +11,7 @@ import (
 
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 )
 
@@ -89,5 +90,54 @@ func TestItemsPayloadColumnRejectsNonJSONBytes(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("insert with a non-JSON payload succeeded, want the json column to reject it")
+	}
+}
+
+// TestInsertItemSingularPathDoesNotInheritBatchWhitespaceBug confirms,
+// rather than merely asserts, a claim about dead code: InsertItem (the
+// row-at-a-time insert generated from queries/items.sql's "-- name:
+// InsertItem :exec"; nothing in this codebase calls it, see
+// postgres_items.go, whose only write path is the batch AppendItems) passes
+// Payload as one ordinary pgx query parameter, never as a field nested
+// inside a larger Go value that goes through encoding/json.Marshal. The
+// batch encoder's whitespace bug (see marshalItemBatch's own doc comment)
+// came specifically from Payload being such a nested field, compacted by
+// encoding/json before ever reaching pgx; InsertItem has no such step
+// between the caller's bytes and the wire, so it could never have inherited
+// that bug even before marshalItemBatch was fixed. Exercises
+// sqlcgen.Queries.InsertItem directly, since nothing at the store.ItemStore
+// level wraps it - the same way TestWalkResponseChainTerminatesOnCycleAndTruncatesAtMaxDepth
+// in postgres_integration_test.go reaches past a missing wrapper to test a
+// raw generated query.
+func TestInsertItemSingularPathDoesNotInheritBatchWhitespaceBug(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := db.Store
+	const owner = "owner-insertitem-fidelity"
+
+	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner})
+
+	payload := []byte("{\"type\":  \"x\",\n\t\"call_id\":\"c\",\"count\": 1.50,\"big\":9007199254740993,\"dup\":1,\"dup\":2}")
+	itemID := ids.Mint(ids.PrefixMessage)
+
+	rawQ := sqlcgen.New(db.Pool)
+	if err := rawQ.InsertItem(ctx, sqlcgen.InsertItemParams{
+		ID:         itemID,
+		ResponseID: resp.ID,
+		OwnerID:    owner,
+		Origin:     int16(store.OriginOutput),
+		Seq:        0,
+		Type:       "message",
+		Payload:    payload,
+	}); err != nil {
+		t.Fatalf("InsertItem: %v", err)
+	}
+
+	got, err := s.GetItem(ctx, owner, itemID)
+	if err != nil {
+		t.Fatalf("GetItem: %v", err)
+	}
+	if !bytes.Equal(got.Payload, payload) {
+		t.Fatalf("InsertItem payload round trip mismatch:\n got  %s\n want %s", got.Payload, payload)
 	}
 }
