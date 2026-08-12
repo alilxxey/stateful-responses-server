@@ -86,6 +86,59 @@ func init() {
 // without waiting out the real value.
 var lockAcquireTimeout = 30 * time.Second
 
+// crossProcessLockKey is an arbitrary, fixed Postgres advisory lock key
+// every process running this package's tests agrees on. lockToken above
+// only ever serializes callers within ONE compiled test binary: `go test
+// ./...` runs a separate binary per package, each with its own independent
+// copy of that channel, so two packages that both call Open (one storage,
+// one API, say) can truncate the shared tables out from under each other's
+// still-in-flight test even though neither one individually did anything
+// wrong. A session-level advisory lock lives on the server, not in either
+// binary's memory, which is what actually delivers the "Open serializes
+// its callers" promise this file's own doc comment already makes, once
+// there is more than one binary to serialize.
+const crossProcessLockKey = 913621175
+
+// acquireCrossProcessLock blocks, bounded by lockAcquireTimeout, until this
+// process holds crossProcessLockKey on the server. A sibling package's own
+// still-running critical section is the ordinary reason to wait, not a
+// bug, so this uses the same bound Open's own in-process acquire already
+// applies rather than a second, undocumented one. The connection is taken
+// from the pool explicitly, and held for exactly as long as the lock is
+// held, because pg_advisory_unlock only releases a lock taken on the same
+// backend that took it; routing the unlock through a different pooled
+// connection would silently leave the original one locked until it closes.
+func acquireCrossProcessLock(t *testing.T) *pgxpool.Conn {
+	t.Helper()
+
+	conn, err := shared.Pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("testpg: acquire a connection for the cross-process lock: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), lockAcquireTimeout)
+	defer cancel()
+	if _, err := conn.Exec(ctx, "select pg_advisory_lock($1)", crossProcessLockKey); err != nil {
+		conn.Release()
+		t.Fatalf("testpg: acquire cross-process database lock (a sibling package's test binary may still be running): %v", err)
+	}
+	return conn
+}
+
+// releaseCrossProcessLock is acquireCrossProcessLock's own cleanup half:
+// unlock, then return the connection that held it to the pool. A failed
+// unlock is reported through t.Errorf rather than t.Fatalf, since this
+// always runs from a t.Cleanup callback, by which point the test itself
+// has already finished and a fatal call here could not stop anything, only
+// hide which check actually failed.
+func releaseCrossProcessLock(t *testing.T, conn *pgxpool.Conn) {
+	t.Helper()
+	if _, err := conn.Exec(context.Background(), "select pg_advisory_unlock($1)", crossProcessLockKey); err != nil {
+		t.Errorf("testpg: release cross-process database lock: %v", err)
+	}
+	conn.Release()
+}
+
 // Open returns the database handle shared by the whole test binary,
 // bootstrapping it on the first call. It truncates every table before this
 // test runs and again once it finishes via t.Cleanup, so tests never depend
@@ -153,10 +206,10 @@ func Open(t *testing.T) *DB {
 	holder = t
 	holderMu.Unlock()
 
-	// Cleanup runs last-added-first, so registering the release before the
-	// truncate makes the truncate run first and the release run after it:
-	// the critical section this lock protects covers the truncate that
-	// follows a test's own body, not just the body itself.
+	// Registered before the cross-process lock is even requested, so a
+	// fatal failure acquiring THAT lock still releases lockToken through
+	// this already-registered cleanup instead of deadlocking every later
+	// test in this same binary.
 	t.Cleanup(func() {
 		holderMu.Lock()
 		holder = nil
@@ -164,6 +217,13 @@ func Open(t *testing.T) *DB {
 		lockToken <- struct{}{}
 	})
 
+	conn := acquireCrossProcessLock(t)
+	t.Cleanup(func() { releaseCrossProcessLock(t, conn) })
+
+	// Cleanup runs last-added-first, so registering both locks' release
+	// before the truncate makes the truncate run first and the releases
+	// run after it: the critical section they protect covers the truncate
+	// that follows a test's own body, not just the body itself.
 	shared.Truncate(t)
 	t.Cleanup(func() { shared.Truncate(t) })
 	return shared
