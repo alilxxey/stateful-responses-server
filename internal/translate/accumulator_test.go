@@ -3,11 +3,13 @@ package translate
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
 )
 
 // --- helpers required by the brief ---
@@ -2118,5 +2120,72 @@ func TestMultipleChoicesInOneChunkShareOneItemDeclaredLimitation(t *testing.T) {
 	}
 	if items[0].Message.Content[0].Text != "Hello World" {
 		t.Errorf("merged text = %q, want %q", items[0].Message.Content[0].Text, "Hello World")
+	}
+}
+
+// --- fix round 2: cross-file justifications must be pinned or not used ---
+
+// TestChatRequestHasNoChoiceCountField pins the MULTIPLE CHOICES IN ONE
+// CHUNK section's own premise, per the doc comment's CROSS-FILE
+// JUSTIFICATIONS rule: it argues from ChatRequest naming no field for the
+// upstream's "n" (choice count) parameter. If ChatRequest ever gains one,
+// this test fails immediately rather than the doc comment quietly
+// outliving its own premise the way the TOOL CALLS section's parallel-call
+// claim already did once before this exact rule was written down.
+func TestChatRequestHasNoChoiceCountField(t *testing.T) {
+	typ := reflect.TypeOf(ChatRequest{})
+	for i := 0; i < typ.NumField(); i++ {
+		name := strings.Split(typ.Field(i).Tag.Get("json"), ",")[0]
+		if name == "n" {
+			t.Fatalf("ChatRequest gained a %q field: the doc comment's MULTIPLE CHOICES IN ONE CHUNK section argues from its absence and must be revisited (and likely fixed) now that the premise no longer holds", name)
+		}
+	}
+}
+
+// TestOriginOutputMatchesStorePackage pins originOutput against
+// store.OriginOutput, the same no-import mirroring technique the id prefix
+// constants and toolCallIDMaxLen already use, per CROSS-FILE
+// JUSTIFICATIONS.
+func TestOriginOutputMatchesStorePackage(t *testing.T) {
+	if originOutput != int16(store.OriginOutput) {
+		t.Errorf("originOutput = %d, store.OriginOutput = %d, want equal", originOutput, store.OriginOutput)
+	}
+}
+
+// TestToolDeltaTwoIndexlessFragmentsMergeAcceptedRisk pins the TOOL CALLS
+// section's own accepted-risk paragraph: two fragments in the SAME turn
+// that both omit Index default to the same index (0) and merge into ONE
+// item, with the second fragment's own id and name silently discarded and
+// its Arguments concatenated onto the first's. This is the measured shape
+// of the accepted default, not a claim that it is correct — see the doc
+// comment for why the risk is accepted rather than fixed.
+func TestToolDeltaTwoIndexlessFragmentsMergeAcceptedRisk(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	events, err := a.Ingest(multiToolCallChunk(
+		ChatToolCall{ID: "call_x", Type: chatToolCallTypeFunction, Function: ChatToolFunction{Name: "foo", Arguments: "a"}},
+		ChatToolCall{ID: "call_y", Type: chatToolCallTypeFunction, Function: ChatToolFunction{Name: "bar", Arguments: "b"}},
+	))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	id := "fc_00000000000000000000000001"
+	assertEvents(t, events, []wantEvent{
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"function_call","id":"` + id + `","call_id":"call_x","name":"foo","arguments":"","status":"in_progress"}}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id + `","output_index":0,"delta":"a"}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id + `","output_index":0,"delta":"b"}`},
+	})
+
+	items := a.Items()
+	if len(items) != 1 {
+		t.Fatalf("len(Items()) = %d, want 1 (both index-less fragments merged)", len(items))
+	}
+	call := items[0].FunctionCall
+	if call.CallID != "call_x" || call.Name != "foo" {
+		t.Errorf("merged item = %+v, want the FIRST fragment's own call_id %q and name %q, the second's silently discarded", call, "call_x", "foo")
+	}
+	if call.Arguments != "ab" {
+		t.Errorf("merged arguments = %q, want %q (both fragments concatenated)", call.Arguments, "ab")
 	}
 }

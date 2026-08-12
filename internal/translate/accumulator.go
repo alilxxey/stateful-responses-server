@@ -291,7 +291,30 @@ type callState struct {
 // then justify.
 //
 // toolDelta routes ONE entry of one chunk's delta.tool_calls array, keyed
-// by that entry's own Index (defaulting to 0 when the upstream omits it).
+// by that entry's own Index. A nil Index defaults to 0, argued on its own:
+// an upstream that only ever streams a single call at a time commonly
+// omits the index field entirely, since there is nothing for it to
+// disambiguate, and 0 is the natural stand-in for "the only one." This
+// default carries a real, accepted risk once more than one call can be
+// open (see below): TWO index-less fragments arriving in the SAME turn
+// both resolve to index 0 and merge into ONE item — the second fragment's
+// own id and name are silently discarded and its Arguments concatenated
+// onto the first's, pinned exactly by
+// TestToolDeltaTwoIndexlessFragmentsMergeAcceptedRisk. This is accepted,
+// not fixed, because no acceptance upstream this service targets is known
+// to omit Index on more than one fragment in the same turn: a real
+// implementation of ChatRequest.ParallelToolCalls needs SOME way to tell
+// its own concurrent calls apart, and Index is the only field the wire
+// format offers for that, so an upstream streaming several calls at once
+// while also omitting Index on more than one of them would be internally
+// inconsistent about its own concurrency, not merely terse — a shape this
+// file has never been asked to defend against and is not defending against
+// here, stated rather than left to be discovered as a surprise, per
+// CROSS-FILE JUSTIFICATIONS above (this claim, unlike the parallel-call one
+// that rotted, is not pinnable — it is an absence of evidence about every
+// upstream this service might ever talk to, not a fact about one file this
+// repository owns — so it is stated as an accepted risk instead).
+//
 // MORE THAN ONE call can be open at once, unlike reasoning or a message:
 // ChatRequest.ParallelToolCalls (types_chat.go) is forwarded to the
 // upstream verbatim, and an upstream honouring it streams several calls'
@@ -492,6 +515,16 @@ type callState struct {
 // exercise a chunking that deliberately cuts inside spans, not just at
 // marker or byte boundaries, for exactly this reason.
 //
+// # CROSS-FILE JUSTIFICATIONS
+//
+// One rule, stated once, learned directly from a defect this file shipped
+// with: a justification that depends on a fact in another file must either
+// pin that fact with a test or not be used as the basis for a limitation —
+// the TOOL CALLS section's own history is the cautionary example (a claim
+// that ChatRequest named no field for parallel calls was true when written
+// and silently false by the time it mattered), and every cross-file claim
+// below this line is held to the rule that claim was not.
+//
 // # MULTIPLE CHOICES IN ONE CHUNK
 //
 // Ingest's own "for each choice, in order" loop shares ONE splitter, ONE
@@ -507,11 +540,14 @@ type callState struct {
 // or the other: it is not claimed correct, and it is not fixed, because
 // ChatRequest (types_chat.go) names no field for n at all, so every upstream
 // this service actually talks to defaults it to 1 — no chunk this file has
-// ever really processed carries more than one choice. Should a future
-// change to this service's own request start setting n above 1, this
-// sharing becomes live and wrong, and would need per-choice state (keyed by
-// ChatChoice.Index, the same field toolDelta already keys tool calls by, or
-// by each choice's own position) before that change could ship.
+// ever really processed carries more than one choice. Per CROSS-FILE
+// JUSTIFICATIONS above, that claim is pinned, not merely asserted:
+// TestChatRequestHasNoChoiceCountField fails the instant ChatRequest gains
+// an "n" field, so this paragraph cannot quietly outlive its own premise.
+// Should that pin ever fail, this sharing becomes live and wrong, and would
+// need per-choice state (keyed by ChatChoice.Index, the same field
+// toolDelta already keys tool calls by, or by each choice's own position)
+// before that change could ship.
 //
 // # Ordering and indices this file guarantees
 //
@@ -1211,6 +1247,15 @@ func (a *Accumulator) Close() ([]Event, error) {
 // not actually ended yet.
 var errAccumulatorNotClosed = errors.New("translate: accumulator: AssistantMessages called before Close")
 
+// originOutput mirrors store.OriginOutput's own value without importing
+// internal/store (this package stays a leaf; see reasoningItemPrefix's own
+// comment for the same technique). Per CROSS-FILE JUSTIFICATIONS above,
+// this is pinned against the real constant by
+// TestOriginOutputMatchesStorePackage in accumulator_test.go rather than
+// trusted by inspection, the same as the id prefix constants and
+// toolCallIDMaxLen already are.
+const originOutput int16 = 1
+
 // AssistantMessages renders this Accumulator's own output — whatever mix of
 // reasoning, a final answer and tool calls the turn actually produced —
 // into the ChatMessage(s) a follow-up call appends after its stored prefix.
@@ -1225,16 +1270,14 @@ var errAccumulatorNotClosed = errors.New("translate: accumulator: AssistantMessa
 // own, since a half-finished item looks structurally identical to a
 // finished one to that function.
 //
-// Items() is wrapped as HistoryItem{Origin: 1, Seq: i}: 1 mirrors
-// store.OriginOutput's own value without importing internal/store (this
-// package stays a leaf; see reasoningItemPrefix's own comment for the same
-// technique), since every item this Accumulator ever produces IS this
-// turn's output, never its input. Seq is simply the item's position: the
-// only ordering this Accumulator's own output ever needs, since it has no
-// database row of its own yet to carry a real one. opts.Instructions is
-// always cleared before rendering: this call renders one turn's OUTPUT,
-// never a conversation's leading instructions message, which belongs to a
-// full-history render and would otherwise duplicate onto every later turn.
+// Items() is wrapped as HistoryItem{Origin: originOutput, Seq: i}, since
+// every item this Accumulator ever produces IS this turn's output, never
+// its input. Seq is simply the item's position: the only ordering this
+// Accumulator's own output ever needs, since it has no database row of its
+// own yet to carry a real one. opts.Instructions is always cleared before
+// rendering: this call renders one turn's OUTPUT, never a conversation's
+// leading instructions message, which belongs to a full-history render and
+// would otherwise duplicate onto every later turn.
 func (a *Accumulator) AssistantMessages(opts RenderOptions) ([]ChatMessage, error) {
 	if !a.closed {
 		return nil, errAccumulatorNotClosed
@@ -1243,7 +1286,7 @@ func (a *Accumulator) AssistantMessages(opts RenderOptions) ([]ChatMessage, erro
 	items := a.Items()
 	history := make([]HistoryItem, len(items))
 	for i, it := range items {
-		history[i] = HistoryItem{Origin: 1, Seq: int32(i), Item: it}
+		history[i] = HistoryItem{Origin: originOutput, Seq: int32(i), Item: it}
 	}
 
 	opts.Instructions = nil
