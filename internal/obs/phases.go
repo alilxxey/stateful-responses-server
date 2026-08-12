@@ -39,6 +39,16 @@ const (
 	BlobKindDelta    = "delta"
 )
 
+// StoreUnset is RequestsTotal's "store" label value for a request whose
+// handler never determined whether the turn was stateful before the
+// access-log middleware's deferred read runs: a request that errored or
+// panicked before its own body-parsing reached that answer, or a route
+// with no store concept to report at all. "true" and "false", the label's
+// other two values, come from BoolLabel once a handler does know; folding
+// this third state into "false" would misreport a request nobody actually
+// classified as one this service chose, on purpose, to serve statelessly.
+const StoreUnset = "unset"
+
 // Termination reasons for StreamTerminationsTotal's "reason" label. This
 // block is the metric's one enumerable source: every caller that increments
 // StreamTerminationsTotal uses one of these instead of its own literal, so

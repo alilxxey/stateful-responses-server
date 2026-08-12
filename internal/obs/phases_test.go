@@ -53,6 +53,17 @@ func TestPhaseConstantsEqualLiterals(t *testing.T) {
 	}
 }
 
+// TestStoreUnsetConstantEqualsLiteral pins RequestsTotal's third "store"
+// label value the same way TestPhaseConstantsEqualLiterals pins the phase
+// names: against its own literal, not derived from the constant itself, so
+// a rename of the exported symbol that silently changed the value on the
+// wire would fail here.
+func TestStoreUnsetConstantEqualsLiteral(t *testing.T) {
+	if obs.StoreUnset != "unset" {
+		t.Fatalf("StoreUnset = %q, want %q", obs.StoreUnset, "unset")
+	}
+}
+
 // TestTerminationConstantsEqualLiterals is the termination-reason
 // counterpart of TestPhaseConstantsEqualLiterals, over the full nine-value
 // vocabulary this package is now the one place to read: the six already

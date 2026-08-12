@@ -116,7 +116,8 @@ func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
 			rec := &responseRecorder{ResponseWriter: w}
 
 			reqLog := log.With(slog.String("request_id", RequestIDFrom(r.Context())))
-			r = r.WithContext(obs.WithLogger(r.Context(), reqLog))
+			state := &requestState{}
+			r = r.WithContext(withRequestState(obs.WithLogger(r.Context(), reqLog), state))
 
 			defer func() {
 				status := rec.statusOr(http.StatusOK)
@@ -163,19 +164,39 @@ func routePattern(r *http.Request) string {
 	return r.Method + " other"
 }
 
-// storeLabel reports whether the caller asked for a stateful turn. It is read
-// from the query string only; the body is the handler's to parse.
+// storeLabel reports whether the caller asked for a stateful turn. It
+// trusts the request state a handler filled in while parsing the body
+// over anything this middleware could read for itself, since the body is
+// the handler's alone to consume. The query string is a fallback only for
+// GET routes: those carry no body at all, so the query is the only place
+// such a route could ever have put the answer, unlike a POST route, where
+// a stray "?store=" on the URL is not the same claim as the body actually
+// making it and must not override an unset state with a guess.
 func storeLabel(r *http.Request) string {
+	if st := requestStateFrom(r.Context()); st != nil && st.StoreSet {
+		return obs.BoolLabel(st.Store)
+	}
+	if r.Method != http.MethodGet {
+		return obs.StoreUnset
+	}
 	switch r.URL.Query().Get("store") {
-	case "false":
-		return "false"
 	case "true":
-		return "true"
+		return obs.BoolLabel(true)
+	case "false":
+		return obs.BoolLabel(false)
 	default:
-		return "unset"
+		return obs.StoreUnset
 	}
 }
 
+// isStreamingRequest reports whether the handler is serving this request as
+// an SSE stream. Request state, once a handler has parsed enough of the
+// request to fill it in, is authoritative; the query string is the
+// fallback for a request whose context never carried a state at all, for
+// example a handler exercised outside the full middleware chain.
 func isStreamingRequest(r *http.Request) bool {
+	if st := requestStateFrom(r.Context()); st != nil {
+		return st.Streaming
+	}
 	return r.URL.Query().Get("stream") == "true"
 }
