@@ -332,21 +332,80 @@ func diffJSONValue(path string, want, got any, out *[]string) {
 // These four checks assert properties, not bytes: they run unconditionally,
 // -update or not, so regenerating the golden after a regression changes
 // what assertGolden reports but never what these report.
+//
+// A NARROWER RULE, worth stating on its own because it is easy to "clean up"
+// by someone who has not seen it broken: every expected value below MUST be
+// either (a) an independent literal, typed here the way a person reading
+// the real API's own documented shape would type it, never referencing the
+// production constant that is supposed to hold the same value, or (b) a
+// value that passes through from the wire itself rather than being built
+// from any production symbol at all (see assertSequenceStrictlyIncreasing).
+// In ordinary application code, referencing a shared constant instead of
+// repeating its literal is simply correct — one definition, no drift risk.
+// In a test whose entire job is to GUARD that constant, it is backwards: if
+// this file reads accumulator.go's own messageItemPrefix, or
+// types_events.go's own EventOutputItemAdded, then a mutation that
+// redefines either constant's string value changes what the production code
+// emits AND what this assertion expects, together, in the same compile —
+// the assertion agrees with the mutated code by construction and proves
+// nothing. This was not theoretical: the first version of
+// assertIdentifierPrefixes referenced messageItemPrefix directly and missed
+// exactly that mutation (see task-20-report.md, fix round 1), and the first
+// version of the check below, which read its expected sequence from
+// EventOutputItemAdded/EventContentPartAdded/etc., missed a mutation to one
+// of those same constants for the identical reason (fix round 2). Every
+// constant reference in this section has since been replaced with an
+// independent literal or shown to need none; do not put one back.
+
+// wantEventOutputItemAdded/wantEventContentPartAdded/wantEventOutputTextDelta/
+// wantEventOutputTextDone/wantEventContentPartDone/wantEventOutputItemDone
+// are typed here as independent literals, NOT as references to
+// types_events.go's own EventOutputItemAdded/EventContentPartAdded/
+// EventOutputTextDelta/EventOutputTextDone/EventContentPartDone/
+// EventOutputItemDone constants — see the section doc comment above for why
+// a symbol reference here would guard nothing. Confirmed directly: with the
+// symbol-referencing version of this list, mutating EventOutputItemAdded's
+// own string value left assertStrictNesting silent, a clean-golden run
+// still passed, and the mismatch only ever showed up in assertGolden's own
+// byte comparison — which regeneration then blessed away, reproducing
+// exactly the identifier-prefix laundering path this file already closed
+// once (see task-20-report.md, fix round 2).
+const (
+	wantEventOutputItemAdded  = "response.output_item.added"
+	wantEventContentPartAdded = "response.content_part.added"
+	wantEventOutputTextDelta  = "response.output_text.delta"
+	wantEventOutputTextDone   = "response.output_text.done"
+	wantEventContentPartDone  = "response.content_part.done"
+	wantEventOutputItemDone   = "response.output_item.done"
+)
 
 // assertStrictNesting checks events' own TYPE sequence against want exactly:
 // item opens, its part opens, zero or more deltas (and, for a text/summary
 // stream, its own close event) attach, the part closes, the item closes —
 // see accumulator.go's Transitions section (openMessage/closeMessage,
 // openReasoning/closeReasoning) for why this exact shape, and no other, is
-// what every one of those state transitions is documented to produce.
+// what every one of those state transitions is documented to produce. want
+// itself carries no opinion on literal-vs-symbol; it is the CALLER's job to
+// pass independent literals (see TestGoldenTextPlain and the
+// wantEventOutputItemAdded family above) rather than the very constants
+// this check exists to guard.
+//
+// t.Errorf, not t.Fatalf: every other invariant assertion in this section
+// also accumulates rather than aborting, specifically so a run under
+// -update still reaches assertGolden and actually performs the write —
+// otherwise this check succeeding-or-aborting would decide, as a side
+// effect, whether a mutation ever gets the chance to demonstrate surviving
+// regeneration at all, rather than that being assertGolden's own question
+// to answer.
 func assertStrictNesting(t *testing.T, events []Event, want []string) {
 	t.Helper()
 	if got := eventTypes(events); !equalStrings(got, want) {
-		t.Fatalf("event type sequence (strict nesting) =\n%v\nwant\n%v", got, want)
+		t.Errorf("event type sequence (strict nesting) =\n%v\nwant\n%v", got, want)
 	}
 }
 
-// wantMessageIDPrefix/wantReasoningIDPrefix/wantFunctionCallIDPrefix/
+// LITERAL-VS-SYMBOL AUDIT (see the section doc comment above): independent
+// literal. wantMessageIDPrefix/wantReasoningIDPrefix/wantFunctionCallIDPrefix/
 // wantIDMaxLen are typed here as independent literals, on purpose, NOT as
 // references to accumulator.go's own messageItemPrefix/reasoningItemPrefix/
 // functionCallItemPrefix/toolCallIDMaxLen constants. Referencing those
@@ -427,12 +486,13 @@ func assertAnnotationsPresentOnWire(t *testing.T, events []Event) {
 	}
 }
 
-// wantOutputTextPartType is "output_text" typed as an independent literal
-// for the same reason wantMessageIDPrefix and friends are above: PartType-
-// OutputText is the symbol both ContentPart.MarshalJSON's own switch and
-// NewOutputText build their output_text shape from, so classifying by that
-// symbol here would go blind exactly the same way the prefix check did if
-// that constant's own value ever moved.
+// LITERAL-VS-SYMBOL AUDIT: independent literal. wantOutputTextPartType is
+// "output_text" typed as an independent literal for the same reason
+// wantMessageIDPrefix and friends are above: PartTypeOutputText is the
+// symbol both ContentPart.MarshalJSON's own switch and NewOutputText build
+// their output_text shape from, so classifying by that symbol here would go
+// blind exactly the same way the prefix check did if that constant's own
+// value ever moved.
 const wantOutputTextPartType = "output_text"
 
 func walkForAnnotations(t *testing.T, eventIndex int, eventType, path string, v any) {
@@ -462,6 +522,20 @@ func walkForAnnotations(t *testing.T, eventIndex int, eventType, path string, v 
 	}
 }
 
+// LITERAL-VS-SYMBOL AUDIT: safe, but for a different reason than the two
+// above — there is no production constant to accidentally reference in the
+// first place. A sequence number is not a fixed value this package's own
+// source declares anywhere; accumulator.go's own doc comment is explicit
+// that it is "a durable resume cursor a higher layer owns," and here that
+// higher layer is this harness's own renderSSE loop (seq = i+1), not any
+// symbol under mutation's reach. What this check compares is each frame's
+// sequence_number against the ONE PRECEDING IT, both read back off the same
+// freshly rendered wire bytes — a relational property of the observed
+// sequence itself, not an expectation built from a constant that could
+// mutate out from under it. The only literal typed here, 1, is the
+// harness's own chosen starting point (renderSSE's i+1 with i starting at
+// 0), not a value mirrored from anywhere production code could redefine.
+//
 // assertSequenceStrictlyIncreasing renders events through the same
 // sseframe.Build production code renderSSE/renderFrame use, then reads
 // each frame's own "sequence_number" field back off the freshly rendered
@@ -517,13 +591,13 @@ func TestGoldenTextPlain(t *testing.T) {
 	})
 
 	assertStrictNesting(t, events, []string{
-		EventOutputItemAdded,
-		EventContentPartAdded,
-		EventOutputTextDelta,
-		EventOutputTextDelta,
-		EventOutputTextDone,
-		EventContentPartDone,
-		EventOutputItemDone,
+		wantEventOutputItemAdded,
+		wantEventContentPartAdded,
+		wantEventOutputTextDelta,
+		wantEventOutputTextDelta,
+		wantEventOutputTextDone,
+		wantEventContentPartDone,
+		wantEventOutputItemDone,
 	})
 
 	if got := acc.FinishReason(); got != FinishStop {
