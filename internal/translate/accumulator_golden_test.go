@@ -9,9 +9,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/sseframe"
 )
 
 // update regenerates every golden fixture this file reads instead of
@@ -70,21 +71,22 @@ func runFixture(t *testing.T, name string, opts AccumulatorOptions) (*Accumulato
 	return acc, events
 }
 
-// renderFrame mirrors buildFrame in internal/api/sse.go byte for byte: the
-// same "event: TYPE\ndata: " preamble, the same splice of "type" and
-// "sequence_number" as the first two keys ahead of the payload's own
-// fields, the same trailing blank line. It is a deliberate copy, not an
-// import: internal/api already imports this package for Event and every
-// payload type, so importing buildFrame back would be a cycle, and this
-// package stays a leaf (see accumulator.go's own CROSS-FILE JUSTIFICATIONS
-// section for why a leaf package never reaches for a sibling). The emitter
-// in internal/api remains the one production authority on what actually
-// reaches a client — internal/api has no test of its own pinning buildFrame
-// as this is written, so that authority currently rests on the source
-// reading identically, not on an independent check; this copy exists solely
-// so a golden fixture in this package can pin the translator's own
-// contribution to that wire shape without crossing the boundary that would
-// create.
+// renderFrame renders one event through internal/sseframe.Build — the exact
+// same function internal/api's Emitter calls to write a real client's wire
+// bytes (internal/api/sse.go's EmitRaw). This package cannot import
+// internal/api (internal/api already imports this package for Event and
+// every payload type; importing back would cycle, and this package stays a
+// leaf — see accumulator.go's own CROSS-FILE JUSTIFICATIONS section), so a
+// hand-maintained copy of the frame-building logic once lived here instead.
+// That copy was a defect, not a workaround: a reviewer proved it by
+// swapping the key order inside sse.go's own builder and watching this
+// whole suite, including this golden fixture, stay green — two
+// independently-typed implementations that merely started out agreeing are
+// exactly as blind to one of them drifting as no test at all. Routing both
+// call sites through the shared, dependency-free internal/sseframe leaf
+// instead makes that drift impossible rather than merely detectable: there
+// is now exactly one implementation, and mutating it is mutating what both
+// the harness and the production emitter run.
 func renderFrame(t *testing.T, eventType string, seq int64, payload any) []byte {
 	t.Helper()
 
@@ -92,34 +94,11 @@ func renderFrame(t *testing.T, eventType string, seq int64, payload any) []byte 
 	if err != nil {
 		t.Fatalf("marshal payload for %s: %v", eventType, err)
 	}
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, body); err != nil {
-		t.Fatalf("compact payload for %s: %v", eventType, err)
-	}
-	compacted := compact.Bytes()
-	if len(compacted) < 2 || compacted[0] != '{' || compacted[len(compacted)-1] != '}' {
-		t.Fatalf("payload for %s is not a json object: %s", eventType, compacted)
-	}
-
-	typeJSON, err := json.Marshal(eventType)
+	frame, err := sseframe.Build(eventType, seq, body)
 	if err != nil {
-		t.Fatalf("marshal event type %q: %v", eventType, err)
+		t.Fatalf("render frame for %s: %v", eventType, err)
 	}
-
-	var frame bytes.Buffer
-	frame.WriteString("event: ")
-	frame.WriteString(eventType)
-	frame.WriteString("\ndata: ")
-	frame.WriteString(`{"type":`)
-	frame.Write(typeJSON)
-	frame.WriteString(`,"sequence_number":`)
-	frame.WriteString(strconv.FormatInt(seq, 10))
-	if len(compacted) > 2 {
-		frame.WriteByte(',')
-		frame.Write(compacted[1 : len(compacted)-1])
-	}
-	frame.WriteString("}\n\n")
-	return frame.Bytes()
+	return frame
 }
 
 // renderSSE assigns every event the sequence number a real caller would —
@@ -340,6 +319,179 @@ func diffJSONValue(path string, want, got any, out *[]string) {
 	}
 }
 
+// --- invariant assertions the golden file cannot launder ---
+//
+// Everything below reads directly from events/items produced by THIS run,
+// never from testdata/streams/<name>/expected.sse. That distinction is
+// load-bearing: assertGolden's own comparison is skipped entirely under
+// -update (see its doc comment — the freshly rendered bytes simply become
+// the new golden), so a regression that only the golden-byte comparison
+// guards against can be blessed by one keystroke, silently, the next time
+// someone regenerates fixtures without reading the diff carefully first —
+// exactly how six tests in this project came to pin a falsehood outright.
+// These four checks assert properties, not bytes: they run unconditionally,
+// -update or not, so regenerating the golden after a regression changes
+// what assertGolden reports but never what these report.
+
+// assertStrictNesting checks events' own TYPE sequence against want exactly:
+// item opens, its part opens, zero or more deltas (and, for a text/summary
+// stream, its own close event) attach, the part closes, the item closes —
+// see accumulator.go's Transitions section (openMessage/closeMessage,
+// openReasoning/closeReasoning) for why this exact shape, and no other, is
+// what every one of those state transitions is documented to produce.
+func assertStrictNesting(t *testing.T, events []Event, want []string) {
+	t.Helper()
+	if got := eventTypes(events); !equalStrings(got, want) {
+		t.Fatalf("event type sequence (strict nesting) =\n%v\nwant\n%v", got, want)
+	}
+}
+
+// wantMessageIDPrefix/wantReasoningIDPrefix/wantFunctionCallIDPrefix/
+// wantIDMaxLen are typed here as independent literals, on purpose, NOT as
+// references to accumulator.go's own messageItemPrefix/reasoningItemPrefix/
+// functionCallItemPrefix/toolCallIDMaxLen constants. Referencing those
+// symbols was the first version of this assertion, and it was wrong: a
+// mutation that redefines messageItemPrefix's own value changes what BOTH
+// the production minting code AND a symbol-referencing assertion expect, in
+// lockstep, so the assertion keeps "passing" against a target that mutated
+// along with it — proven directly by running that version of this check
+// against exactly this mutation (see task-20-report.md). Typing the values
+// here, the same way a person reading the real API's own id format would,
+// is what makes this assertion independent of accumulator.go's source
+// rather than merely independent of the golden file.
+const (
+	wantMessageIDPrefix      = "msg_"
+	wantReasoningIDPrefix    = "rs_"
+	wantFunctionCallIDPrefix = "fc_"
+	wantIDMaxLen             = 64
+)
+
+// assertIdentifierPrefixes walks every item this Accumulator has opened and
+// checks its own id — and, for a function_call item, its call id where the
+// upstream supplied none of its own (see boundedCallID) — against the
+// literals above: the fixed prefix per item kind, and the shared length
+// ceiling every id this file hands out must respect. A verbatim upstream
+// call id that arrived within the ceiling is intentionally NOT checked for
+// the call_ prefix: boundedCallID passes such an id through unchanged on
+// purpose, so requiring the prefix here would fail correct behaviour, not
+// catch wrong behaviour.
+func assertIdentifierPrefixes(t *testing.T, items []Item) {
+	t.Helper()
+	for i, it := range items {
+		switch {
+		case it.Message != nil:
+			assertIDShape(t, i, "message", it.Message.ID, wantMessageIDPrefix)
+		case it.Reasoning != nil:
+			assertIDShape(t, i, "reasoning", it.Reasoning.ID, wantReasoningIDPrefix)
+		case it.FunctionCall != nil:
+			assertIDShape(t, i, "function_call", it.FunctionCall.ID, wantFunctionCallIDPrefix)
+			if got := len(it.FunctionCall.CallID); got > wantIDMaxLen {
+				t.Errorf("item %d (function_call): call id %q is %d bytes, want at most %d (see boundedCallID)",
+					i, it.FunctionCall.CallID, got, wantIDMaxLen)
+			}
+		}
+	}
+}
+
+func assertIDShape(t *testing.T, index int, kind, id, prefix string) {
+	t.Helper()
+	if !strings.HasPrefix(id, prefix) {
+		t.Errorf("item %d (%s): id %q does not start with prefix %q", index, kind, id, prefix)
+	}
+	if got := len(id); got > wantIDMaxLen {
+		t.Errorf("item %d (%s): id %q is %d bytes, want at most %d", index, kind, id, got, wantIDMaxLen)
+	}
+}
+
+// assertAnnotationsPresentOnWire re-marshals every event's payload — the
+// same bytes a client actually receives, computed fresh every run — and
+// walks the decoded JSON for every object shaped like an output_text part,
+// checking "annotations" is present and is a JSON array: never an absent
+// key, never null. NewOutputText and ContentPart.MarshalJSON each
+// independently promise this (belt and suspenders — see their own doc
+// comments in types_items.go); this is what actually holds that promise to
+// account on the wire, every run, rather than trusting either layer by
+// inspection.
+func assertAnnotationsPresentOnWire(t *testing.T, events []Event) {
+	t.Helper()
+	for i, e := range events {
+		body, err := json.Marshal(e.Payload)
+		if err != nil {
+			t.Fatalf("event %d (%s): marshal payload: %v", i, e.Type, err)
+		}
+		var v any
+		if err := json.Unmarshal(body, &v); err != nil {
+			t.Fatalf("event %d (%s): re-decode payload: %v", i, e.Type, err)
+		}
+		walkForAnnotations(t, i, e.Type, "$", v)
+	}
+}
+
+// wantOutputTextPartType is "output_text" typed as an independent literal
+// for the same reason wantMessageIDPrefix and friends are above: PartType-
+// OutputText is the symbol both ContentPart.MarshalJSON's own switch and
+// NewOutputText build their output_text shape from, so classifying by that
+// symbol here would go blind exactly the same way the prefix check did if
+// that constant's own value ever moved.
+const wantOutputTextPartType = "output_text"
+
+func walkForAnnotations(t *testing.T, eventIndex int, eventType, path string, v any) {
+	t.Helper()
+	switch val := v.(type) {
+	case map[string]any:
+		if typ, _ := val["type"].(string); typ == wantOutputTextPartType {
+			ann, present := val["annotations"]
+			switch {
+			case !present:
+				t.Errorf("event %d (%s) %s: output_text part has no \"annotations\" key", eventIndex, eventType, path)
+			case ann == nil:
+				t.Errorf("event %d (%s) %s.annotations: got null, want a json array", eventIndex, eventType, path)
+			default:
+				if _, isArray := ann.([]any); !isArray {
+					t.Errorf("event %d (%s) %s.annotations: got %v (%T), want a json array", eventIndex, eventType, path, ann, ann)
+				}
+			}
+		}
+		for k, sub := range val {
+			walkForAnnotations(t, eventIndex, eventType, path+"."+k, sub)
+		}
+	case []any:
+		for i, elem := range val {
+			walkForAnnotations(t, eventIndex, eventType, fmt.Sprintf("%s[%d]", path, i), elem)
+		}
+	}
+}
+
+// assertSequenceStrictlyIncreasing renders events through the same
+// sseframe.Build production code renderSSE/renderFrame use, then reads
+// each frame's own "sequence_number" field back off the freshly rendered
+// bytes and checks it strictly increases with no gap or repeat, starting
+// at 1. This renders and re-parses live every run rather than reading the
+// golden file, so a mutation that corrupts sequencing (drops the field,
+// freezes it, duplicates or reorders frames) fails here whether or not the
+// golden happens to agree with it.
+func assertSequenceStrictlyIncreasing(t *testing.T, events []Event) {
+	t.Helper()
+	frames := parseSSEFrames(renderSSE(t, events))
+
+	var last int64
+	for i, f := range frames {
+		var v struct {
+			SequenceNumber int64 `json:"sequence_number"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(f.data, "data: ")), &v); err != nil {
+			t.Fatalf("frame %d (%s): decode sequence_number: %v", i, f.event, err)
+		}
+		if i == 0 && v.SequenceNumber != 1 {
+			t.Errorf("frame 0 (%s): sequence_number = %d, want 1 (the stream's first assigned number)", f.event, v.SequenceNumber)
+		}
+		if v.SequenceNumber <= last {
+			t.Errorf("frame %d (%s): sequence_number %d does not strictly increase over the previous %d", i, f.event, v.SequenceNumber, last)
+		}
+		last = v.SequenceNumber
+	}
+}
+
 // TestGoldenTextPlain pins the plain-text streaming contract: a role-only
 // opening delta that produces nothing, two content fragments that open and
 // grow one message item, a finish_reason chunk, and a trailing usage-only
@@ -364,7 +516,7 @@ func TestGoldenTextPlain(t *testing.T) {
 		MintID:        testMint(),
 	})
 
-	wantTypes := []string{
+	assertStrictNesting(t, events, []string{
 		EventOutputItemAdded,
 		EventContentPartAdded,
 		EventOutputTextDelta,
@@ -372,10 +524,7 @@ func TestGoldenTextPlain(t *testing.T) {
 		EventOutputTextDone,
 		EventContentPartDone,
 		EventOutputItemDone,
-	}
-	if got := eventTypes(events); !equalStrings(got, wantTypes) {
-		t.Fatalf("event type sequence =\n%v\nwant\n%v", got, wantTypes)
-	}
+	})
 
 	if got := acc.FinishReason(); got != FinishStop {
 		t.Errorf("FinishReason() = %q, want %q", got, FinishStop)
@@ -402,6 +551,14 @@ func TestGoldenTextPlain(t *testing.T) {
 	if items[0].Message.Content[0].Annotations == nil {
 		t.Errorf("assembled message content annotations = nil, want a non-nil (possibly empty) slice")
 	}
+
+	// Contract invariants the golden file cannot launder (see that section's
+	// own doc comment above): asserted from events/items directly, so
+	// -update rewriting expected.sse changes nothing about whether these
+	// pass.
+	assertIdentifierPrefixes(t, items)
+	assertAnnotationsPresentOnWire(t, events)
+	assertSequenceStrictlyIncreasing(t, events)
 
 	assertGolden(t, "text_plain", events)
 }

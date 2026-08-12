@@ -1,16 +1,15 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/sseframe"
 )
 
 // Terminating event types. Every stream ends with exactly one of them followed
@@ -122,7 +121,7 @@ func (e *Emitter) EmitRaw(eventType string, seq int64, payload []byte) error {
 		seq = e.lastSeq + 1
 	}
 
-	frame, err := buildFrame(eventType, seq, payload)
+	frame, err := sseframe.Build(eventType, seq, payload)
 	if err != nil {
 		return err
 	}
@@ -219,40 +218,6 @@ func (e *Emitter) flush() error {
 		return err
 	}
 	return nil
-}
-
-// buildFrame splices type and sequence_number into the payload object instead
-// of decoding it, which keeps key order stable and costs one copy.
-func buildFrame(eventType string, seq int64, payload []byte) ([]byte, error) {
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, payload); err != nil {
-		return nil, fmt.Errorf("sse: payload for %s is not valid json: %w", eventType, err)
-	}
-	body := compact.Bytes()
-	if len(body) < 2 || body[0] != '{' || body[len(body)-1] != '}' {
-		return nil, fmt.Errorf("sse: payload for %s must be a json object", eventType)
-	}
-
-	typeJSON, err := json.Marshal(eventType)
-	if err != nil {
-		return nil, err
-	}
-
-	var frame bytes.Buffer
-	frame.Grow(len(body) + len(eventType) + 64)
-	frame.WriteString("event: ")
-	frame.WriteString(eventType)
-	frame.WriteString("\ndata: ")
-	frame.WriteString(`{"type":`)
-	frame.Write(typeJSON)
-	frame.WriteString(`,"sequence_number":`)
-	frame.WriteString(strconv.FormatInt(seq, 10))
-	if len(body) > 2 {
-		frame.WriteByte(',')
-		frame.Write(body[1 : len(body)-1])
-	}
-	frame.WriteString("}\n\n")
-	return frame.Bytes(), nil
 }
 
 func terminationReason(eventType string) string {
