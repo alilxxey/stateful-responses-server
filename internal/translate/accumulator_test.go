@@ -83,6 +83,41 @@ func usageOnlyChunk(prompt, completion, total int) *ChatChunk {
 	return &ChatChunk{Usage: &ChatUsage{PromptTokens: prompt, CompletionTokens: completion, TotalTokens: total}}
 }
 
+// toolCallChunk builds the first fragment of a tool call at stream index
+// index: an id, a name and (possibly empty) arguments, exactly the shape a
+// real acceptance upstream sends its opening fragment in.
+func toolCallChunk(index int, id, name, args string) *ChatChunk {
+	return deltaChunk(ChatDelta{ToolCalls: []ChatToolCall{{
+		Index:    &index,
+		ID:       id,
+		Type:     chatToolCallTypeFunction,
+		Function: ChatToolFunction{Name: name, Arguments: args},
+	}}})
+}
+
+// toolArgsChunk builds a CONTINUATION fragment for stream index index: pure
+// arguments, no id or name, the shape every fragment after a call's first
+// one takes.
+func toolArgsChunk(index int, args string) *ChatChunk {
+	return deltaChunk(ChatDelta{ToolCalls: []ChatToolCall{{
+		Index:    &index,
+		Function: ChatToolFunction{Arguments: args},
+	}}})
+}
+
+// multiChoiceChunk builds one chunk carrying len(contents) choices, each a
+// plain content-only delta at its own Index — the shape an upstream request
+// with n > 1 would send, which TestMultipleChoicesInOneChunk... pins as a
+// declared, out-of-scope limitation (see the doc comment's MULTIPLE CHOICES
+// IN ONE CHUNK section).
+func multiChoiceChunk(contents ...string) *ChatChunk {
+	choices := make([]ChatChoice, len(contents))
+	for i, c := range contents {
+		choices[i] = ChatChoice{Index: i, Delta: &ChatDelta{Content: c}}
+	}
+	return &ChatChunk{Choices: choices}
+}
+
 // wantEvent pairs an expected event type with the exact expected JSON body
 // of its payload, so assertEvents checks both ordering and the WHOLE
 // payload, not just that a type occurred or that a few of its fields match.
@@ -1130,6 +1165,12 @@ func TestIDPrefixesMatchIDsPackage(t *testing.T) {
 	if messageItemPrefix != ids.PrefixMessage {
 		t.Errorf("messageItemPrefix = %q, ids.PrefixMessage = %q, want equal", messageItemPrefix, ids.PrefixMessage)
 	}
+	if functionCallItemPrefix != ids.PrefixFunctionCall {
+		t.Errorf("functionCallItemPrefix = %q, ids.PrefixFunctionCall = %q, want equal", functionCallItemPrefix, ids.PrefixFunctionCall)
+	}
+	if toolCallIDPrefix != ids.PrefixToolCall {
+		t.Errorf("toolCallIDPrefix = %q, ids.PrefixToolCall = %q, want equal", toolCallIDPrefix, ids.PrefixToolCall)
+	}
 }
 
 // --- unexported constructors named explicitly in the brief's interface list ---
@@ -1222,5 +1263,614 @@ func TestUsageSurvivesATrailingChunkWithNoUsage(t *testing.T) {
 	got := a.Usage()
 	if got == nil || *got != *want {
 		t.Errorf("Usage() after a trailing no-usage chunk = %+v, want unchanged %+v", got, want)
+	}
+}
+
+// --- Task 16: tool calls ---
+
+// TestToolCallOpensEmitsAddedThenArgumentDeltasNoContentPart is required
+// scenario 1: a function call emits output_item.added then argument
+// deltas with NO content-part layer, and Close concatenates the streamed
+// fragments into the complete arguments string.
+func TestToolCallOpensEmitsAddedThenArgumentDeltasNoContentPart(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	events, err := a.Ingest(toolCallChunk(0, "call_abc", "get_weather", `{"x"`))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	id := "fc_00000000000000000000000001"
+	assertEvents(t, events, []wantEvent{
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"function_call","id":"` + id + `","call_id":"call_abc","name":"get_weather","arguments":"","status":"in_progress"}}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id + `","output_index":0,"delta":"{\"x\""}`},
+	})
+
+	events2, err := a.Ingest(toolArgsChunk(0, ":1"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	assertEvents(t, events2, []wantEvent{
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id + `","output_index":0,"delta":":1"}`},
+	})
+
+	events3, err := a.Ingest(toolArgsChunk(0, "}"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	assertEvents(t, events3, []wantEvent{
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id + `","output_index":0,"delta":"}"}`},
+	})
+
+	closeEvents, err := a.Close()
+	if err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+	assertEvents(t, closeEvents, []wantEvent{
+		{EventFunctionCallArgumentsDone, `{"item_id":"` + id + `","output_index":0,"arguments":"{\"x\":1}"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"function_call","id":"` + id + `","call_id":"call_abc","name":"get_weather","arguments":"{\"x\":1}","status":"completed"}}`},
+	})
+
+	// No content_part event of any kind appears anywhere in this call's
+	// whole lifecycle: a function call has no content-part layer at all.
+	for _, batch := range [][]Event{events, events2, events3, closeEvents} {
+		for _, e := range batch {
+			if e.Type == EventContentPartAdded || e.Type == EventContentPartDone {
+				t.Fatalf("unexpected %q event on a function_call item", e.Type)
+			}
+		}
+	}
+
+	items := a.Items()
+	if len(items) != 1 || items[0].FunctionCall == nil || items[0].FunctionCall.Arguments != `{"x":1}` {
+		t.Errorf("Items() = %+v, want one function_call with arguments %q", items, `{"x":1}`)
+	}
+}
+
+// TestToolCallSecondIndexClosesFirstAndOpensNext is required scenario 2.
+func TestToolCallSecondIndexClosesFirstAndOpensNext(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	events1, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "{}"))
+	if err != nil {
+		t.Fatalf("Ingest (first call): unexpected error: %v", err)
+	}
+	id0 := "fc_00000000000000000000000001"
+	assertEvents(t, events1, []wantEvent{
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"function_call","id":"` + id0 + `","call_id":"call_1","name":"foo","arguments":"","status":"in_progress"}}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id0 + `","output_index":0,"delta":"{}"}`},
+	})
+
+	events2, err := a.Ingest(toolCallChunk(1, "call_2", "bar", ""))
+	if err != nil {
+		t.Fatalf("Ingest (second call): unexpected error: %v", err)
+	}
+	id1 := "fc_00000000000000000000000002"
+	assertEvents(t, events2, []wantEvent{
+		{EventFunctionCallArgumentsDone, `{"item_id":"` + id0 + `","output_index":0,"arguments":"{}"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"function_call","id":"` + id0 + `","call_id":"call_1","name":"foo","arguments":"{}","status":"completed"}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"function_call","id":"` + id1 + `","call_id":"call_2","name":"bar","arguments":"","status":"in_progress"}}`},
+	})
+
+	items := a.Items()
+	if len(items) != 2 {
+		t.Fatalf("len(Items()) = %d, want 2", len(items))
+	}
+	if items[0].FunctionCall.Status != ItemStatusCompleted || items[0].FunctionCall.Arguments != "{}" {
+		t.Errorf("item 0 = %+v, want completed with arguments %q", items[0].FunctionCall, "{}")
+	}
+	if items[1].FunctionCall.Status != ItemStatusInProgress {
+		t.Errorf("item 1 status = %q, want %q", items[1].FunctionCall.Status, ItemStatusInProgress)
+	}
+}
+
+// TestToolDeltaFoldsFragmentForAlreadyClosedCallSilently pins the TOOL
+// CALLS section's second branch: a fragment for an index that already
+// closed is folded into the stored item, but produces no event.
+func TestToolDeltaFoldsFragmentForAlreadyClosedCallSilently(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "")); err != nil {
+		t.Fatalf("Ingest (open call 0): unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(toolCallChunk(1, "call_2", "bar", "")); err != nil {
+		t.Fatalf("Ingest (open call 1, closes call 0): unexpected error: %v", err)
+	}
+
+	events, err := a.Ingest(toolArgsChunk(0, "late"))
+	if err != nil {
+		t.Fatalf("Ingest (late fragment for closed call): unexpected error: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("late fragment for an already-closed call produced %d events, want 0: %v", len(events), eventTypes(events))
+	}
+
+	if _, err := a.Close(); err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+
+	items := a.Items()
+	if len(items) != 2 {
+		t.Fatalf("len(Items()) = %d, want 2", len(items))
+	}
+	if items[0].FunctionCall.Arguments != "late" {
+		t.Errorf("closed call's stored arguments = %q, want %q (the late fragment must still be folded in)", items[0].FunctionCall.Arguments, "late")
+	}
+	if items[0].FunctionCall.Status != ItemStatusCompleted {
+		t.Errorf("closed call's status = %q, want %q (it was already closed when the fragment arrived)", items[0].FunctionCall.Status, ItemStatusCompleted)
+	}
+}
+
+// TestToolDeltaMintsCallIDWhenMissing pins the "mints call_ for a missing
+// call id" contract rule.
+func TestToolDeltaMintsCallIDWhenMissing(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(toolCallChunk(0, "", "foo", "")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	items := a.Items()
+	if len(items) != 1 {
+		t.Fatalf("len(Items()) = %d, want 1", len(items))
+	}
+	call := items[0].FunctionCall
+	wantCallID := "call_00000000000000000000000001"
+	wantID := "fc_00000000000000000000000002"
+	if call.CallID != wantCallID {
+		t.Errorf("CallID = %q, want %q (minted since the upstream sent none)", call.CallID, wantCallID)
+	}
+	if call.ID != wantID {
+		t.Errorf("ID = %q, want %q", call.ID, wantID)
+	}
+}
+
+// TestToolDeltaClosesOpenReasoningBeforeOpeningCall proves the kind
+// transition into a tool call goes through the same closeOpenExcept choke
+// point every other transition uses.
+func TestToolDeltaClosesOpenReasoningBeforeOpeningCall(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(reasoningFieldChunk("thinking")); err != nil {
+		t.Fatalf("Ingest (reasoning): unexpected error: %v", err)
+	}
+
+	events, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "arg"))
+	if err != nil {
+		t.Fatalf("Ingest (tool call): unexpected error: %v", err)
+	}
+
+	rID := "rs_00000000000000000000000001"
+	cID := "fc_00000000000000000000000002"
+	assertEvents(t, events, []wantEvent{
+		{EventReasoningSummaryTextDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"text":"thinking"}`},
+		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"thinking"}}`},
+		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"thinking"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"thinking"}],"content":[{"type":"reasoning_text","text":"thinking"}],"status":"completed"}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"function_call","id":"` + cID + `","call_id":"call_1","name":"foo","arguments":"","status":"in_progress"}}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + cID + `","output_index":1,"delta":"arg"}`},
+	})
+}
+
+// TestToolDeltaClosesOpenMessageBeforeOpeningCall mirrors the above for a
+// message item.
+func TestToolDeltaClosesOpenMessageBeforeOpeningCall(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(contentChunk("answer so far")); err != nil {
+		t.Fatalf("Ingest (message): unexpected error: %v", err)
+	}
+
+	events, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "arg"))
+	if err != nil {
+		t.Fatalf("Ingest (tool call): unexpected error: %v", err)
+	}
+
+	mID := "msg_00000000000000000000000001"
+	cID := "fc_00000000000000000000000002"
+	assertEvents(t, events, []wantEvent{
+		{EventOutputTextDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"text":"answer so far","logprobs":[]}`},
+		{EventContentPartDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"answer so far","annotations":[]}}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer so far","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"function_call","id":"` + cID + `","call_id":"call_1","name":"foo","arguments":"","status":"in_progress"}}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + cID + `","output_index":1,"delta":"arg"}`},
+	})
+}
+
+// TestFunctionCallItemShape mirrors TestNewReasoningItemShape/
+// TestNewMessageItemShape for the third constructor named in the brief's
+// interface list.
+func TestFunctionCallItemShape(t *testing.T) {
+	item := functionCallItem("fc_x", "call_x", "get_weather")
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"type":"function_call","id":"fc_x","call_id":"call_x","name":"get_weather","arguments":"","status":"in_progress"}`
+	if string(got) != want {
+		t.Errorf("functionCallItem(...) =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestToolCallArgumentAccumulationIdenticalWholeVsMiddleVsByteByByte is the
+// chunking-granularity check for argument concatenation: whole, byte-by-
+// byte, and a middle granularity that cuts INSIDE the JSON string value
+// rather than at a natural boundary.
+func TestToolCallArgumentAccumulationIdenticalWholeVsMiddleVsByteByByte(t *testing.T) {
+	full := `{"city":"Paris"}`
+
+	whole, _ := newTestAccumulator("reasoning_content")
+	if _, err := whole.Ingest(toolCallChunk(0, "call_1", "get_weather", "")); err != nil {
+		t.Fatalf("Ingest (whole, open): unexpected error: %v", err)
+	}
+	if _, err := whole.Ingest(toolArgsChunk(0, full)); err != nil {
+		t.Fatalf("Ingest (whole, args): unexpected error: %v", err)
+	}
+	if _, err := whole.Close(); err != nil {
+		t.Fatalf("Close (whole): unexpected error: %v", err)
+	}
+
+	middle, _ := newTestAccumulator("reasoning_content")
+	if _, err := middle.Ingest(toolCallChunk(0, "call_1", "get_weather", "")); err != nil {
+		t.Fatalf("Ingest (middle, open): unexpected error: %v", err)
+	}
+	for _, piece := range []string{`{"city":"Par`, `is"}`} {
+		if _, err := middle.Ingest(toolArgsChunk(0, piece)); err != nil {
+			t.Fatalf("Ingest (middle %q): unexpected error: %v", piece, err)
+		}
+	}
+	if _, err := middle.Close(); err != nil {
+		t.Fatalf("Close (middle): unexpected error: %v", err)
+	}
+
+	byByte, _ := newTestAccumulator("reasoning_content")
+	if _, err := byByte.Ingest(toolCallChunk(0, "call_1", "get_weather", "")); err != nil {
+		t.Fatalf("Ingest (byByte, open): unexpected error: %v", err)
+	}
+	for i := 0; i < len(full); i++ {
+		if _, err := byByte.Ingest(toolArgsChunk(0, string(full[i]))); err != nil {
+			t.Fatalf("Ingest (byByte byte %d): unexpected error: %v", i, err)
+		}
+	}
+	if _, err := byByte.Close(); err != nil {
+		t.Fatalf("Close (byByte): unexpected error: %v", err)
+	}
+
+	want := whole.Items()[0].FunctionCall.Arguments
+	if want != full {
+		t.Fatalf("whole accumulation = %q, want %q", want, full)
+	}
+	for name, acc := range map[string]*Accumulator{"middle": middle, "byByte": byByte} {
+		got := acc.Items()[0].FunctionCall.Arguments
+		if got != want {
+			t.Errorf("%s accumulation = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// --- Task 16: Close discharges the two obligations Task 15 left owed ---
+
+// TestCloseFlushesHeldBackContentBytesEndingMidMarker discharges the
+// "held-back bytes" obligation for content: a stream ending mid-marker
+// must not silently drop the tail the splitter was holding back.
+func TestCloseFlushesHeldBackContentBytesEndingMidMarker(t *testing.T) {
+	a, _ := newTestAccumulator("inline_think")
+
+	if _, err := a.Ingest(contentChunk("hello <th")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	items := a.Items()
+	if len(items) != 1 || items[0].Message.Content[0].Text != "hello " {
+		t.Fatalf("Items() before Close = %+v, want one message %q (the trailing \"<th\" is held back)", items, "hello ")
+	}
+
+	events, err := a.Close()
+	if err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+	mID := "msg_00000000000000000000000001"
+	// encoding/json's default HTML-safe escaping renders "<" as < on
+	// the wire even outside a browser context; the exact-payload comparison
+	// below must expect that escaped form, not the literal byte.
+	assertEvents(t, events, []wantEvent{
+		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"delta":"\u003cth","logprobs":[]}`},
+		{EventOutputTextDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"text":"hello \u003cth","logprobs":[]}`},
+		{EventContentPartDone, `{"item_id":"` + mID + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"hello \u003cth","annotations":[]}}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello \u003cth","annotations":[]}]}}`},
+	})
+
+	items = a.Items()
+	if items[0].Message.Content[0].Text != "hello <th" {
+		t.Errorf("final text = %q, want %q (the held-back tail must survive Close via Flush)", items[0].Message.Content[0].Text, "hello <th")
+	}
+	if items[0].Message.Status != ItemStatusCompleted {
+		t.Errorf("status = %q, want %q", items[0].Message.Status, ItemStatusCompleted)
+	}
+}
+
+// TestCloseFlushesHeldBackReasoningBytesInsideUnclosedBlock discharges the
+// same obligation for the inside-a-block case: truncated thinking that
+// never received its closing marker.
+func TestCloseFlushesHeldBackReasoningBytesInsideUnclosedBlock(t *testing.T) {
+	a, _ := newTestAccumulator("inline_think")
+
+	if _, err := a.Ingest(contentChunk("<think>foo</th")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	items := a.Items()
+	if len(items) != 1 || items[0].Reasoning.Content[0].Text != "foo" {
+		t.Fatalf("Items() before Close = %+v, want one reasoning item %q (the trailing \"</th\" is held back)", items, "foo")
+	}
+
+	events, err := a.Close()
+	if err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+	rID := "rs_00000000000000000000000001"
+	assertEvents(t, events, []wantEvent{
+		{EventReasoningSummaryTextDelta, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"delta":"\u003c/th"}`},
+		{EventReasoningTextDelta, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"delta":"\u003c/th"}`},
+		{EventReasoningSummaryTextDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"text":"foo\u003c/th"}`},
+		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"foo\u003c/th"}}`},
+		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"foo\u003c/th"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"foo\u003c/th"}],"content":[{"type":"reasoning_text","text":"foo\u003c/th"}],"status":"completed"}}`},
+	})
+}
+
+// TestCloseWithFinishLengthMarksOpenReasoningIncomplete discharges the
+// second obligation for reasoning: a stream ending because the output cap
+// was hit closes the still-open item ItemStatusIncomplete, never
+// ItemStatusCompleted.
+func TestCloseWithFinishLengthMarksOpenReasoningIncomplete(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(reasoningFieldChunk("Just thinking, cap hit.")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(finishChunk(FinishLength)); err != nil {
+		t.Fatalf("Ingest (finish): unexpected error: %v", err)
+	}
+
+	events, err := a.Close()
+	if err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+	if len(events) == 0 {
+		t.Fatalf("Close produced no events, want the still-open reasoning item to close")
+	}
+	done := events[len(events)-1]
+	if done.Type != EventOutputItemDone {
+		t.Fatalf("last event = %q, want %q", done.Type, EventOutputItemDone)
+	}
+	item := done.Payload.(OutputItemPayload).Item
+	if item.Reasoning == nil || item.Reasoning.Status != ItemStatusIncomplete {
+		t.Errorf("closed reasoning item = %+v, want status %q", item.Reasoning, ItemStatusIncomplete)
+	}
+
+	items := a.Items()
+	if items[0].Reasoning.Status != ItemStatusIncomplete {
+		t.Errorf("Items()[0].Reasoning.Status = %q, want %q", items[0].Reasoning.Status, ItemStatusIncomplete)
+	}
+}
+
+// TestCloseWithFinishLengthMarksOpenMessageIncomplete mirrors the above for
+// a message item.
+func TestCloseWithFinishLengthMarksOpenMessageIncomplete(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(contentChunk("truncated mid")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(finishChunk(FinishLength)); err != nil {
+		t.Fatalf("Ingest (finish): unexpected error: %v", err)
+	}
+
+	if _, err := a.Close(); err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+
+	items := a.Items()
+	if items[0].Message.Status != ItemStatusIncomplete {
+		t.Errorf("status = %q, want %q", items[0].Message.Status, ItemStatusIncomplete)
+	}
+}
+
+// TestCloseWithFinishLengthMarksOpenCallIncomplete mirrors the above for a
+// tool call item, including that the (truncated, possibly invalid-JSON)
+// arguments string accumulated so far is preserved exactly as-is.
+func TestCloseWithFinishLengthMarksOpenCallIncomplete(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(toolCallChunk(0, "call_1", "foo", `{"x":`)); err != nil {
+		t.Fatalf("Ingest (tool call): unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(finishChunk(FinishLength)); err != nil {
+		t.Fatalf("Ingest (finish): unexpected error: %v", err)
+	}
+
+	if _, err := a.Close(); err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+
+	items := a.Items()
+	if len(items) != 1 || items[0].FunctionCall == nil {
+		t.Fatalf("Items() = %+v, want one function_call item", items)
+	}
+	if items[0].FunctionCall.Status != ItemStatusIncomplete {
+		t.Errorf("status = %q, want %q (output cap hit mid-arguments)", items[0].FunctionCall.Status, ItemStatusIncomplete)
+	}
+	if items[0].FunctionCall.Arguments != `{"x":` {
+		t.Errorf("arguments = %q, want the truncated string preserved as-is", items[0].FunctionCall.Arguments)
+	}
+}
+
+// TestCloseWithNormalFinishReasonsCloseCompleted proves every finish reason
+// OTHER than length closes a still-open item ItemStatusCompleted, including
+// the "no finish reason ever arrived" case (a stream that simply
+// disconnects).
+func TestCloseWithNormalFinishReasonsCloseCompleted(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string // "" means: never send a finish_reason chunk at all
+	}{
+		{"stop", FinishStop},
+		{"tool_calls", FinishToolCalls},
+		{"content_filter", FinishContentFilter},
+		{"none_sent", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := newTestAccumulator("reasoning_content")
+			if _, err := a.Ingest(reasoningFieldChunk("thinking")); err != nil {
+				t.Fatalf("Ingest: unexpected error: %v", err)
+			}
+			if tc.reason != "" {
+				if _, err := a.Ingest(finishChunk(tc.reason)); err != nil {
+					t.Fatalf("Ingest (finish): unexpected error: %v", err)
+				}
+			}
+			if _, err := a.Close(); err != nil {
+				t.Fatalf("Close: unexpected error: %v", err)
+			}
+			items := a.Items()
+			if items[0].Reasoning.Status != ItemStatusCompleted {
+				t.Errorf("status = %q, want %q (finish reason %q)", items[0].Reasoning.Status, ItemStatusCompleted, tc.reason)
+			}
+		})
+	}
+}
+
+// TestCloseOnIdleAccumulatorProducesNothing guards the base case: Close on
+// an Accumulator that never ingested anything must not panic and must
+// produce nothing.
+func TestCloseOnIdleAccumulatorProducesNothing(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+	events, err := a.Close()
+	if err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("Close on an idle accumulator produced %d events, want 0: %v", len(events), eventTypes(events))
+	}
+	if len(a.Items()) != 0 {
+		t.Errorf("Items() after Close on an idle accumulator = %d, want 0", len(a.Items()))
+	}
+}
+
+// TestCloseIsIdempotent is required scenario 3.
+func TestCloseIsIdempotent(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+	if _, err := a.Ingest(contentChunk("hello")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	first, err := a.Close()
+	if err != nil {
+		t.Fatalf("Close (first): unexpected error: %v", err)
+	}
+	if len(first) == 0 {
+		t.Fatalf("Close (first) produced no events, want the open message to close")
+	}
+	itemsAfterFirst := a.Items()
+
+	second, err := a.Close()
+	if err != nil {
+		t.Fatalf("Close (second): unexpected error: %v", err)
+	}
+	if len(second) != 0 {
+		t.Fatalf("Close (second) produced %d events, want 0 (idempotent): %v", len(second), eventTypes(second))
+	}
+
+	itemsAfterSecond := a.Items()
+	itemsJSON1, _ := json.Marshal(itemsAfterFirst)
+	itemsJSON2, _ := json.Marshal(itemsAfterSecond)
+	if string(itemsJSON1) != string(itemsJSON2) {
+		t.Errorf("Items() changed across the idempotent second Close:\n%s\nvs\n%s", itemsJSON1, itemsJSON2)
+	}
+}
+
+// --- Task 16: AssistantMessages ---
+
+// TestAssistantMessagesRendersReasoningAndToolCall is required scenario 4.
+func TestAssistantMessagesRendersReasoningAndToolCall(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(reasoningFieldChunk("Because X.")); err != nil {
+		t.Fatalf("Ingest (reasoning): unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(toolCallChunk(0, "call_1", "get_weather", `{"city":"Paris"}`)); err != nil {
+		t.Fatalf("Ingest (tool call): unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(finishChunk(FinishToolCalls)); err != nil {
+		t.Fatalf("Ingest (finish): unexpected error: %v", err)
+	}
+	if _, err := a.Close(); err != nil {
+		t.Fatalf("Close: unexpected error: %v", err)
+	}
+
+	msgs, err := a.AssistantMessages(RenderOptions{})
+	if err != nil {
+		t.Fatalf("AssistantMessages: unexpected error: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("len(msgs) = %d, want 1", len(msgs))
+	}
+
+	got, err := json.Marshal(msgs[0])
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"role":"assistant","reasoning_content":"Because X.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}`
+	if string(got) != want {
+		t.Errorf("assistant message =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestAssistantMessagesErrorsBeforeClose pins the precondition: rendering
+// this turn's own output before the turn has actually finished would
+// silently include a partway-accumulated item.
+func TestAssistantMessagesErrorsBeforeClose(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+	if _, err := a.Ingest(contentChunk("still streaming")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	msgs, err := a.AssistantMessages(RenderOptions{})
+	if err == nil {
+		t.Fatalf("AssistantMessages before Close = %+v, nil error; want an error", msgs)
+	}
+	if msgs != nil {
+		t.Errorf("AssistantMessages before Close returned %d messages, want nil", len(msgs))
+	}
+}
+
+// --- Task 16: multiple choices — declared, not fixed (see the doc
+// comment's MULTIPLE CHOICES IN ONE CHUNK section) ---
+
+// TestMultipleChoicesInOneChunkShareOneItemDeclaredLimitation pins the
+// current, deliberately-declared-as-a-default merge behaviour so a future
+// change cannot silently alter it without the doc comment's own
+// declaration being revisited alongside it.
+func TestMultipleChoicesInOneChunkShareOneItemDeclaredLimitation(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	events, err := a.Ingest(multiChoiceChunk("Hello ", "World"))
+	if err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	id := "msg_00000000000000000000000001"
+	assertEvents(t, events, []wantEvent{
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + id + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventContentPartAdded, `{"item_id":"` + id + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
+		{EventOutputTextDelta, `{"item_id":"` + id + `","output_index":0,"content_index":0,"delta":"Hello ","logprobs":[]}`},
+		{EventOutputTextDelta, `{"item_id":"` + id + `","output_index":0,"content_index":0,"delta":"World","logprobs":[]}`},
+	})
+
+	items := a.Items()
+	if len(items) != 1 {
+		t.Fatalf("len(Items()) = %d, want 1 (both choices merged into the one shared item)", len(items))
+	}
+	if items[0].Message.Content[0].Text != "Hello World" {
+		t.Errorf("merged text = %q, want %q", items[0].Message.Content[0].Text, "Hello World")
 	}
 }

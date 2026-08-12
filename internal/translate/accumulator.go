@@ -2,6 +2,7 @@ package translate
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -15,17 +16,25 @@ import (
 // forbids an import's name from colliding with a package-block identifier
 // even across files.
 
-// reasoningItemPrefix and messageItemPrefix name the id prefixes this file
-// mints under. They are copied literals, not an import of internal/ids: this
-// package stays a leaf with no sibling internal-package dependency beyond
-// internal/reasoning (see AccumulatorOptions.MintID), and the copy is pinned
-// against internal/ids's own constants by a test in accumulator_test.go
-// rather than by sharing a symbol, the same technique
+// reasoningItemPrefix, messageItemPrefix, functionCallItemPrefix and
+// toolCallIDPrefix name the id prefixes this file mints under. They are
+// copied literals, not an import of internal/ids: this package stays a leaf
+// with no sibling internal-package dependency beyond internal/reasoning
+// (see AccumulatorOptions.MintID), and the copies are pinned against
+// internal/ids's own constants by a test in accumulator_test.go rather than
+// by sharing a symbol, the same technique
 // internal/upstream/reasoning_test.go already uses to keep two constant sets
 // in step across a package boundary this one must not cross.
+// functionCallItemPrefix names the function_call ITEM's own id (fc_, the id
+// a client addresses the item by); toolCallIDPrefix names the CALL id
+// minted only when the upstream sends none of its own (call_, the id the
+// model uses to correlate a result) — see the doc comment's TOOL CALLS
+// section for why these are two different ids and both matter.
 const (
-	reasoningItemPrefix = "rs_"
-	messageItemPrefix   = "msg_"
+	reasoningItemPrefix    = "rs_"
+	messageItemPrefix      = "msg_"
+	functionCallItemPrefix = "fc_"
+	toolCallIDPrefix       = "call_"
 )
 
 // AccumulatorOptions configures one stream's Accumulator.
@@ -61,12 +70,11 @@ const (
 	openNone openKind = iota
 	openReasoning
 	openMessage
-	// openCall marks an open tool call item. Nothing in this file ever sets
-	// a.open to openCall: opening one is Task 16's job. The value exists
-	// now, and closeOpenExcept already switches on it, so that closing one
-	// is wired through the SAME single choke point every other transition
-	// uses rather than a second, independently-invented call site once tool
-	// calls exist. See closeOpenExcept.
+	// openCall marks an open tool call item: a.call (see the Accumulator
+	// struct) is its live state, mirroring a.reasoning/a.message exactly.
+	// toolDelta is the only thing that ever sets a.open to openCall;
+	// closeOpenExcept, closeCall and Close are the only things that ever
+	// clear it back. See the doc comment's TOOL CALLS section.
 	openCall
 )
 
@@ -94,19 +102,32 @@ type messageState struct {
 	refusal     strings.Builder
 }
 
+// callState is the live accumulation for one tool call item — open right
+// now, or already closed. Every stream index this Accumulator has ever seen
+// keeps its entry here for the Accumulator's whole life, not just while
+// open: toolDelta's already-closed fold path (see the doc comment's TOOL
+// CALLS section) needs to find the SAME stored item again for a late
+// fragment, never a fresh one and never a dropped one, so the entry outlives
+// the close that set done.
+type callState struct {
+	outputIndex int
+	index       int
+	item        *FunctionCallItem
+	done        bool
+}
+
 // Accumulator turns a stream of upstream chat.completions chunks into the
-// ordered Responses output-item events for one response: this half handles
-// reasoning and visible text; a paired, later addition handles tool calls
-// and the final close-out when the stream ends (see closeOpenExcept's
-// openCall case and closeCall).
+// ordered Responses output-item events for one response: reasoning and
+// visible text, tool calls, and the final close-out when the stream ends
+// (see closeOpenExcept's openCall case, closeCall and Close).
 //
 // # States
 //
 // At any moment exactly one of four things is true: no output item is open,
-// a reasoning item is open, a message item is open, or (once the paired
-// addition lands) a tool call item is open. This is a.open, one field, not
-// three independent booleans, specifically so "reasoning and message both
-// open at once" is not a representable state to accidentally reach.
+// a reasoning item is open, a message item is open, or a tool call item is
+// open. This is a.open, one field, not three independent booleans,
+// specifically so "reasoning and message both open at once" is not a
+// representable state to accidentally reach.
 //
 // items holds every item this Accumulator has ever opened, appended exactly
 // once each, at open time, in the order opened. Output index equals
@@ -135,7 +156,12 @@ type messageState struct {
 // a trailing usage-only chunk with no choices at all is exactly as well
 // formed as one with both, and a trailing chunk that carries NEITHER usage
 // nor choices must leave a prior real Usage() untouched, never reset it to
-// nothing.
+// nothing. Finally, still within the same choice, every entry of
+// delta.tool_calls (if any) is routed through toolDelta in array order —
+// see the TOOL CALLS section below for its own, separately argued contract:
+// a tool call fragment never touches the reasoningsplit.Splitter at all, so
+// nothing about its routing depends on what content/reasoning routing just
+// did in the same choice.
 //
 // reasoningDelta(text), text always non-empty, closes whatever is open that
 // is not already a reasoning item (closeOpenExcept), then, only if nothing
@@ -236,6 +262,81 @@ type messageState struct {
 // own explicit call into whatever ensures a message is open, not a reuse of
 // textDelta's existing contract as-is.
 //
+// # TOOL CALLS
+//
+// A function_call item has no content-part layer at all: its id is
+// announced once, by output_item.added, and every argument fragment after
+// that attaches straight to the item by id and output index
+// (FunctionCallArgumentsDeltaPayload), with no analogue of
+// content_part.added/done in between — real acceptance upstreams shape the
+// wire this way themselves, so matching it exactly is what a client already
+// expects rather than an extra layer this file would have to invent and
+// then justify.
+//
+// toolDelta routes ONE entry of one chunk's delta.tool_calls array, keyed
+// by that entry's own Index (defaulting to 0 when the upstream omits it,
+// the ordinary shape for an upstream that only ever streams one call at a
+// time). Three cases, each argued on its own, none borrowing a neighbour's
+// reasoning:
+//
+//   - The fragment's index is the CURRENTLY OPEN call's own index: this is
+//     its continuation. Its Arguments fragment is appended to the item's
+//     stored Arguments string and echoed as one
+//     function_call_arguments.delta event (skipped when the fragment's own
+//     Arguments is empty, the same no-event-for-nothing shape textDelta's
+//     own empty-content guard already uses); nothing opens or closes. This
+//     is the common case for every fragment after a call's first: an
+//     upstream streams one call's arguments across many small chunks, the
+//     same shape a message's text arrives in.
+//   - The fragment's index belongs to a call that has ALREADY closed (see
+//     closeCall): its Arguments fragment is still appended to that SAME
+//     stored item's Arguments string, but emits nothing. This is a
+//     deliberate, argued choice, not a silent drop: closeCall already sent
+//     that item's function_call_arguments.done carrying everything
+//     accumulated up to that point, telling the client the argument string
+//     is final; emitting a further delta for an item the client was just
+//     told is done has no event family to carry it under and nothing left
+//     to correct on the wire. Folding the fragment into the stored copy
+//     anyway, rather than discarding it outright, is what keeps Items() and
+//     AssistantMessages's replay of the full turn complete even though the
+//     LIVE stream under-reported this one fragment — the stored record and
+//     the wire are allowed to diverge here, but only in the direction of
+//     the stored record knowing MORE, never less.
+//   - Anything else — a brand new index never seen before, or an index that
+//     belongs to a DIFFERENT call that is still open right now — must close
+//     whatever is open first, then open fresh. The two cases folded into
+//     this one branch share a single argument: this file only ever tracks
+//     ONE call open at a time (a.call, mirroring a.reasoning/a.message
+//     exactly), so the only signal it ever gets that a call is finished is
+//     a DIFFERENT index arriving — there is no dedicated "this call is
+//     done" delta of its own — and that signal is unconditional: whatever
+//     was open before, of any kind (a different call, a reasoning item, a
+//     message, or nothing), closes right here. This is why this branch
+//     calls closeOpenExcept with openNone rather than openCall: openCall as
+//     the keep argument would, correctly by that helper's own contract,
+//     leave a DIFFERENT already-open call alone since both share the
+//     openCall KIND — but a same-kind, different-INSTANCE transition is
+//     exactly what a new tool index is, unlike reasoning or a message,
+//     which have real same-item continuation semantics within one open
+//     cycle. A freshly opened call mints fc_ for the item's own id always,
+//     and call_ for the call id only when this fragment carried none of its
+//     own: CONTRACT distinguishes the id a client addresses the item by
+//     from the id the model uses to correlate its own result, and a client
+//     needs both to exist even when an upstream fragment under-reports one
+//     of them.
+//
+// This file never tracks more than one call open at once: a second index
+// arriving always closes the first, per the branch above, rather than
+// opening a second SIMULTANEOUSLY open call alongside it. This is a real
+// limitation on genuinely parallel, interleaved tool-call streaming (several
+// calls each accumulating arguments at once, none finishing before another
+// starts), stated here rather than left to be discovered as a surprise: it
+// is not implemented because nothing this service's own request surface
+// exercises it (ChatRequest, in types_chat.go, names no field for it), not
+// because it was judged impossible or unimportant in general. See MULTIPLE
+// CHOICES IN ONE CHUNK below for the analogous, equally out-of-scope gap on
+// the reasoning/content side.
+//
 // # EMPTY DELTAS AND CHUNKS THAT FIT NO RULE
 //
 // A chunk with no choices contributes nothing but its own Usage, if any: no
@@ -273,9 +374,9 @@ type messageState struct {
 // treats an empty content as a complete no-op, checked before any
 // close/open decision (see textDelta and REFUSAL): this is what keeps an
 // empty call from ever padding a turn with a synthetic item, regardless of
-// what calls it or when. A Delta carrying ToolCalls is not inspected at all
-// by this half: routing those belongs to the paired addition that also
-// supplies closeCall.
+// what calls it or when. A choice's delta.tool_calls, when present, is
+// routed through toolDelta once per entry — see the TOOL CALLS section for
+// its own contract, including its own empty-fragment no-op shape.
 //
 // # ROUTING ORDER
 //
@@ -365,6 +466,27 @@ type messageState struct {
 // exercise a chunking that deliberately cuts inside spans, not just at
 // marker or byte boundaries, for exactly this reason.
 //
+// # MULTIPLE CHOICES IN ONE CHUNK
+//
+// Ingest's own "for each choice, in order" loop shares ONE splitter, ONE
+// a.open, ONE a.reasoning/a.message/a.call and ONE a.calls map across every
+// choice in chunk.Choices, with no per-choice partition of any of them.
+// When a chunk carries more than one choice — a client that set the
+// upstream request's own n above 1 — every choice's content, reasoning and
+// tool-call fragments are routed through that ONE shared state as if they
+// all belonged to a single ongoing turn, so two choices arriving in the
+// same chunk merge into ONE item rather than each growing its own. This is
+// stated here rather than left silent because it is the one branch of this
+// file's whole design that has never been given a positive argument one way
+// or the other: it is not claimed correct, and it is not fixed, because
+// ChatRequest (types_chat.go) names no field for n at all, so every upstream
+// this service actually talks to defaults it to 1 — no chunk this file has
+// ever really processed carries more than one choice. Should a future
+// change to this service's own request start setting n above 1, this
+// sharing becomes live and wrong, and would need per-choice state (keyed by
+// ChatChoice.Index, the same field toolDelta already keys tool calls by, or
+// by each choice's own position) before that change could ship.
+//
 // # Ordering and indices this file guarantees
 //
 // Every event this file returns from one Ingest call is already in the
@@ -389,53 +511,61 @@ type messageState struct {
 // never pad it with a synthetic empty message item to make it look like a
 // turn that also answered.
 //
-// # CLOSING THE STREAM — STATUS: NOT IMPLEMENTED IN THIS FILE, OWED BY THE
-// CLOSING PATH THE PAIRED ADDITION SUPPLIES. This is not a future nicety and
-// not optional polish on top of closeCall: closeCall alone, with nothing
-// else added, still leaves both gaps below exactly as described. A change
-// that lands closeCall without also discharging both bullets has not
-// finished this obligation, regardless of what else it does.
+// # CLOSING THE STREAM
 //
-// Ingest never calls splitter.Flush, and nothing in this file closes an
-// item that is still open when the stream truly ends. Both are real,
-// present gaps, verified by running an unclosed stream through this file
-// and observing exactly this: a held-back byte never asked for, an item
-// Items() reports in_progress forever. This section exists so the paired
-// addition cannot land without also closing them:
+// Close discharges both gaps the rest of this file cannot close on its own,
+// since Ingest runs once per chunk and has no way to know a given chunk is
+// the last one:
 //
 //   - Held-back bytes. reasoningsplit.Splitter can hold back up to
 //     len(marker)-1 bytes between calls, waiting to see whether they
-//     complete a marker (see that package's own doc comments). Nothing
-//     drains that buffer except Flush. A stream that ends mid-marker — the
-//     last chunk's tail bytes still sitting in the splitter when the
-//     upstream connection closes — loses those bytes silently today: they
-//     are simply never asked for. Ingest itself cannot fix this: it runs
-//     once per chunk and has no way to know a given chunk is the LAST one,
-//     and calling Flush before that would end the splitter's lifecycle
-//     early and make every subsequent Split call an error (see
-//     reasoningsplit.Splitter's own single-use contract). The paired
-//     addition MUST call splitter.Flush() itself, exactly once, strictly
-//     after the true last chunk, and route its returned Delta through
-//     reasoningDelta/textDelta exactly like any other fragment, including
-//     ROUTING ORDER's rule for when Flush's Delta carries both spans.
-//   - An item left open forever. If the stream ends while a.open is
-//     openReasoning or openMessage (openCall, once it exists), nothing in
-//     THIS file ever closes it: Items() keeps reporting it in_progress
-//     indefinitely, correct for as long as the stream is still live and
-//     wrong the instant it is not. The paired addition must close whatever
-//     is left open when the stream ends, and it can reuse
-//     closeReasoning/closeMessage exactly as they are: both already take an
-//     explicit status argument for this. The status is NOT always
-//     ItemStatusCompleted — the brief's own contract states that a stream
-//     ending because the output cap was hit mid-thought is a normal
-//     outcome, not an error, and ItemStatusIncomplete exists precisely to
-//     represent that. FinishReason() == FinishLength is the signal: when
-//     the recorded finish reason is FinishLength, whatever item is still
-//     open when the stream ends must close with ItemStatusIncomplete, not
-//     ItemStatusCompleted; every other case (FinishStop, FinishToolCalls,
+//     complete a marker (see that package's own doc comments). Close calls
+//     splitter.Flush() exactly once, which both drains that buffer and ends
+//     the splitter's single-use lifecycle (see Splitter's own single-use
+//     contract — this is why nothing else in this file may call Flush).
+//     Flush's own contract guarantees its returned Delta carries AT MOST
+//     ONE of Content/Reasoning, never both (unlike an ordinary Split call,
+//     which TWO MARKERS IN ONE BUFFER above shows routinely yields both) —
+//     inside an unclosed think block the held-back bytes are truncated
+//     thinking and come back as Reasoning, outside one they were never
+//     confirmed to be the start of a tag at all and come back as Content —
+//     so Close routes whichever one is non-empty through
+//     reasoningDelta/textDelta exactly like any other fragment, with no
+//     ROUTING ORDER ambiguity to resolve since only one span can ever be
+//     present.
+//   - An item left open forever. Whatever a.open still is after that flush
+//     — openReasoning, openMessage, openCall, or openNone if the turn's own
+//     last real event already closed everything — closes with a status
+//     that depends on FinishReason(): ItemStatusIncomplete when it is
+//     exactly FinishLength (the model hit its output cap mid-item, a
+//     normal outcome per the brief's own contract, not an error), and
+//     ItemStatusCompleted for every other case (FinishStop, FinishToolCalls,
 //     FinishContentFilter, or the stream simply disconnecting with no
-//     finish reason at all) closes it with ItemStatusCompleted, the same
-//     status every mid-stream transition in this file already uses.
+//     finish reason at all) — the same status every mid-stream transition
+//     in this file already uses. closeReasoning, closeMessage and closeCall
+//     all take status as an explicit parameter for exactly this: every call
+//     site INSIDE this file other than Close's own passes ItemStatusCompleted
+//     unconditionally, since every one of those is a live mid-stream
+//     transition where something else arrived to take over, never the
+//     stream ending — only Close's own call sites use the
+//     FinishReason()-derived value.
+//
+// Close is idempotent: a second call returns (nil, nil) and touches
+// nothing, checked before Flush runs so a caller that reaches this from
+// more than one place on some error paths (see internal/api's streaming
+// handler) is free to call it again without double-closing whatever item
+// was left open or double-flushing the splitter — Splitter.Flush itself has
+// no such guard of its own (a second real call would just return an
+// already-drained empty Delta rather than erroring), so this file's own
+// idempotency check is what actually prevents a second, pointless close
+// attempt from running at all.
+//
+// Close never produces a terminator event (response.completed/.failed/
+// .incomplete): a terminator carries the fully materialised Response
+// object — the request's own echoed parameters, the final id, whatever
+// error or usage accompanies it — none of which this pure, per-item
+// translator has or invents. Assembling and emitting that object is the
+// caller's job, using whatever Close and FinishReason() report.
 type Accumulator struct {
 	opts     AccumulatorOptions
 	splitter *reasoningsplit.Splitter
@@ -448,6 +578,15 @@ type Accumulator struct {
 	open      openKind
 	reasoning *reasoningState
 	message   *messageState
+	call      *callState
+	calls     map[int]*callState
+
+	// closed is true once Close has run. It is what makes Close idempotent
+	// (see the doc comment's CLOSING THE STREAM section) and what
+	// AssistantMessages checks before rendering: see that method's own
+	// comment for why rendering before the turn has actually finished would
+	// silently truncate it.
+	closed bool
 }
 
 // NewAccumulator builds an Accumulator for one stream. Each Accumulator is
@@ -458,6 +597,7 @@ func NewAccumulator(opts AccumulatorOptions) *Accumulator {
 	return &Accumulator{
 		opts:     opts,
 		splitter: reasoningsplit.NewSplitter(opts.ReasoningMode),
+		calls:    make(map[int]*callState),
 	}
 }
 
@@ -526,6 +666,10 @@ func (a *Accumulator) Ingest(chunk *ChatChunk) ([]Event, error) {
 				events = a.textDelta(events, split.Content)
 			}
 		}
+
+		for _, tc := range choice.Delta.ToolCalls {
+			events = a.toolDelta(events, tc)
+		}
 	}
 
 	return events, nil
@@ -560,9 +704,17 @@ func (a *Accumulator) OutputIndex() int { return len(a.items) }
 // one call site per kind, so opening a new kind of item always closes out a
 // different kind that was open through the same choke point rather than a
 // call duplicated (and eventually left to drift) at every place that might
-// need it. Once closeCall exists it must have the same shape as
-// closeReasoning and closeMessage: append its close events to events,
-// return the extended slice, and clear a.open back to openNone.
+// need it. closeCall has the same shape as closeReasoning and closeMessage:
+// append its close events to events, return the extended slice, and clear
+// a.open back to openNone.
+//
+// keep being openNone is a real, used call shape here, not a placeholder:
+// toolDelta passes it when a NEW tool call index must close whatever was
+// open, of ANY kind, INCLUDING a different call — since a different index
+// is a different item, not the same call continuing (unlike a reasoning or
+// message item's own continuation), "close unconditionally" rather than
+// "close unless this exact kind" is the correct request there. See the doc
+// comment's TOOL CALLS section.
 func (a *Accumulator) closeOpenExcept(events []Event, keep openKind) []Event {
 	switch a.open {
 	case openReasoning:
@@ -581,7 +733,7 @@ func (a *Accumulator) closeOpenExcept(events []Event, keep openKind) []Event {
 		}
 	case openCall:
 		if keep != openCall {
-			events = a.closeCall(events)
+			events = a.closeCall(events, ItemStatusCompleted)
 		}
 	}
 	return events
@@ -643,12 +795,11 @@ func (a *Accumulator) openReasoning(events []Event) []Event {
 // closeReasoning finalises and closes the open reasoning item with the
 // given status. Callers must only call this while a.open == openReasoning.
 // status is a parameter, not a hardcoded ItemStatusCompleted, specifically
-// so the paired addition that ends the stream can reuse this exact method
-// to close an item left open when the output cap was hit, passing
-// ItemStatusIncomplete instead — see the doc comment's CLOSING THE STREAM
-// section. Every call site inside THIS file always passes
-// ItemStatusCompleted, since every one of them is a live mid-stream
-// transition, never the stream ending.
+// so Close can reuse this exact method to close an item left open when the
+// output cap was hit, passing ItemStatusIncomplete instead — see the doc
+// comment's CLOSING THE STREAM section. Every call site other than Close's
+// own always passes ItemStatusCompleted, since each of those is a live
+// mid-stream transition, never the stream ending.
 func (a *Accumulator) closeReasoning(events []Event, status string) []Event {
 	st := a.reasoning
 	st.item.Status = status
@@ -800,23 +951,29 @@ func newMessageItem(id string) Item {
 	}
 }
 
-// snapshotItem deep-copies a message or reasoning item for embedding in an
-// event payload or an Items() result. Item.Message and Item.Reasoning are
-// pointers this file keeps mutating in place as more of the stream arrives;
-// an event payload built from a bare reference to one of them would not
-// show the state it was documented to carry at the moment it was built, it
-// would show whatever that pointer happens to hold by the time something
-// finally marshals it — which, for output_item.added specifically, is
-// AFTER this same Ingest call has gone on to write the very fragment that
-// triggered opening the item in the first place. Every real caller of this
-// package marshals events after Ingest returns the whole batch, not
-// mid-call, so that failure mode is not hypothetical: it is what a bare
-// reference would produce on the very first fragment of every stream. A
-// future item kind (function_call, once the paired addition lands) needs
-// its own case here only if it holds a slice field this file mutates in
-// place the same way; today's default branch is exercised only by whatever
-// this file itself never modifies after construction, and is safe as a
-// plain pass-through until that changes.
+// snapshotItem deep-copies a message, reasoning or function-call item for
+// embedding in an event payload or an Items() result. Item.Message,
+// Item.Reasoning and Item.FunctionCall are pointers this file keeps
+// mutating in place as more of the stream arrives; an event payload built
+// from a bare reference to one of them would not show the state it was
+// documented to carry at the moment it was built, it would show whatever
+// that pointer happens to hold by the time something finally marshals it —
+// which, for output_item.added specifically, is AFTER this same Ingest (or
+// toolDelta) call has gone on to write the very fragment that triggered
+// opening the item in the first place. Every real caller of this package
+// marshals events after Ingest returns the whole batch, not mid-call, so
+// that failure mode is not hypothetical: it is what a bare reference would
+// produce on the very first fragment of every stream. FunctionCallItem
+// holds no slice field the way Message.Content/Reasoning.Summary do, but it
+// still needs its own case here rather than the default pass-through: its
+// Arguments and Status fields are reassigned in place by every later
+// toolDelta/closeCall call, on the SAME struct a captured output_item.added
+// snapshot would otherwise still be pointing at — exactly the aliasing bug
+// this function exists to prevent; a slice needing a fresh backing array is
+// one way a field gets mutated in place, not the only one. An item_reference
+// or an unmodelled Unknown item takes the default branch: this file never
+// opens, stores or mutates either kind, so a plain pass-through is safe for
+// them.
 func snapshotItem(it Item) Item {
 	switch {
 	case it.Message != nil:
@@ -828,7 +985,205 @@ func snapshotItem(it Item) Item {
 		r.Summary = append([]SummaryPart(nil), it.Reasoning.Summary...)
 		r.Content = append([]ReasoningText(nil), it.Reasoning.Content...)
 		return Item{Type: it.Type, Reasoning: &r}
+	case it.FunctionCall != nil:
+		f := *it.FunctionCall
+		return Item{Type: it.Type, FunctionCall: &f}
 	default:
 		return it
 	}
+}
+
+// toolDelta routes one entry of one chunk's delta.tool_calls array. See the
+// doc comment's TOOL CALLS section for the full, argued contract; this is
+// the mechanism it describes.
+func (a *Accumulator) toolDelta(events []Event, tc ChatToolCall) []Event {
+	idx := 0
+	if tc.Index != nil {
+		idx = *tc.Index
+	}
+
+	switch {
+	case a.open == openCall && a.call.index == idx:
+		// Falls through to the shared argument-append tail below: this
+		// fragment continues the currently open call.
+	case a.calls[idx] != nil && a.calls[idx].done:
+		a.calls[idx].item.Arguments += tc.Function.Arguments
+		return events
+	default:
+		events = a.closeOpenExcept(events, openNone)
+		events = a.openCall(events, idx, tc)
+	}
+
+	if tc.Function.Arguments == "" {
+		return events
+	}
+	st := a.call
+	st.item.Arguments += tc.Function.Arguments
+	return append(events, Event{Type: EventFunctionCallArgumentsDelta, Payload: FunctionCallArgumentsDeltaPayload{
+		ItemID: st.item.ID, OutputIndex: st.outputIndex, Delta: tc.Function.Arguments,
+	}})
+}
+
+// openCall mints and opens a fresh function_call item at the next output
+// index for tc's own stream index idx, emitting the single
+// output_item.added event a function call's open gets (see the TOOL CALLS
+// section for why there is no second, content-part-layer event to follow
+// it the way openReasoning/openMessage each emit one). Callers must have
+// already closed out whatever else was open (toolDelta's own job, via
+// closeOpenExcept) and must not call this while idx's own call is already
+// open.
+func (a *Accumulator) openCall(events []Event, idx int, tc ChatToolCall) []Event {
+	callID := tc.ID
+	if callID == "" {
+		callID = a.opts.MintID(toolCallIDPrefix)
+	}
+	id := a.opts.MintID(functionCallItemPrefix)
+	outIdx := len(a.items)
+	a.items = append(a.items, functionCallItem(id, callID, tc.Function.Name))
+	a.open = openCall
+
+	st := &callState{outputIndex: outIdx, index: idx, item: a.items[outIdx].FunctionCall}
+	a.call = st
+	a.calls[idx] = st
+
+	return append(events, Event{Type: EventOutputItemAdded, Payload: OutputItemPayload{OutputIndex: outIdx, Item: snapshotItem(a.items[outIdx])}})
+}
+
+// closeCall finalises and closes the open tool call item with the given
+// status, emitting function_call_arguments.done — carrying the complete,
+// concatenated argument string, since CONTRACT is explicit that a client
+// parses arguments from THIS event rather than reassembling deltas itself —
+// then output_item.done. Callers must only call this while a.open ==
+// openCall. status is a parameter for the same reason closeReasoning's and
+// closeMessage's is: see the CLOSING THE STREAM section for the case where
+// it is ItemStatusIncomplete; every call site inside this file other than
+// Close's own always passes ItemStatusCompleted, since each of those is a
+// live transition mid-stream, never the stream ending.
+func (a *Accumulator) closeCall(events []Event, status string) []Event {
+	st := a.call
+	st.item.Status = status
+	st.done = true
+
+	events = append(events,
+		Event{Type: EventFunctionCallArgumentsDone, Payload: FunctionCallArgumentsDonePayload{
+			ItemID: st.item.ID, OutputIndex: st.outputIndex, Arguments: st.item.Arguments,
+		}},
+		Event{Type: EventOutputItemDone, Payload: OutputItemPayload{OutputIndex: st.outputIndex, Item: snapshotItem(a.items[st.outputIndex])}},
+	)
+
+	a.open = openNone
+	a.call = nil
+	return events
+}
+
+// functionCallItem builds the item openCall stores when a stream reports a
+// brand new tool call index: an in-progress function_call item with empty
+// starting Arguments. Unlike newReasoningItem/newMessageItem it has no
+// announcing "part added" event to defer any field to (see the TOOL CALLS
+// section): a function call's argument stream attaches straight to the item
+// from the very first delta, so there is no empty placeholder layer to grow
+// later the way a message's output_text part or a reasoning item's summary
+// part does.
+func functionCallItem(id, callID, name string) Item {
+	return Item{
+		Type: ItemTypeFunctionCall,
+		FunctionCall: &FunctionCallItem{
+			Type:   ItemTypeFunctionCall,
+			ID:     id,
+			CallID: callID,
+			Name:   name,
+			Status: ItemStatusInProgress,
+		},
+	}
+}
+
+// Close ends the stream. See the doc comment's CLOSING THE STREAM section
+// for the full argument; this is its mechanism.
+func (a *Accumulator) Close() ([]Event, error) {
+	if a.closed {
+		return nil, nil
+	}
+	a.closed = true
+
+	flush := a.splitter.Flush()
+	if err := a.splitter.Err(); err != nil {
+		// Unreachable through this file's own public API today: Flush is
+		// the only thing that ever sets the splitter's flushed flag, only
+		// Close ever calls Flush, and the idempotency check above means
+		// Flush can never run twice from here — so nothing can trigger the
+		// sticky error only Split (never called by Close) actually sets.
+		// Checked anyway, for the same reason Ingest checks it after every
+		// Split call: a defensive habit this file applies uniformly rather
+		// than only where it currently happens to be reachable.
+		return nil, err
+	}
+
+	// Flush's own contract (see reasoningsplit.Splitter.Flush) guarantees
+	// its Delta carries AT MOST ONE of Content/Reasoning, unlike an
+	// ordinary Split call: no ROUTING ORDER ambiguity applies here.
+	var events []Event
+	switch {
+	case flush.Reasoning != "":
+		events = a.reasoningDelta(events, flush.Reasoning)
+	case flush.Content != "":
+		events = a.textDelta(events, flush.Content)
+	}
+
+	status := ItemStatusCompleted
+	if a.finishReason == FinishLength {
+		status = ItemStatusIncomplete
+	}
+	switch a.open {
+	case openReasoning:
+		events = a.closeReasoning(events, status)
+	case openMessage:
+		events = a.closeMessage(events, status)
+	case openCall:
+		events = a.closeCall(events, status)
+	}
+
+	return events, nil
+}
+
+// errAccumulatorNotClosed is AssistantMessages's error when the stream has
+// not actually ended yet.
+var errAccumulatorNotClosed = errors.New("translate: accumulator: AssistantMessages called before Close")
+
+// AssistantMessages renders this Accumulator's own output — whatever mix of
+// reasoning, a final answer and tool calls the turn actually produced —
+// into the ChatMessage(s) a follow-up call appends after its stored prefix.
+// It requires Close to have already run: Items() while a.open is still
+// anything other than openNone would include an item whose text or argument
+// string is only PARTWAY accumulated, and rendering that into what becomes
+// permanent history for the next turn would silently truncate what the
+// model actually said or called, with no error anywhere to notice by —
+// exactly the invisible-truncation failure class RenderMessages's own
+// OnUnknown* callbacks exist to rule out everywhere else in this package,
+// extended here to the one input RenderMessages has no way to detect on its
+// own, since a half-finished item looks structurally identical to a
+// finished one to that function.
+//
+// Items() is wrapped as HistoryItem{Origin: 1, Seq: i}: 1 mirrors
+// store.OriginOutput's own value without importing internal/store (this
+// package stays a leaf; see reasoningItemPrefix's own comment for the same
+// technique), since every item this Accumulator ever produces IS this
+// turn's output, never its input. Seq is simply the item's position: the
+// only ordering this Accumulator's own output ever needs, since it has no
+// database row of its own yet to carry a real one. opts.Instructions is
+// always cleared before rendering: this call renders one turn's OUTPUT,
+// never a conversation's leading instructions message, which belongs to a
+// full-history render and would otherwise duplicate onto every later turn.
+func (a *Accumulator) AssistantMessages(opts RenderOptions) ([]ChatMessage, error) {
+	if !a.closed {
+		return nil, errAccumulatorNotClosed
+	}
+
+	items := a.Items()
+	history := make([]HistoryItem, len(items))
+	for i, it := range items {
+		history[i] = HistoryItem{Origin: 1, Seq: int32(i), Item: it}
+	}
+
+	opts.Instructions = nil
+	return RenderMessages(history, opts), nil
 }
