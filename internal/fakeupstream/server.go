@@ -23,14 +23,19 @@ import (
 )
 
 // Timing scripts how a streaming response unfolds in real time, on top of
-// what Chunks already scripts in content: FirstByte delays the first byte
-// of the response by that long, and HoldAfter, once that many Chunks have
-// been written, holds the connection open — neither closing it nor ever
-// sending the "[DONE]" sentinel — until Release is closed, the request's
-// own context ends, or the Server itself is closed. A Step with a nil
-// Timing behaves exactly as if this field did not exist: no delay, no
-// hold, Chunks (capped by TruncateAfter as before) followed by the
-// sentinel.
+// what Chunks already scripts in content, as two independent concerns.
+// FirstByte delays the response's first byte by that long; the stream
+// still completes normally afterward, respecting TruncateAfter and ending
+// with the "[DONE]" sentinel exactly as it would with a nil Timing — a
+// slow-starting backend that otherwise answers cleanly. HoldAfter is the
+// separate, second concern: its zero value, nil, means no hold at all, so
+// a Timing carrying only FirstByte is a pure delay with a real ending. Set
+// to a non-nil value, it names how many of the (possibly TruncateAfter-
+// capped) Chunks to write before holding the connection open instead —
+// neither closing it nor ever sending the sentinel, because that is what a
+// hold is — until Release is closed, the request's own context ends, or
+// the Server itself is closed. A Step with a nil Timing behaves exactly as
+// if this field did not exist.
 //
 // Release is deliberately a channel a test closes, not a duration this
 // package waits out: a hold that ended on its own timer would be exactly
@@ -41,7 +46,7 @@ import (
 // close anything.
 type Timing struct {
 	FirstByte time.Duration
-	HoldAfter int
+	HoldAfter *int
 	Release   <-chan struct{}
 }
 
@@ -140,8 +145,8 @@ func validateStep(model string, index int, step Step) {
 	if step.TruncateAfter < 0 {
 		panic(fmt.Sprintf("fakeupstream: Register(%q): Steps[%d].TruncateAfter is negative (%d)", model, index, step.TruncateAfter))
 	}
-	if step.Timing != nil && step.Timing.HoldAfter < 0 {
-		panic(fmt.Sprintf("fakeupstream: Register(%q): Steps[%d].Timing.HoldAfter is negative (%d)", model, index, step.Timing.HoldAfter))
+	if step.Timing != nil && step.Timing.HoldAfter != nil && *step.Timing.HoldAfter < 0 {
+		panic(fmt.Sprintf("fakeupstream: Register(%q): Steps[%d].Timing.HoldAfter is negative (%d)", model, index, *step.Timing.HoldAfter))
 	}
 }
 
@@ -364,11 +369,29 @@ func notFoundBody(model string) string {
 // backend produces, rather than the whole body appearing at once the
 // moment the handler returns. TruncateAfter, when set, caps how many
 // Chunks are written and suppresses the closing "[DONE]" frame. Timing, if
-// set, delays the first write by FirstByte, then — after HoldAfter of the
-// (possibly TruncateAfter-capped) Chunks have been written — holds the
-// connection open on Release/the request context/the Server's own Close
-// instead of ever reaching the sentinel at all.
+// set, delays the first write by FirstByte; if it also names a HoldAfter,
+// the connection holds open — on Release, the request context, or the
+// Server's own Close — once that many of the (possibly TruncateAfter-
+// capped) Chunks have been written, instead of ever reaching the sentinel.
+// A Timing with no HoldAfter completes exactly like a nil Timing once
+// FirstByte has elapsed: the delay and the hold are independent, and a
+// Step can script the first without the second.
 func (s *Server) writeStream(w http.ResponseWriter, r *http.Request, step Step, status int) {
+	if step.Timing != nil {
+		// A Server that has already been told to Close cannot honor a
+		// delay or a hold: nothing would ever unblock either wait again
+		// once s.closed already fired. Refusing loudly here, before any
+		// byte of the response exists to commit to a status code, is what
+		// keeps that case from looking identical to a genuinely clean,
+		// empty-bodied success.
+		select {
+		case <-s.closed:
+			writeJSONError(w, http.StatusInternalServerError, `{"error":{"message":"this fake Server has been closed; a Timing-scripted delay or hold can no longer be honored","type":"server_error","code":"fakeupstream_closed"}}`)
+			return
+		default:
+		}
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(status)
@@ -385,13 +408,15 @@ func (s *Server) writeStream(w http.ResponseWriter, r *http.Request, step Step, 
 	if step.TruncateAfter > 0 && step.TruncateAfter < n {
 		n = step.TruncateAfter
 	}
-	hold := n
-	if step.Timing != nil {
-		hold = min(step.Timing.HoldAfter, n)
+
+	holds := step.Timing != nil && step.Timing.HoldAfter != nil
+	var hold int
+	if holds {
+		hold = min(*step.Timing.HoldAfter, n)
 	}
 
 	for i := 0; i <= n; i++ {
-		if step.Timing != nil && i == hold {
+		if holds && i == hold {
 			s.hold(r, step.Timing.Release)
 			return
 		}
@@ -408,7 +433,7 @@ func (s *Server) writeStream(w http.ResponseWriter, r *http.Request, step Step, 
 		}
 	}
 
-	if step.Timing == nil && step.TruncateAfter == 0 {
+	if step.TruncateAfter == 0 {
 		io.WriteString(w, "data: [DONE]\n\n")
 		rc.Flush()
 	}

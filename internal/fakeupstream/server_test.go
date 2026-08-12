@@ -1112,6 +1112,12 @@ func TestScenarioChunksDecodeAsTranslateChatChunkWithExpectedShape(t *testing.T)
 	})
 }
 
+// holdAt returns a pointer to n, for building a Timing whose HoldAfter is
+// set: Go has no address-of operator for a literal, and Timing.HoldAfter
+// is a pointer specifically so its zero value, nil, can mean "no hold" —
+// every test in this file that wants an actual hold needs one of these.
+func holdAt(n int) *int { return &n }
+
 // TestServeHTTPTimingHoldsUntilReleased proves a Timing-held connection
 // genuinely stays open rather than ending immediately: after the scripted
 // HoldAfter frames arrive, a further read must still be blocked a bounded
@@ -1127,7 +1133,7 @@ func TestServeHTTPTimingHoldsUntilReleased(t *testing.T) {
 			deltaChunk(model, chunkDelta{Role: "assistant"}),
 			deltaChunk(model, chunkDelta{Content: "before the hold"}),
 		},
-		Timing: &Timing{HoldAfter: 2, Release: release},
+		Timing: &Timing{HoldAfter: holdAt(2), Release: release},
 	}}})
 	hs := newFakeHTTPServer(t, srv)
 	c := newUpstreamClient(t, hs, func(o *upstream.Options) { o.Timeout = 10 * time.Second })
@@ -1174,22 +1180,18 @@ func TestServeHTTPTimingHoldsUntilReleased(t *testing.T) {
 // a genuine delay, asserted one-sided only (>=): CI scheduling jitter can
 // only make the observed delay longer than scripted, never shorter, so an
 // upper bound here would be a source of flakes this package exists to
-// avoid, not a stronger check. HoldAfter is set to the scenario's own
-// single chunk count on purpose: a Timing-scripted Step always ends in a
-// hold rather than the sentinel (see Step's own doc comment), so leaving
-// HoldAfter at its zero value would hold immediately, before the delayed
-// frame is ever written, rather than after it — this test cares about the
-// delay, not the hold, so it holds only once there is nothing left to
-// delay, and st.Close's deferred context cancellation ends that hold at
-// cleanup.
+// avoid, not a stronger check. HoldAfter is left nil: a Timing with no
+// hold completes the whole scenario normally once the delay elapses (see
+// TestServeHTTPTimingSeparatesDelayFromHold for the proof that this one
+// still ends with the sentinel), so no extra cleanup is needed to end it.
 func TestServeHTTPTimingFirstByteDelaysAtLeastConfigured(t *testing.T) {
 	const model = "fake-test-timing-delay"
 	const delay = 150 * time.Millisecond
 	srv := New()
 	srv.Register(model, Scenario{Steps: []Step{{
 		Status: http.StatusOK,
-		Chunks: []string{deltaChunk(model, chunkDelta{Content: "late"})},
-		Timing: &Timing{FirstByte: delay, HoldAfter: 1},
+		Chunks: []string{deltaChunk(model, chunkDelta{Content: "late"}), finishChunk(model, "stop")},
+		Timing: &Timing{FirstByte: delay},
 	}}})
 	hs := newFakeHTTPServer(t, srv)
 	c := newUpstreamClient(t, hs, nil)
@@ -1207,6 +1209,64 @@ func TestServeHTTPTimingFirstByteDelaysAtLeastConfigured(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < delay {
 		t.Fatalf("time to first frame = %v, want at least the scripted %v delay", elapsed, delay)
 	}
+	for st.Next() {
+	}
+	if st.Err() != nil {
+		t.Fatalf("Err() = %v, want nil: a delay-only Timing must still end cleanly on the sentinel", st.Err())
+	}
+}
+
+// TestServeHTTPTimingSeparatesDelayFromHold is the direct proof that
+// FirstByte and HoldAfter are independent: a Timing carrying only
+// FirstByte reaches the "[DONE]" sentinel exactly like a nil Timing would,
+// while a Timing whose HoldAfter is set — even to a value past the
+// scenario's own chunk count, with Release already closed before the
+// request is ever made — never reaches it, because reaching the hold at
+// all is what forbids the sentinel, independent of how many chunks were
+// written first.
+func TestServeHTTPTimingSeparatesDelayFromHold(t *testing.T) {
+	t.Run("delay_only_ends_with_sentinel", func(t *testing.T) {
+		const model = "fake-test-timing-delay-only"
+		srv := New()
+		srv.Register(model, Scenario{Steps: []Step{{
+			Status: http.StatusOK,
+			Chunks: []string{
+				deltaChunk(model, chunkDelta{Content: "late"}),
+				finishChunk(model, "stop"),
+			},
+			Timing: &Timing{FirstByte: 20 * time.Millisecond},
+		}}})
+		hs := newFakeHTTPServer(t, srv)
+
+		_, _, body := rawPost(t, hs, model, true, "")
+		if !strings.HasSuffix(body, "data: [DONE]\n\n") {
+			t.Fatalf("body = %q, want it to end with the sentinel: a delay-only Timing must still complete cleanly", body)
+		}
+	})
+
+	t.Run("hold_past_chunk_count_ends_without_sentinel", func(t *testing.T) {
+		const model = "fake-test-timing-hold-past-count"
+		release := make(chan struct{})
+		close(release) // already closed: the hold must still be reached and still suppress the sentinel
+		srv := New()
+		srv.Register(model, Scenario{Steps: []Step{{
+			Status: http.StatusOK,
+			Chunks: []string{
+				deltaChunk(model, chunkDelta{Content: "a"}),
+				deltaChunk(model, chunkDelta{Content: "b"}),
+			},
+			Timing: &Timing{HoldAfter: holdAt(99), Release: release},
+		}}})
+		hs := newFakeHTTPServer(t, srv)
+
+		_, _, body := rawPost(t, hs, model, true, "")
+		if strings.Contains(body, "[DONE]") {
+			t.Fatalf("body = %q, want no sentinel: a Timing with HoldAfter set must never reach it, even when HoldAfter exceeds the scripted chunk count", body)
+		}
+		if !strings.Contains(body, `"a"`) || !strings.Contains(body, `"b"`) {
+			t.Fatalf("body = %q, want both scripted chunks still written before the hold", body)
+		}
+	})
 }
 
 // TestServerCloseReleasesAHeldRequestEvenWithoutItsOwnRelease proves the
@@ -1221,7 +1281,7 @@ func TestServerCloseReleasesAHeldRequestEvenWithoutItsOwnRelease(t *testing.T) {
 	srv.Register(model, Scenario{Steps: []Step{{
 		Status: http.StatusOK,
 		Chunks: []string{deltaChunk(model, chunkDelta{Content: "x"})},
-		Timing: &Timing{HoldAfter: 1}, // Release deliberately left nil
+		Timing: &Timing{HoldAfter: holdAt(1)}, // Release deliberately left nil
 	}}})
 	hs := httptest.NewServer(srv)
 
@@ -1259,6 +1319,43 @@ func TestServerCloseReleasesAHeldRequestEvenWithoutItsOwnRelease(t *testing.T) {
 	case <-closeDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("httptest.Server.Close wedged even after Server.Close released the held handler")
+	}
+}
+
+// TestServeHTTPTimingOnAlreadyClosedServerIsLoudNotSilentSuccess proves a
+// Server that has already been closed refuses a Timing step rather than
+// answering it with an instant, empty 200 — the same silent-success shape
+// a missing Completion gets refused for on the non-streaming path. A
+// second call, against a model with no Timing at all, checks that Close
+// only affects the Timing path: an ordinary scripted response is still
+// answered normally on an otherwise-closed Server.
+func TestServeHTTPTimingOnAlreadyClosedServerIsLoudNotSilentSuccess(t *testing.T) {
+	const timingModel = "fake-test-timing-already-closed"
+	srv := New()
+	srv.Register(timingModel, Scenario{Steps: []Step{{
+		Status: http.StatusOK,
+		Chunks: []string{deltaChunk(timingModel, chunkDelta{Content: "x"})},
+		Timing: &Timing{HoldAfter: holdAt(0)},
+	}}})
+	srv.Register(ModelText, textScenario())
+	hs := newFakeHTTPServer(t, srv)
+
+	srv.Close()
+
+	status, _, body := rawPost(t, hs, timingModel, true, "")
+	if status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, not a silent empty success", status)
+	}
+	if body == "" {
+		t.Fatal("body is empty, want an error explaining the Server is closed")
+	}
+
+	status2, _, body2 := rawPost(t, hs, ModelText, true, "")
+	if status2 != http.StatusOK {
+		t.Fatalf("non-Timing status = %d, want 200: Close must not affect a Step that never touches a hold", status2)
+	}
+	if !strings.Contains(body2, "Hello") {
+		t.Fatalf("non-Timing body = %q, want the normal scripted content", body2)
 	}
 }
 
@@ -1320,9 +1417,9 @@ func TestServerRequestCountAndLastRequestAreLoudByDefault(t *testing.T) {
 	}
 }
 
-// TestNotFoundBodyEscapesAdversarialModelNames proves the escaping a
-// review already checked by hand: every one of these must still decode as
-// valid JSON carrying the exact model name back out, not merely "not
+// TestNotFoundBodyEscapesAdversarialModelNames proves notFoundBody's
+// escaping against adversarial input: every one of these must still decode
+// as valid JSON carrying the exact model name back out, not merely "not
 // crash".
 func TestNotFoundBodyEscapesAdversarialModelNames(t *testing.T) {
 	cases := []string{
@@ -1352,9 +1449,8 @@ func TestNotFoundBodyEscapesAdversarialModelNames(t *testing.T) {
 }
 
 // TestRegisterPanicsOnNegativeTruncateAfter proves a negative TruncateAfter
-// is rejected loudly at Register time rather than silently writing every
-// chunk while still suppressing the sentinel, which is what the field used
-// to do for any non-zero value regardless of sign.
+// is rejected loudly at Register time: TruncateAfter counts frames to cap
+// at, and a negative count names nothing.
 func TestRegisterPanicsOnNegativeTruncateAfter(t *testing.T) {
 	defer func() {
 		if recover() == nil {
@@ -1369,8 +1465,8 @@ func TestRegisterPanicsOnNegativeTruncateAfter(t *testing.T) {
 }
 
 // TestRegisterPanicsOnNegativeTimingHoldAfter is
-// TestRegisterPanicsOnNegativeTruncateAfter's counterpart for the new
-// Timing field, which counts frames the same way.
+// TestRegisterPanicsOnNegativeTruncateAfter's counterpart for
+// Timing.HoldAfter, which counts frames the same way TruncateAfter does.
 func TestRegisterPanicsOnNegativeTimingHoldAfter(t *testing.T) {
 	defer func() {
 		if recover() == nil {
@@ -1380,14 +1476,13 @@ func TestRegisterPanicsOnNegativeTimingHoldAfter(t *testing.T) {
 	New().Register("fake-test-negative-holdafter", Scenario{Steps: []Step{{
 		Status: http.StatusOK,
 		Chunks: []string{"A"},
-		Timing: &Timing{HoldAfter: -1},
+		Timing: &Timing{HoldAfter: holdAt(-1)},
 	}}})
 }
 
 // TestServeHTTPNonStandard2xxStatusIsTreatedAsSuccess proves a Step
-// scripting a real but unusual success status (202) still answers with its
-// Completion, rather than being silently misrouted into the error branch
-// with an empty StatusBody the way any non-200 status used to be.
+// scripting a real but unusual success status (202) answers with its
+// Completion: every status in [200,300) is a success, not just 200.
 func TestServeHTTPNonStandard2xxStatusIsTreatedAsSuccess(t *testing.T) {
 	const model = "fake-test-202-success"
 	srv := New()

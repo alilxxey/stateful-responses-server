@@ -120,11 +120,9 @@ func completionBody(model, content, reasoningContent, finishReason string, u usa
 }
 
 // mustMarshal panics on a marshal failure rather than returning one: every
-// call site passes a value built from this file's own fixed struct types
-// and literals, so a failure here could only mean this file itself is
-// broken, not that a caller supplied bad data. Every call site is reached
-// only while a Scenario is being built (Register time), never from inside
-// ServeHTTP, so this can never panic from within a request handler.
+// call site in this file passes a value built from this file's own fixed
+// struct types and literals, so a failure here could only mean this file
+// itself is broken, not that a caller supplied bad data.
 func mustMarshal(v any) string {
 	b, err := json.Marshal(v)
 	if err != nil {
