@@ -82,6 +82,16 @@ type Options struct {
 	// from a future streaming one (true) sharing this same hook, so a
 	// caller can keep one latency observation split by call shape.
 	OnLatency func(streaming bool, d time.Duration)
+
+	// OnTTFT fires once per stream that ever delivers a frame, when the
+	// stream is closed, carrying the time from the call starting to that
+	// first frame arriving. It never fires for a stream that failed
+	// before establishing a connection (there is no *Stream yet to close)
+	// or one that closes having received nothing (there is no first byte
+	// to time). Unlike OnLatency, which every call shape reports, this
+	// exists only for the streaming path: a non-streaming call's own
+	// latency already reports the time to its one and only byte.
+	OnTTFT func(d time.Duration)
 }
 
 type Client struct {

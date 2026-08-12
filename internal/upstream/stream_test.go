@@ -1,0 +1,684 @@
+package upstream
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// sseServer writes each element of frames to the response body, flushed
+// individually with a short real-time gap in between, then optionally
+// appends the doneMarker sentinel before closing the connection normally.
+// The gap is what keeps each flushed write landing as its own HTTP chunk
+// (and, in practice, its own client-side read) instead of several getting
+// bundled into one by the time the client gets around to reading — the
+// mechanism every chunk-boundary test below depends on to control exactly
+// where a read cuts, and the reason frames are NOT required to align with
+// SSE frame boundaries at all: a caller can hand this a byte at a time, or
+// a split that lands mid-line or mid-rune, to prove Next reconstructs the
+// same logical events regardless.
+func sseServer(t *testing.T, frames []string, done bool) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("ResponseWriter does not support flushing")
+			return
+		}
+		for _, f := range frames {
+			io.WriteString(w, f)
+			flusher.Flush()
+			time.Sleep(time.Millisecond)
+		}
+		if done {
+			io.WriteString(w, "data: "+doneMarker+"\n\n")
+			flusher.Flush()
+		}
+	}))
+}
+
+// newStallingSSEServer sends valid headers and one complete SSE frame under
+// a Content-Length far larger than what it actually writes, then blocks
+// forever without sending more or closing the connection — the same
+// technique chat_test.go's own newStallingBodyServer uses for the
+// non-streaming path, reused here so the client's own context, not the
+// peer's behaviour, is what ends the read.
+func newStallingSSEServer(t *testing.T, firstFrame string) *httptest.Server {
+	t.Helper()
+	stall := make(chan struct{})
+	t.Cleanup(func() { close(stall) })
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("ResponseWriter does not support hijacking")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n")
+		buf.WriteString(firstFrame)
+		buf.Flush()
+		<-stall
+	}))
+}
+
+// splitBytes cuts s into consecutive n-byte pieces (the last one shorter if
+// len(s) is not a multiple of n), preserving byte order exactly. Used to
+// build the most adversarial read granularity for a buffering bug: one
+// byte per write, which never lets two logical events land in the same
+// read.
+func splitBytes(s string, n int) []string {
+	b := []byte(s)
+	out := make([]string, 0, (len(b)+n-1)/n)
+	for len(b) > 0 {
+		k := min(n, len(b))
+		out = append(out, string(b[:k]))
+		b = b[k:]
+	}
+	return out
+}
+
+// TestStreamRoundTripYieldsFramesVerbatimSkippingCommentsBlanksAndEmptyData
+// pins the whole success shape at once, in order: a comment frame and a
+// blank keepalive contribute nothing at all (sse.Read itself never yields
+// either), a frame carrying only an "event:" field with no data line is
+// skipped by Next (empty Data), a well-formed-looking data frame comes back
+// byte for byte, and a frame whose data is deliberately not JSON at all
+// ("not-json-at-all !!! {{", missing braces, stray punctuation) comes back
+// exactly as sent too — proving Data never attempts to parse or validate
+// what it hands back, only frames it. The full ordered sequence is
+// compared, not a count or a presence check, so a mutation that dropped,
+// reordered or substituted one of the two real frames would be caught.
+func TestStreamRoundTripYieldsFramesVerbatimSkippingCommentsBlanksAndEmptyData(t *testing.T) {
+	frames := []string{
+		": keep-alive ping\n\n",
+		"\n",
+		"data: {\"id\":1}\n\n",
+		"event: message\n\n",
+		"data: not-json-at-all !!! {{\n\n",
+	}
+	server := sseServer(t, frames, true)
+	defer server.Close()
+
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) { o.MaxRetries = 0 })
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{"stream":true}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	var got [][]byte
+	for st.Next() {
+		got = append(got, append([]byte(nil), st.Data()...))
+	}
+
+	want := [][]byte{
+		[]byte(`{"id":1}`),
+		[]byte("not-json-at-all !!! {{"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d frames %q, want %d frames %q", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("frame %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	if st.Err() != nil {
+		t.Fatalf("Err() = %v, want nil: the stream ended on the done marker", st.Err())
+	}
+	if st.FirstByteAt().IsZero() {
+		t.Fatal("FirstByteAt() is zero, want a real timestamp: frames were delivered")
+	}
+}
+
+// TestStreamRetriesTransientStatusBeforeEstablishingThenSucceeds proves the
+// retry loop chat.go's Complete uses also governs establishing a Stream:
+// the first attempt fails with a retryable 503, is retried once under the
+// exact same backoff schedule, and the SECOND attempt's 2xx response is
+// what a caller actually gets frames from — not merely that Stream
+// eventually succeeds.
+func TestStreamRetriesTransientStatusBeforeEstablishingThenSucceeds(t *testing.T) {
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte(`{"error":{"message":"down"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		io.WriteString(w, "data: hello\n\n")
+		flusher.Flush()
+		io.WriteString(w, "data: "+doneMarker+"\n\n")
+		flusher.Flush()
+	}))
+	defer server.Close()
+
+	durations := stubBackoff(t)
+	var reasons []string
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.MaxRetries = 2
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("server received %d requests, want exactly 2 (the failed attempt plus the retry that succeeded)", got)
+	}
+	if !slices.Equal(reasons, []string{"503"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want [\"503\"]", reasons)
+	}
+	if !slices.Equal(*durations, []time.Duration{100 * time.Millisecond}) {
+		t.Fatalf("sleepBackoff schedule = %v, want exactly one 100ms wait", *durations)
+	}
+
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the established stream's frame; Err = %v", st.Err())
+	}
+	if !bytes.Equal(st.Data(), []byte("hello")) {
+		t.Fatalf("Data() = %q, want %q", st.Data(), "hello")
+	}
+	if st.Next() {
+		t.Fatal("Next() = true, want false after the done marker")
+	}
+	if st.Err() != nil {
+		t.Fatalf("Err() = %v, want nil", st.Err())
+	}
+}
+
+// TestStream401BeforeAnyFrameReturnsClassifiedErrorAndNilStream is the
+// brief's own required case: a 401 arriving before any SSE frame at all
+// must never even construct a *Stream, must classify like any other
+// non-retryable status Classify already covers, and must not retry (401 is
+// not in the retryable set).
+func TestStream401BeforeAnyFrameReturnsClassifiedErrorAndNilStream(t *testing.T) {
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":{"message":"bad key","type":"authentication_error"}}`))
+	}))
+	defer server.Close()
+
+	var reasons []string
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.MaxRetries = 2
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if st != nil {
+		t.Fatalf("Stream() = %v alongside an error, want a nil *Stream", st)
+	}
+	if err == nil {
+		t.Fatal("Stream: got nil error, want a classified 401")
+	}
+	var cerr *Error
+	if !errors.As(err, &cerr) {
+		t.Fatalf("error = %v (%T), want *Error", err, err)
+	}
+	if cerr.StatusCode != 401 {
+		t.Errorf("StatusCode = %d, want 401", cerr.StatusCode)
+	}
+	if cerr.Code != "invalid_api_key" {
+		t.Errorf("Code = %q, want %q", cerr.Code, "invalid_api_key")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("server received %d requests, want exactly 1: 401 is not retryable", got)
+	}
+	if !slices.Equal(reasons, []string{"401"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want [\"401\"]", reasons)
+	}
+}
+
+// TestStreamTransportErrorBeforeAnyResponseReturnsClassifiedErrorAndNilStream
+// covers the branch none of the status-based tests reach: httpClient.Do
+// itself failing (a dial error, here a closed local port) before any HTTP
+// response exists at all, distinct from a 401/503 response arriving and
+// then being classified by status. A dial failure ClassifyTransport cannot
+// place in one of its named classes falls to its fail-open "connection"
+// default, which is exactly what OnUnknownTransportError exists to
+// surface — checked here alongside OnUpstreamError's own bounded label,
+// the same pairing chat_test.go's TestCompleteUnknownTransportErrorIsReported
+// pins for the non-streaming path.
+func TestStreamTransportErrorBeforeAnyResponseReturnsClassifiedErrorAndNilStream(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	stubBackoff(t)
+	var reasons []string
+	var unknownErrs []error
+	c := newTestClient(t, "http://"+addr+"/v1", func(o *Options) {
+		o.MaxRetries = 0
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+		o.OnUnknownTransportError = func(err error) { unknownErrs = append(unknownErrs, err) }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if st != nil {
+		t.Fatalf("Stream() = %v alongside an error, want a nil *Stream", st)
+	}
+	if err == nil {
+		t.Fatal("Stream: got nil error, want a dial failure")
+	}
+	var cerr *Error
+	if !errors.As(err, &cerr) {
+		t.Fatalf("error = %v (%T), want *Error", err, err)
+	}
+	if cerr.Reason() != "connection" {
+		t.Fatalf("Reason() = %q, want %q", cerr.Reason(), "connection")
+	}
+	if !slices.Equal(reasons, []string{"connection"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want [\"connection\"]", reasons)
+	}
+	if len(unknownErrs) != 1 {
+		t.Fatalf("OnUnknownTransportError fired %d times, want 1", len(unknownErrs))
+	}
+	var opErr *net.OpError
+	if !errors.As(unknownErrs[0], &opErr) {
+		t.Fatalf("OnUnknownTransportError error = %v (%T), want it to unwrap to a *net.OpError dial failure", unknownErrs[0], unknownErrs[0])
+	}
+}
+
+// TestStreamMissingDoneMarkerYieldsTruncatedNotRetryableAndCountsOnce is
+// the brief's own required case: the two real frames the server does send
+// still come back to the caller, in order, before Next reports the
+// failure — a truncated stream still delivers what it managed to deliver,
+// it does not discard it. errors.Is, Reason() and IsRetryable are all
+// checked (not just "an error came back"), OnUpstreamError is asserted to
+// fire exactly once with exactly "truncated", and a further Next call is
+// checked to neither reclassify nor recount.
+func TestStreamMissingDoneMarkerYieldsTruncatedNotRetryableAndCountsOnce(t *testing.T) {
+	frames := []string{"data: partial one\n\n", "data: partial two\n\n"}
+	server := sseServer(t, frames, false)
+	defer server.Close()
+
+	var reasons []string
+	var unknownCount int
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.MaxRetries = 2
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+		o.OnUnknownTransportError = func(error) { unknownCount++ }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	var got [][]byte
+	for st.Next() {
+		got = append(got, append([]byte(nil), st.Data()...))
+	}
+	want := [][]byte{[]byte("partial one"), []byte("partial two")}
+	if len(got) != len(want) {
+		t.Fatalf("got %d frames %q, want %d frames %q", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("frame %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	if !errors.Is(st.Err(), ErrTruncated) {
+		t.Fatalf("errors.Is(Err(), ErrTruncated) = false, err = %v", st.Err())
+	}
+	var cerr *Error
+	if !errors.As(st.Err(), &cerr) {
+		t.Fatalf("Err() = %v (%T), want *Error", st.Err(), st.Err())
+	}
+	if cerr.Reason() != "truncated" {
+		t.Fatalf("Reason() = %q, want %q", cerr.Reason(), "truncated")
+	}
+	if IsRetryable(st.Err()) {
+		t.Fatal("IsRetryable(Err()) = true, want false: frames already reached the caller, resending would duplicate them")
+	}
+	if !slices.Equal(reasons, []string{"truncated"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want exactly [\"truncated\"]", reasons)
+	}
+	if unknownCount != 0 {
+		t.Fatalf("OnUnknownTransportError fired %d times, want 0: ErrTruncated is a named reason, not the fail-open default", unknownCount)
+	}
+
+	if st.Next() {
+		t.Fatal("Next() = true after already failing, want it to keep returning false")
+	}
+	if !slices.Equal(reasons, []string{"truncated"}) {
+		t.Fatalf("OnUpstreamError reasons after a second Next() = %v, want still exactly [\"truncated\"]: a failure must be counted once, not once per Next call", reasons)
+	}
+}
+
+// TestStreamCloseWithoutAnyFrameSkipsTTFT covers the truncation branch
+// where nothing ever arrived at all (immediate close, no frames, no done
+// marker): still classified ErrTruncated as usual, but Close must not
+// report a time-to-first-byte that never happened.
+func TestStreamCloseWithoutAnyFrameSkipsTTFT(t *testing.T) {
+	server := sseServer(t, nil, false)
+	defer server.Close()
+
+	var ttftCalls int
+	var latencyCalls int
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.OnTTFT = func(time.Duration) { ttftCalls++ }
+		o.OnLatency = func(bool, time.Duration) { latencyCalls++ }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if st.Next() {
+		t.Fatal("Next() = true, want false: the server sent nothing")
+	}
+	if !errors.Is(st.Err(), ErrTruncated) {
+		t.Fatalf("errors.Is(Err(), ErrTruncated) = false, err = %v", st.Err())
+	}
+	if !st.FirstByteAt().IsZero() {
+		t.Fatalf("FirstByteAt() = %v, want the zero Time: nothing ever arrived", st.FirstByteAt())
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ttftCalls != 0 {
+		t.Fatalf("OnTTFT fired %d times, want 0: no frame ever arrived", ttftCalls)
+	}
+	if latencyCalls != 1 {
+		t.Fatalf("OnLatency fired %d times, want exactly 1", latencyCalls)
+	}
+}
+
+// TestStreamCloseIsIdempotentAndRecordsTTFTAndLatency is the brief's own
+// required case. Both callbacks are checked for an exact call count of 1
+// across TWO Close calls (not merely "no panic" on the second call), and
+// OnLatency's own duration is checked against OnTTFT's rather than only
+// against zero, since a mutation that fed Close's own start time into both
+// callbacks identically would still pass a bare ">= 0" check on each alone.
+func TestStreamCloseIsIdempotentAndRecordsTTFTAndLatency(t *testing.T) {
+	server := sseServer(t, []string{"data: only\n\n"}, true)
+	defer server.Close()
+
+	var ttftCalls int
+	var gotTTFT time.Duration
+	var latencyCalls int
+	var gotStreaming bool
+	var gotLatency time.Duration
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.OnTTFT = func(d time.Duration) { ttftCalls++; gotTTFT = d }
+		o.OnLatency = func(streaming bool, d time.Duration) { latencyCalls++; gotStreaming = streaming; gotLatency = d }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for st.Next() {
+	}
+	if st.Err() != nil {
+		t.Fatalf("Err() = %v, want nil", st.Err())
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close: %v, want idempotent nil", err)
+	}
+
+	if ttftCalls != 1 {
+		t.Fatalf("OnTTFT fired %d times across two Close calls, want exactly 1", ttftCalls)
+	}
+	if gotTTFT < 0 {
+		t.Fatalf("OnTTFT duration = %v, want >= 0", gotTTFT)
+	}
+	if latencyCalls != 1 {
+		t.Fatalf("OnLatency fired %d times across two Close calls, want exactly 1", latencyCalls)
+	}
+	if !gotStreaming {
+		t.Fatal("OnLatency streaming = false, want true: Stream is the streaming call path")
+	}
+	if gotLatency < gotTTFT {
+		t.Fatalf("OnLatency duration %v is shorter than OnTTFT duration %v, want the whole call to be at least as long as its own first byte", gotLatency, gotTTFT)
+	}
+}
+
+// TestStreamContextDeadlineDuringReadReportsTimeoutNotTruncated is the
+// third distinguishable ending Next's own doc comment names: the context
+// expiring mid-read must never be mistaken for a plain unterminated body.
+// One frame arrives well inside the deadline (proving Do succeeded and the
+// SECOND Next call, not the first, is what actually blocks), then the
+// server stalls forever; the deadline must expire during that read.
+// errors.Is is checked in BOTH directions — present for
+// context.DeadlineExceeded, explicitly absent for ErrTruncated — since a
+// mutation that classified every Next failure as ErrTruncated regardless
+// of cause would still make the positive check alone pass.
+func TestStreamContextDeadlineDuringReadReportsTimeoutNotTruncated(t *testing.T) {
+	server := newStallingSSEServer(t, "data: only frame\n\n")
+	defer server.Close()
+
+	var reasons []string
+	var unknownCount int
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.Timeout = 30 * time.Millisecond
+		o.MaxRetries = 3
+		o.OnUpstreamError = func(r string) { reasons = append(reasons, r) }
+		o.OnUnknownTransportError = func(error) { unknownCount++ }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the one frame sent before the stall; Err = %v", st.Err())
+	}
+	if !bytes.Equal(st.Data(), []byte("only frame")) {
+		t.Fatalf("Data() = %q, want %q", st.Data(), "only frame")
+	}
+	if st.FirstByteAt().IsZero() {
+		t.Fatal("FirstByteAt() is zero, want a real timestamp: one frame did arrive")
+	}
+
+	if st.Next() {
+		t.Fatal("Next() = true, want false: the deadline must expire while the connection is stalled")
+	}
+	if !errors.Is(st.Err(), context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(Err(), context.DeadlineExceeded) = false, err = %v", st.Err())
+	}
+	if errors.Is(st.Err(), ErrTruncated) {
+		t.Fatal("errors.Is(Err(), ErrTruncated) = true, want false: a context deadline ending the read must never also read as a truncation")
+	}
+	var cerr *Error
+	if !errors.As(st.Err(), &cerr) {
+		t.Fatalf("Err() = %v (%T), want *Error", st.Err(), st.Err())
+	}
+	if cerr.Reason() != "timeout" {
+		t.Fatalf("Reason() = %q, want %q", cerr.Reason(), "timeout")
+	}
+	if IsRetryable(st.Err()) {
+		t.Fatal("IsRetryable(Err()) = true, want false")
+	}
+	if !slices.Equal(reasons, []string{"timeout"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want [\"timeout\"], not [\"truncated\"]", reasons)
+	}
+	if unknownCount != 0 {
+		t.Fatalf("OnUnknownTransportError fired %d times, want 0: context.DeadlineExceeded is a named transport class", unknownCount)
+	}
+}
+
+// TestStreamOneByteAtATimeReconstructsFrameAndSkipsCommentAndBlank is the
+// most adversarial split hazard: every single byte of the wire payload —
+// including inside the comment line, the blank keepalive line, and the
+// done marker itself — arrives as its own read. It never puts two logical
+// events in one read, which is exactly what makes it useless for ordering
+// bugs but merciless for any buffering bug that assumes a read boundary
+// means anything.
+func TestStreamOneByteAtATimeReconstructsFrameAndSkipsCommentAndBlank(t *testing.T) {
+	raw := ": ping\n\ndata: hello\n\ndata: " + doneMarker + "\n\n"
+	frames := splitBytes(raw, 1)
+	server := sseServer(t, frames, false)
+	defer server.Close()
+
+	c := newTestClient(t, server.URL+"/v1", nil)
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the single data frame; Err = %v", st.Err())
+	}
+	if !bytes.Equal(st.Data(), []byte("hello")) {
+		t.Fatalf("Data() = %q, want %q", st.Data(), "hello")
+	}
+	if st.Next() {
+		t.Fatal("Next() = true, want false after the done marker")
+	}
+	if st.Err() != nil {
+		t.Fatalf("Err() = %v, want nil", st.Err())
+	}
+}
+
+// TestStreamMiddleGranularitySplitsEventDataBoundaryAndUTF8Rune covers the
+// granularity hazard #1 (one byte per read) is explicitly the WRONG tool
+// for: a split that lands INSIDE a frame at two specific, deliberately
+// chosen points rather than at every byte — between the "event:" line and
+// its "data:" line, and between the two bytes of a multi-byte UTF-8 rune
+// ('é', U+00E9, encoded 0xC3 0xA9) — reassembled into one frame across
+// three reads.
+func TestStreamMiddleGranularitySplitsEventDataBoundaryAndUTF8Rune(t *testing.T) {
+	full := "event: message\ndata: héllo\n\ndata: " + doneMarker + "\n\n"
+	b := []byte(full)
+
+	split1 := len("event: message\n") // ends the event line, right before the data line starts
+	idx := split1 + len("data: h")    // the lead byte of 'é' (0xC3)
+	split2 := idx + 1                 // cuts the two-byte rune between its own bytes
+
+	frames := []string{
+		string(b[:split1]),
+		string(b[split1:split2]),
+		string(b[split2:]),
+	}
+
+	server := sseServer(t, frames, false)
+	defer server.Close()
+
+	c := newTestClient(t, server.URL+"/v1", nil)
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the reassembled frame; Err = %v", st.Err())
+	}
+	want := "héllo"
+	if string(st.Data()) != want {
+		t.Fatalf("Data() = %q, want %q: a rune split across two reads must reassemble intact", st.Data(), want)
+	}
+	if st.Next() {
+		t.Fatal("Next() = true, want false after the done marker")
+	}
+	if st.Err() != nil {
+		t.Fatalf("Err() = %v, want nil", st.Err())
+	}
+}
+
+// TestStreamFailClassifiesContextBeforeErrTruncated unit-tests the private
+// classification Next relies on directly, for full coverage of its 2x2
+// branch matrix (context live/dead crossed with the underlying read error
+// nil/non-nil) without needing four separate real network races to force
+// each combination deterministically. The two "dead ctx" cases are the
+// ones that matter most here: both must report "canceled", NOT
+// "truncated", proving the context check really does outrank ErrTruncated
+// in this file's own classification regardless of whether a raw read error
+// also happened to be present.
+func TestStreamFailClassifiesContextBeforeErrTruncated(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	readErr := errors.New("connection reset by peer")
+
+	cases := []struct {
+		name       string
+		ctx        context.Context
+		raw        error
+		wantReason string
+	}{
+		{"clean_exhaustion_live_ctx", context.Background(), nil, "truncated"},
+		{"read_error_live_ctx", context.Background(), readErr, "truncated"},
+		{"clean_exhaustion_dead_ctx", canceledCtx, nil, "canceled"},
+		{"read_error_dead_ctx", canceledCtx, readErr, "canceled"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var reasons []string
+			s := &Stream{ctx: c.ctx, opts: Options{OnUpstreamError: func(r string) { reasons = append(reasons, r) }}}
+			s.fail(c.raw)
+
+			var cerr *Error
+			if !errors.As(s.err, &cerr) {
+				t.Fatalf("s.err = %v (%T), want *Error", s.err, s.err)
+			}
+			if cerr.Reason() != c.wantReason {
+				t.Fatalf("Reason() = %q, want %q", cerr.Reason(), c.wantReason)
+			}
+
+			if c.wantReason == "truncated" {
+				if !errors.Is(s.err, ErrTruncated) {
+					t.Fatal("errors.Is(s.err, ErrTruncated) = false, want true")
+				}
+				if errors.Is(s.err, context.Canceled) {
+					t.Fatal("errors.Is(s.err, context.Canceled) = true, want false: the context was never actually dead here")
+				}
+			} else {
+				if errors.Is(s.err, ErrTruncated) {
+					t.Fatal("errors.Is(s.err, ErrTruncated) = true, want false: a context-caused ending must never also claim to be a truncation")
+				}
+				if !errors.Is(s.err, context.Canceled) {
+					t.Fatal("errors.Is(s.err, context.Canceled) = false, want true")
+				}
+			}
+			if c.raw != nil && !errors.Is(s.err, c.raw) {
+				t.Fatal("errors.Is(s.err, raw) = false, want the underlying read error still reachable through Unwrap")
+			}
+			if !slices.Equal(reasons, []string{c.wantReason}) {
+				t.Fatalf("OnUpstreamError reasons = %v, want [%q]", reasons, c.wantReason)
+			}
+		})
+	}
+}

@@ -79,6 +79,27 @@ func TestNewUpstreamOptionsWiresLatencyCallbackToMetric(t *testing.T) {
 	}
 }
 
+// TestNewUpstreamOptionsWiresTTFTCallbackToMetric proves OnTTFT reaches the
+// real obs.UpstreamTTFTSeconds histogram, the same sample-count technique
+// TestNewUpstreamOptionsWiresLatencyCallbackToMetric uses: this histogram
+// carries no labels at all (unlike UpstreamLatencySeconds' streaming
+// label), so a wiring that dropped OnTTFT entirely would leave this metric
+// permanently empty with nothing else in the process ever calling it.
+func TestNewUpstreamOptionsWiresTTFTCallbackToMetric(t *testing.T) {
+	opts := newUpstreamOptions(config.Upstream{}, discardLog())
+	if opts.OnTTFT == nil {
+		t.Fatal("OnTTFT is nil, want it wired")
+	}
+
+	before := histogramSampleCount(t, obs.UpstreamTTFTSeconds)
+	opts.OnTTFT(40 * time.Millisecond)
+	after := histogramSampleCount(t, obs.UpstreamTTFTSeconds)
+
+	if after != before+1 {
+		t.Fatalf("upstream_ttft_seconds sample count = %d after one call, want %d", after, before+1)
+	}
+}
+
 // TestNewUpstreamOptionsWiresUnknownTransportCallbackToLog proves
 // OnUnknownTransportError reaches the logger it was given, carrying the
 // actual error: internal/obs's bounded reason label set has no slot for

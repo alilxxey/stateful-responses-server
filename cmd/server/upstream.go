@@ -45,5 +45,9 @@ func newUpstreamOptions(cfg config.Upstream, log *slog.Logger) upstream.Options 
 		OnLatency: func(streaming bool, d time.Duration) {
 			obs.UpstreamLatencySeconds.WithLabelValues(obs.BoolLabel(streaming)).Observe(d.Seconds())
 		},
+
+		OnTTFT: func(d time.Duration) {
+			obs.UpstreamTTFTSeconds.Observe(d.Seconds())
+		},
 	}
 }
