@@ -71,14 +71,25 @@ func renderAndHash(t *testing.T, items []HistoryItem, opts RenderOptions) ([]byt
 }
 
 // TestPropertyRenderIsDeterministic pins RenderMessages/PromptHash as pure
-// functions of their input: two INDEPENDENTLY built copies of the same
-// conversation (separate struct trees, not two renders of one shared slice)
-// must render to identical bytes and hash to an identical PromptHash. Using
-// two independently constructed copies, rather than rendering one shared
-// slice twice, is what would also catch a render that mutated an item's own
-// pointer fields in place: rendering the same slice reference twice cannot
-// tell "pure function" apart from "mutates its input the same way both
-// times", but a fresh copy has nothing to mutate.
+// functions of their input, checked in the two directions that each catch a
+// different failure and neither substitutes for the other:
+//
+//   - Two INDEPENDENTLY built copies of the same conversation (separate
+//     struct trees) must render to identical bytes and hash. This direction
+//     catches cross-call state — a package-level variable, an accidentally
+//     shared cache — that would make renders of two freshly allocated,
+//     structurally identical conversations disagree with each other even
+//     though neither copy's own memory is ever touched.
+//   - The SAME slice, rendered twice in a row, must also produce identical
+//     bytes and hash. This direction, and only this one, catches a render
+//     that writes into an item's own pointer fields in place: two
+//     independent copies would each be mutated once, identically, and would
+//     still agree with each other, so that check alone proves nothing about
+//     input mutation. Measured directly: mutating RenderMessages to append a
+//     space into item.FunctionCall.Arguments in place leaves the
+//     independent-copies check above green on both bytes and hash, while
+//     rendering one shared slice twice catches it immediately, because the
+//     second render now reads what the first render already wrote.
 func TestPropertyRenderIsDeterministic(t *testing.T) {
 	firstBytes, firstHash := renderAndHash(t, conversation(), strictOpts(t))
 	secondBytes, secondHash := renderAndHash(t, conversation(), strictOpts(t))
@@ -88,6 +99,20 @@ func TestPropertyRenderIsDeterministic(t *testing.T) {
 	}
 	if !bytes.Equal(firstHash, secondHash) {
 		t.Fatalf("PromptHash diverged across two independently built copies of the same conversation:\n1st %x\n2nd %x", firstHash, secondHash)
+	}
+
+	shared := conversation()
+	sharedOpts := strictOpts(t)
+	sharedFirstBytes, sharedFirstHash := renderAndHash(t, shared, sharedOpts)
+	sharedSecondBytes, sharedSecondHash := renderAndHash(t, shared, sharedOpts)
+	if !bytes.Equal(sharedFirstBytes, sharedSecondBytes) {
+		t.Fatalf("rendering the SAME items slice twice diverged (RenderMessages wrote into an item's own field in place):\n1st %s\n2nd %s", sharedFirstBytes, sharedSecondBytes)
+	}
+	if !bytes.Equal(sharedFirstHash, sharedSecondHash) {
+		t.Fatalf("PromptHash diverged across two renders of the SAME items slice:\n1st %x\n2nd %x", sharedFirstHash, sharedSecondHash)
+	}
+	if !bytes.Equal(firstBytes, sharedFirstBytes) {
+		t.Fatalf("a fresh conversation() and a shared one render differently even before either is repeated:\nfresh  %s\nshared %s", firstBytes, sharedFirstBytes)
 	}
 
 	// Exercise check: a property that happened to compare two EMPTY or
@@ -173,28 +198,46 @@ func TestPropertyMarshalUnmarshalRoundTripIsIdempotent(t *testing.T) {
 	}
 }
 
+// legalAppendCut reports whether cutting conversation()'s own items at
+// position k — items[:k] stored as a prefix, items[k:] rendered as the next
+// delta — is a cut AppendMessages's contract permits. Derived directly from
+// each item's own (ResponseID, Origin) pair rather than hand-enumerated
+// index literals, so a future edit to conversation() that reorders or
+// resizes it cannot silently leave a stale index behind.
+//
+// Two adjacent items merge into ONE rendered assistant message (see
+// RenderMessages's own Turn boundary rules on pendingAssistant) exactly when
+// they are both OUTPUT items of the same response — reasoning and the tool
+// calls it precedes, say. Cutting between them would split that one message
+// in two. Two items sharing a ResponseID but NOT both carrying the output
+// origin — two tool results filed as the same turn's own new input, for
+// instance — accumulate into nothing on their own and may be cut apart
+// freely; the boundary between them still holds a full render together.
+func legalAppendCut(items []HistoryItem, k int) bool {
+	if k == 0 || k == len(items) {
+		return true
+	}
+	prev, next := items[k-1], items[k]
+	sameOutputTurn := prev.ResponseID == next.ResponseID && prev.Origin == next.Origin && prev.Origin == originOutput
+	return !sameOutputTurn
+}
+
 // TestPropertySnapshotPlusDeltasMatchesFullRender is the chunking-invariance
 // property AppendMessages exists for: a stored prefix built up snapshot,
 // then delta by delta, must render to bytes and a PromptHash identical to
 // rendering the whole conversation in one RenderMessages call, or a real
-// prefix-cache lookup keyed on one would silently miss the other. The split
-// points are the brief's own: snapshot [0:1], deltas [1:4] [4:6] [6:8] [8:].
-//
-// Boundary 4 is the one that matters: items[1:4] is turn1's own OUTPUT
-// (reasoning plus both parallel calls) rendered and stored on its own,
-// still open — no result has arrived yet — and items[4:6] is turn2's own
-// NEW input (both results) rendered by itself too, BEFORE turn2's own
-// output (item index 6) exists at all. That is the ordinary shape a real
-// caller hits, not a contrived one: the prompt sent to request turn2 has to
-// be built before the model can answer it (see AppendMessages's own doc
-// comment on the prefix/delta split routinely landing mid-run). A split
-// that only ever fell between two DIFFERENT responses' own item sets would
-// never force AppendMessages to scan an open run out of a prefix that
-// carries a call but not yet its answer — see setup check below, which
-// proves this boundary actually does.
+// prefix-cache lookup keyed on one would silently miss the other with no
+// error anywhere. That invariant is the one the whole prefix-reuse storage
+// design rests on, so this sweeps every cut conversation()'s own ten items
+// admit rather than pinning one chosen chain: a single chain leaves gaps a
+// real regression can walk straight through — for instance an AppendMessages
+// that strips the leading instructions message unconditionally, rather than
+// only once the prefix is non-empty, escapes every OTHER property in this
+// file too, since none of them exercise a genuinely empty prefix.
 func TestPropertySnapshotPlusDeltasMatchesFullRender(t *testing.T) {
 	items := conversation()
 	opts := strictOpts(t)
+	n := len(items)
 
 	full := RenderMessages(items, opts)
 	fullBytes, err := MarshalMessages(full)
@@ -203,37 +246,180 @@ func TestPropertySnapshotPlusDeltasMatchesFullRender(t *testing.T) {
 	}
 	fullHash := PromptHash(full)
 
-	snapshot := RenderMessages(items[0:1], opts)
-	afterTurn1 := AppendMessages(snapshot, items[1:4], opts)
+	// The four-cut chain [0:1] [1:4] [4:6] [6:8] [8:]: kept as its own
+	// explicit case because boundary 4 is worth naming directly — items[1:4]
+	// is turn1's own OUTPUT (reasoning plus both parallel calls) stored on
+	// its own, still open, and items[4:6] is turn2's own NEW input (both
+	// results) rendered before turn2's own output exists at all. That is the
+	// ordinary shape a real caller hits, not a contrived one: the prompt
+	// sent to request turn2 has to be built before the model can answer it
+	// (see AppendMessages's own doc comment on the prefix/delta split
+	// routinely landing mid-run).
+	t.Run("four_cut_chain", func(t *testing.T) {
+		snapshot := RenderMessages(items[0:1], opts)
+		afterTurn1 := AppendMessages(snapshot, items[1:4], opts)
 
-	// Setup check, not the property itself: prove boundary 4 is genuinely
-	// mid-run before trusting what happens next. If this ever reports
-	// fewer than 2 open tool_calls, the boundary stopped exercising the
-	// case this test exists for, and the chunked/full comparison below
-	// would still pass for a reason that has nothing to do with
-	// AppendMessages's own run-tracking.
-	last := afterTurn1[len(afterTurn1)-1]
-	if last.Role != ChatRoleAssistant || len(last.ToolCalls) != 2 || len(last.Content) != 0 {
-		t.Fatalf("setup check: prefix after items[0:4] should end in one assistant message carrying 2 still-unanswered tool_calls and no content, got role=%q tool_calls=%d content=%q",
-			last.Role, len(last.ToolCalls), last.Content)
+		// Setup check, not the property itself: prove boundary 4 is
+		// genuinely mid-run before trusting what happens next. If this ever
+		// reports fewer than 2 open tool_calls, the boundary stopped
+		// exercising the case this subtest exists for, and the
+		// chunked/full comparison below would still pass for a reason that
+		// has nothing to do with AppendMessages's own run-tracking.
+		last := afterTurn1[len(afterTurn1)-1]
+		if last.Role != ChatRoleAssistant || len(last.ToolCalls) != 2 || len(last.Content) != 0 {
+			t.Fatalf("setup check: prefix after items[0:4] should end in one assistant message carrying 2 still-unanswered tool_calls and no content, got role=%q tool_calls=%d content=%q",
+				last.Role, len(last.ToolCalls), last.Content)
+		}
+
+		afterTurn2Input := AppendMessages(afterTurn1, items[4:6], opts)
+		afterTurn2 := AppendMessages(afterTurn2Input, items[6:8], opts)
+		chunked := AppendMessages(afterTurn2, items[8:], opts)
+
+		gotBytes, err := MarshalMessages(chunked)
+		if err != nil {
+			t.Fatalf("MarshalMessages (chunked render): unexpected error: %v", err)
+		}
+		if !bytes.Equal(fullBytes, gotBytes) {
+			t.Fatalf("snapshot+delta rendering diverged from a full render (a bug here is in AppendMessages, not RenderMessages):\nfull    %s\nchunked %s", fullBytes, gotBytes)
+		}
+		if !bytes.Equal(fullHash, PromptHash(chunked)) {
+			t.Fatalf("PromptHash diverged between snapshot+delta and full render:\nfull    %x\nchunked %x", fullHash, PromptHash(chunked))
+		}
+	})
+
+	// The ONE path AppendMessages must honour Instructions on: a truly
+	// empty (nil) prefix, distinct from a prefix that was itself rendered
+	// from zero items (which already carries the leading system message —
+	// see cut/k=0 below). This is exactly the case an unconditional
+	// Instructions strip breaks and every other check in this file misses.
+	t.Run("empty_prefix_honours_instructions", func(t *testing.T) {
+		got := AppendMessages(nil, items, opts)
+		gotBytes, err := MarshalMessages(got)
+		if err != nil {
+			t.Fatalf("MarshalMessages: unexpected error: %v", err)
+		}
+		if !bytes.Equal(gotBytes, fullBytes) {
+			t.Fatalf("AppendMessages(nil, items, opts) diverged from a full render:\nfull %s\ngot  %s", fullBytes, gotBytes)
+		}
+	})
+
+	// Single-cut sweep over every position: k=0 is the "prefix is nothing
+	// but the leading system message" shape (RenderMessages(items[:0])
+	// still honours Instructions on its own, so this differs from the
+	// truly-empty-prefix case above), k=n is the end cut with an empty
+	// delta, and every legal k in between asserts equality while every
+	// illegal one asserts the documented divergence instead of merely
+	// "not equal".
+	for k := 0; k <= n; k++ {
+		k := k
+		t.Run(fmt.Sprintf("cut/k=%d", k), func(t *testing.T) {
+			prefix := RenderMessages(items[:k], opts)
+			chunked := AppendMessages(prefix, items[k:], opts)
+			chunkedBytes, err := MarshalMessages(chunked)
+			if err != nil {
+				t.Fatalf("MarshalMessages: unexpected error: %v", err)
+			}
+
+			if legalAppendCut(items, k) {
+				if !bytes.Equal(chunkedBytes, fullBytes) {
+					t.Fatalf("cut %d is contract-legal but diverged from a full render:\nfull %s\ngot  %s", k, fullBytes, chunkedBytes)
+				}
+				if !bytes.Equal(PromptHash(chunked), fullHash) {
+					t.Fatalf("cut %d: PromptHash diverged from a full render", k)
+				}
+
+				// Empty-delta no-op: appending nothing after this same cut
+				// must change nothing, the shape a retried or no-op turn
+				// takes (k=n is this family's own end-of-input case).
+				noop := AppendMessages(prefix, nil, opts)
+				noopBytes, err := MarshalMessages(noop)
+				if err != nil {
+					t.Fatalf("MarshalMessages: unexpected error: %v", err)
+				}
+				prefixBytes, err := MarshalMessages(prefix)
+				if err != nil {
+					t.Fatalf("MarshalMessages: unexpected error: %v", err)
+				}
+				if !bytes.Equal(noopBytes, prefixBytes) {
+					t.Fatalf("cut %d: appending an empty delta changed the prefix:\nprefix %s\nnoop   %s", k, prefixBytes, noopBytes)
+				}
+
+				// Cut 5 is the only single cut that lands inside the
+				// tool-RESULT run (both call_nyc and call_sf answered as
+				// turn2's own input, cut 5 falls between them) rather than
+				// at its edge, so it is the only one where the prefix
+				// already contains a tool message answering an id the
+				// prefix's own assistant turn also opened —
+				// unansweredCallIDs' delete-on-tool-message branch has
+				// nothing to delete at any OTHER legal cut in this fixture.
+				// Checked directly against the real function, not just the
+				// rendered outcome, so a mutation that stops deleting an
+				// already-answered id is caught here even on a fixture
+				// shape where the outcome happens to still match (see
+				// unansweredCallIDs' own doc comment for why a reused id
+				// would need a different fixture to expose the outcome
+				// itself diverging).
+				if k == 5 {
+					got := unansweredCallIDs(prefix)
+					if len(got) != 1 || got[0] != "call_sf" {
+						t.Fatalf("setup check: unansweredCallIDs at cut 5 = %v, want exactly [\"call_sf\"]: call_nyc's own answer already sits earlier in this same prefix and must be deleted from the open set, not merely never added", got)
+					}
+				}
+			} else {
+				// Documented divergence: splitting a single assistant
+				// turn's own output items apart fragments what should be
+				// ONE rendered message into more than one — see
+				// TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary
+				// for the general case pinned on its own fixture; this
+				// confirms THIS fixture's own illegal cuts take that same
+				// shape rather than some other, unexpected one.
+				if bytes.Equal(chunkedBytes, fullBytes) {
+					t.Fatalf("cut %d is contract-illegal (splits one assistant turn's own output) but matched a full render byte for byte: the documented divergence did not happen", k)
+				}
+				if len(chunked) <= len(full) {
+					t.Fatalf("cut %d: illegal cut produced %d messages, want strictly more than the full render's %d (a split turn must fragment, not merely reorder)", k, len(chunked), len(full))
+				}
+			}
+		})
 	}
 
-	afterTurn2Input := AppendMessages(afterTurn1, items[4:6], opts)
-	afterTurn2 := AppendMessages(afterTurn2Input, items[6:8], opts)
-	chunked := AppendMessages(afterTurn2, items[8:], opts)
+	// Exhaustive two-cut sweep: every (k1, k2) chain into three segments,
+	// legal iff BOTH its own cuts are individually legal. 66 = every way to
+	// choose two cut positions (with repetition, k1 <= k2) out of the 11
+	// available on a ten-item history; 45 of those never touch either
+	// illegal cut.
+	legalChains, totalChains := 0, 0
+	for k1 := 0; k1 <= n; k1++ {
+		for k2 := k1; k2 <= n; k2++ {
+			k1, k2 := k1, k2
+			totalChains++
+			wantLegal := legalAppendCut(items, k1) && legalAppendCut(items, k2)
+			if wantLegal {
+				legalChains++
+			}
+			t.Run(fmt.Sprintf("chain/k1=%d/k2=%d", k1, k2), func(t *testing.T) {
+				stage1 := RenderMessages(items[:k1], opts)
+				stage2 := AppendMessages(stage1, items[k1:k2], opts)
+				stage3 := AppendMessages(stage2, items[k2:], opts)
+				gotBytes, err := MarshalMessages(stage3)
+				if err != nil {
+					t.Fatalf("MarshalMessages: unexpected error: %v", err)
+				}
 
-	gotBytes, err := MarshalMessages(chunked)
-	if err != nil {
-		t.Fatalf("MarshalMessages (chunked render): unexpected error: %v", err)
+				if wantLegal {
+					if !bytes.Equal(gotBytes, fullBytes) {
+						t.Fatalf("chain (%d,%d) is contract-legal but diverged:\nfull %s\ngot  %s", k1, k2, fullBytes, gotBytes)
+					}
+				} else if bytes.Equal(gotBytes, fullBytes) {
+					t.Fatalf("chain (%d,%d) is contract-illegal but matched a full render byte for byte", k1, k2)
+				}
+			})
+		}
 	}
-	gotHash := PromptHash(chunked)
-
-	if !bytes.Equal(fullBytes, gotBytes) {
-		t.Fatalf("snapshot+delta rendering diverged from a full render (a bug here is in AppendMessages, not RenderMessages):\nfull    %s\nchunked %s", fullBytes, gotBytes)
+	if totalChains != 66 || legalChains != 45 {
+		t.Fatalf("setup check: two-cut sweep enumerated %d/%d legal/total chains, want 45/66 for conversation()'s own fixed shape", legalChains, totalChains)
 	}
-	if !bytes.Equal(fullHash, gotHash) {
-		t.Fatalf("PromptHash diverged between snapshot+delta and full render:\nfull    %x\nchunked %x", fullHash, gotHash)
-	}
+	t.Logf("two-cut sweep: %d/%d chains contract-legal", legalChains, totalChains)
 }
 
 // TestPropertyStorageRoundTripPreservesRenderedPrompt sends every item in
@@ -396,5 +582,32 @@ func TestPropertyConcatMessagesIsAssociative(t *testing.T) {
 	}
 	if !bytes.Equal(branchABefore, branchAAfter) {
 		t.Fatalf("a second ConcatMessages call sharing prefix's backing array changed an earlier call's already-returned result:\nbefore %s\nafter  %s", branchABefore, branchAAfter)
+	}
+
+	// The capacity check above only gives PREFIX spare capacity, which
+	// misses an implementation of the shape `if len(prefix) == 0 { return
+	// messages }`: with an empty prefix that returns messages' own backing
+	// array untouched, and every check above — including the capacity one —
+	// passes it undetected, since none of them ever call ConcatMessages with
+	// an empty prefix at all. Closed directly: mutate messages IN PLACE,
+	// at an index already inside the result's own visible bounds (not a
+	// spare-capacity position beyond it, which a slice's own length still
+	// hides regardless of aliasing), and confirm the earlier result is
+	// unaffected either way.
+	aliasArg := append([]ChatMessage(nil), messages[:2]...)
+	aliasResult := ConcatMessages(nil, aliasArg)
+	aliasBefore, err := MarshalMessages(aliasResult)
+	if err != nil {
+		t.Fatalf("MarshalMessages(aliasResult, before mutating messages): unexpected error: %v", err)
+	}
+
+	aliasArg[0] = ChatMessage{Role: ChatRoleUser, Content: json.RawMessage(`"mutated after the fact"`)}
+
+	aliasAfter, err := MarshalMessages(aliasResult)
+	if err != nil {
+		t.Fatalf("MarshalMessages(aliasResult, after mutating messages): unexpected error: %v", err)
+	}
+	if !bytes.Equal(aliasBefore, aliasAfter) {
+		t.Fatalf("ConcatMessages(nil, messages) aliases messages' own backing array: mutating messages after the call changed the already-returned result:\nbefore %s\nafter  %s", aliasBefore, aliasAfter)
 	}
 }
