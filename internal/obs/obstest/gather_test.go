@@ -1,11 +1,32 @@
 package obstest_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 )
+
+// recordingTB lets a test observe that a helper called Fatalf without that
+// call reaching the real *testing.T and aborting the test doing the
+// observing. Embedding testing.TB, rather than declaring a standalone
+// struct, is what makes this compile at all: TB carries an unexported
+// method only a value that already implements TB can provide, and the
+// enclosing test's own *testing.T is exactly such a value. Overriding only
+// Fatalf leaves every other method (Helper, Name, ...) forwarded to the
+// real *testing.T untouched.
+type recordingTB struct {
+	testing.TB
+	fatalMessages []string
+}
+
+func (r *recordingTB) Fatalf(format string, args ...any) {
+	r.fatalMessages = append(r.fatalMessages, fmt.Sprintf(format, args...))
+}
 
 // TestCounterValueReflectsIncrement proves CounterValue reads the live
 // counter rather than a cached or zero-valued stand-in: it moves by exactly
@@ -49,15 +70,74 @@ func TestCounterValueAbsentLabelComboReadsZero(t *testing.T) {
 	}
 }
 
-// TestCounterValueUnobservedVecFamilyReadsZero covers the other shape of
-// "never happened": obs.UnknownRoleTotal is registered at package init but
-// this file never calls WithLabelValues on it, so a CounterVec with no
-// child ever created contributes nothing to a Gather call and its family
-// is simply absent from the output, not present with a zero sample. That
-// has to read the same as an absent label combination on a populated
-// family: 0, not a failure.
+// scratchCounterVec registers a *prometheus.CounterVec under a name unique
+// to the calling test directly into obs.Registry, and unregisters it on
+// cleanup. Reusing a real obs.* production metric to prove "registered but
+// never observed reads 0" would make that proof depend on nothing else in
+// this test binary ever touching that specific metric — true today, but an
+// assumption a later test file added to this same package could silently
+// violate. A scratch collector scoped to one test function's stack frame
+// cannot be reached by any other test, so there is nothing to violate.
+func scratchCounterVec(t *testing.T, name string, labelNames ...string) *prometheus.CounterVec {
+	t.Helper()
+	c := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: obs.Namespace,
+		Name:      name,
+		Help:      "obstest scratch metric, registered and unregistered within one test.",
+	}, labelNames)
+	obs.Registry.MustRegister(c)
+	t.Cleanup(func() { obs.Registry.Unregister(c) })
+	return c
+}
+
+func scratchCounter(t *testing.T, name string) prometheus.Counter {
+	t.Helper()
+	c := prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: obs.Namespace,
+		Name:      name,
+		Help:      "obstest scratch metric, registered and unregistered within one test.",
+	})
+	obs.Registry.MustRegister(c)
+	t.Cleanup(func() { obs.Registry.Unregister(c) })
+	return c
+}
+
+func scratchHistogram(t *testing.T, name string) prometheus.Histogram {
+	t.Helper()
+	h := prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: obs.Namespace,
+		Name:      name,
+		Help:      "obstest scratch metric, registered and unregistered within one test.",
+		Buckets:   prometheus.DefBuckets,
+	})
+	obs.Registry.MustRegister(h)
+	t.Cleanup(func() { obs.Registry.Unregister(h) })
+	return h
+}
+
+func scratchGaugeVec(t *testing.T, name string, labelNames ...string) *prometheus.GaugeVec {
+	t.Helper()
+	g := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: obs.Namespace,
+		Name:      name,
+		Help:      "obstest scratch metric, registered and unregistered within one test.",
+	}, labelNames)
+	obs.Registry.MustRegister(g)
+	t.Cleanup(func() { obs.Registry.Unregister(g) })
+	return g
+}
+
+// TestCounterValueUnobservedVecFamilyReadsZero covers one shape of "never
+// happened": a CounterVec with no child ever created contributes nothing to
+// a Gather call, so its family is simply absent from the output, not
+// present with a zero sample. That has to read the same as an absent label
+// combination on a populated family: 0, not a failure. The scratch vec is
+// registered and never touched, so the family really is absent, not merely
+// absent of the specific role requested.
 func TestCounterValueUnobservedVecFamilyReadsZero(t *testing.T) {
-	got := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "system"})
+	scratchCounterVec(t, "obstest_scratch_unobserved_counter_vec", "role")
+
+	got := obstest.CounterValue(t, "obstest_scratch_unobserved_counter_vec", map[string]string{"role": "system"})
 	if got != 0 {
 		t.Fatalf("CounterValue for a family with no observed child = %v, want 0", got)
 	}
@@ -65,13 +145,14 @@ func TestCounterValueUnobservedVecFamilyReadsZero(t *testing.T) {
 
 // TestCounterValueUnobservedScalarReadsZero exercises the opposite
 // registration shape: a bare Counter (no labels) is a single collector
-// that is always present in Gather output, at value 0, from the moment the
-// package initializes it. obs.PromptHashMismatchTotal is never touched
-// anywhere in this file, so this proves the 0 comes from actually reading
-// the wire value of a real, populated family, not from the "family
-// missing" path the previous test exercises.
+// that is always present in Gather output, at value 0, from the moment it
+// is registered. This proves the 0 comes from actually reading the wire
+// value of a real, populated family, not from the "family missing" path
+// the previous test exercises.
 func TestCounterValueUnobservedScalarReadsZero(t *testing.T) {
-	got := obstest.CounterValue(t, "prompt_hash_mismatch_total", nil)
+	scratchCounter(t, "obstest_scratch_unobserved_counter")
+
+	got := obstest.CounterValue(t, "obstest_scratch_unobserved_counter", nil)
 	if got != 0 {
 		t.Fatalf("CounterValue for an untouched scalar counter = %v, want 0", got)
 	}
@@ -98,8 +179,8 @@ func TestCounterValueNameMustMatchFamilyExactly(t *testing.T) {
 // TestCounterValueMatchesLabelSubset proves a caller can select a series by
 // only the labels it cares about: the metric's own label set is a superset
 // of what was asked for. The endpoint value is unique to this test so the
-// subset query matches exactly one child regardless of what order Gather
-// happens to enumerate the family's other children in.
+// subset query matches exactly one child; the case where a subset query
+// matches more than one child is TestCounterValueMultiMatchFailsLoudly.
 func TestCounterValueMatchesLabelSubset(t *testing.T) {
 	const endpoint = "obstest_counter_subset_probe"
 	obs.RequestsTotal.WithLabelValues(endpoint, "204", "redis").Inc()
@@ -117,11 +198,47 @@ func TestCounterValueMatchesLabelSubset(t *testing.T) {
 	}
 }
 
+// TestCounterValueMultiMatchFailsLoudly proves an ambiguous subset query
+// fails the test rather than silently returning one of several candidates.
+// Three children share one label (endpoint) and differ in the other two;
+// querying by the shared label alone cannot pick a single series, and
+// Prometheus's own Gather sorts a family's metrics deterministically by
+// label value, so a "just return the first one" implementation would pass
+// this test's setup every single time it ran while still being wrong: it
+// would always resolve to the same lexicographically-smallest series
+// regardless of which one the caller meant, and that choice would only
+// ever change when an unrelated test added or removed a sibling series.
+func TestCounterValueMultiMatchFailsLoudly(t *testing.T) {
+	const endpoint = "obstest_multi_match_probe"
+	obs.RequestsTotal.WithLabelValues(endpoint, "200", "memory").Inc()
+	obs.RequestsTotal.WithLabelValues(endpoint, "404", "postgres").Inc()
+	obs.RequestsTotal.WithLabelValues(endpoint, "500", "redis").Inc()
+
+	stub := &recordingTB{TB: t}
+	got := obstest.CounterValue(stub, "requests_total", map[string]string{"endpoint": endpoint})
+
+	if len(stub.fatalMessages) != 1 {
+		t.Fatalf("Fatalf calls = %d, want exactly 1; messages: %v", len(stub.fatalMessages), stub.fatalMessages)
+	}
+	msg := stub.fatalMessages[0]
+	if !strings.Contains(msg, "3 series match") {
+		t.Errorf("failure message %q does not report the ambiguous match count", msg)
+	}
+	if !strings.Contains(msg, endpoint) {
+		t.Errorf("failure message %q does not name the ambiguous query", msg)
+	}
+	if got != 0 {
+		t.Errorf("CounterValue returned %v after an ambiguous match, want the unreachable-on-a-real-*testing.T placeholder 0", got)
+	}
+}
+
 // TestHistogramVisibleOnlyUnderExactLabelSet is the histogram-side proof
 // that a helper reading label state cannot mistake "some phase happened"
 // for "this exact phase happened": two label combinations differ only in
 // phase, one is observed once, and the other must stay at its true 0
-// forever, not borrow the observed one's count or sum.
+// forever, not borrow the observed one's count or sum. Both queries name
+// every label the metric carries, so this exercises the unambiguous path,
+// not the multi-match one.
 func TestHistogramVisibleOnlyUnderExactLabelSet(t *testing.T) {
 	const streaming = "false"
 	const observedPhase = "obstest_hist_probe_observed"
@@ -154,16 +271,17 @@ func TestHistogramVisibleOnlyUnderExactLabelSet(t *testing.T) {
 	}
 }
 
-// TestHistogramUnobservedScalarReadsZero mirrors the counter package's
-// registered-but-never-observed case for a labelless histogram:
-// obs.ChunkCPUSeconds is never observed anywhere in this file, so both its
-// count and sum must read back as the real, populated-family zero rather
-// than error.
+// TestHistogramUnobservedScalarReadsZero mirrors
+// TestCounterValueUnobservedScalarReadsZero for a labelless histogram: a
+// scratch histogram is registered and never observed, so both its count and
+// sum must read back as the real, populated-family zero rather than error.
 func TestHistogramUnobservedScalarReadsZero(t *testing.T) {
-	if got := obstest.HistogramCount(t, "chunk_cpu_seconds", nil); got != 0 {
+	scratchHistogram(t, "obstest_scratch_unobserved_histogram")
+
+	if got := obstest.HistogramCount(t, "obstest_scratch_unobserved_histogram", nil); got != 0 {
 		t.Fatalf("HistogramCount for an untouched histogram = %d, want 0", got)
 	}
-	if got := obstest.HistogramSum(t, "chunk_cpu_seconds", nil); got != 0 {
+	if got := obstest.HistogramSum(t, "obstest_scratch_unobserved_histogram", nil); got != 0 {
 		t.Fatalf("HistogramSum for an untouched histogram = %v, want 0", got)
 	}
 }
@@ -198,42 +316,72 @@ func TestGaugeValueAbsentLabelReadsZero(t *testing.T) {
 }
 
 // TestGaugeValueUnobservedVecFamilyReadsZero is the gauge counterpart of
-// TestCounterValueUnobservedVecFamilyReadsZero: obs.JobsQueueDepth is
-// never touched anywhere in this file, so its family is entirely absent
-// from Gather output.
+// TestCounterValueUnobservedVecFamilyReadsZero: a scratch GaugeVec is
+// registered and never touched, so its family is entirely absent from
+// Gather output.
 func TestGaugeValueUnobservedVecFamilyReadsZero(t *testing.T) {
-	got := obstest.GaugeValue(t, "jobs_queue_depth", map[string]string{"kind": "ingest"})
+	scratchGaugeVec(t, "obstest_scratch_unobserved_gauge_vec", "kind")
+
+	got := obstest.GaugeValue(t, "obstest_scratch_unobserved_gauge_vec", map[string]string{"kind": "ingest"})
 	if got != 0 {
 		t.Fatalf("GaugeValue for a family with no observed child = %v, want 0", got)
 	}
 }
 
-// TestValueHelperOnWrongMetricKindReadsZero pins the cross-type read as a
-// deliberate, safe 0 rather than a panic or a stale value borrowed from the
-// wrong oneof field: every helper here shares one lookup that returns the
-// matched wire metric regardless of which of counter, gauge or histogram it
-// actually is, and only the caller's own accessor call picks a shape out of
-// it. Each case seeds a real, populated child of one kind and reads it back
-// through a different kind's helper, so a regression that made the wrong
-// accessor panic, or made it return the right kind's value instead of 0,
-// would show up here rather than being indistinguishable from the
-// never-observed case every other test in this file exercises.
-func TestValueHelperOnWrongMetricKindReadsZero(t *testing.T) {
+// TestValueHelperOnWrongMetricKindFailsLoudly proves a helper asked for the
+// wrong Prometheus type on a real, populated series fails the test rather
+// than returning a number that looks plausible: every helper here shares
+// one lookup that finds the matched wire metric regardless of which of
+// counter, gauge or histogram it actually is, and only the caller's own
+// accessor picks a shape out of it, so this is what stops a wrongly typed
+// read from being indistinguishable from an absent series. Each case seeds
+// a real, populated child of one kind and reads it back through a
+// different kind's helper via a recordingTB, so the assertion is on the
+// Fatalf call itself (message names the metric and both kinds involved),
+// not merely on the still-executing return value.
+func TestValueHelperOnWrongMetricKindFailsLoudly(t *testing.T) {
 	const probe = "obstest_kind_mismatch_probe"
 	obs.RequestsTotal.WithLabelValues(probe, "200", "memory").Inc()
 	obs.RedisHitRatio.WithLabelValues(probe).Set(0.5)
 	obs.OverheadSeconds.WithLabelValues(probe, "false").Observe(0.25)
 
-	if got := obstest.GaugeValue(t, "requests_total", map[string]string{"endpoint": probe, "code": "200", "store": "memory"}); got != 0 {
-		t.Errorf("GaugeValue on a counter series = %v, want 0", got)
+	cases := []struct {
+		name        string
+		call        func(tb testing.TB) float64
+		wantMessage string
+	}{
+		{"gauge helper on a counter", func(tb testing.TB) float64 {
+			return obstest.GaugeValue(tb, "requests_total", map[string]string{"endpoint": probe, "code": "200", "store": "memory"})
+		}, "not a gauge"},
+		{"counter helper on a gauge", func(tb testing.TB) float64 {
+			return obstest.CounterValue(tb, "redis_hit_ratio", map[string]string{"cache": probe})
+		}, "not a counter"},
+		{"histogram count helper on a gauge", func(tb testing.TB) float64 {
+			return float64(obstest.HistogramCount(tb, "redis_hit_ratio", map[string]string{"cache": probe}))
+		}, "not a histogram"},
+		{"gauge helper on a histogram", func(tb testing.TB) float64 {
+			return obstest.GaugeValue(tb, "overhead_seconds", map[string]string{"phase": probe, "streaming": "false"})
+		}, "not a gauge"},
 	}
-	if got := obstest.CounterValue(t, "redis_hit_ratio", map[string]string{"cache": probe}); got != 0 {
-		t.Errorf("CounterValue on a gauge series = %v, want 0", got)
-	}
-	if got := obstest.HistogramCount(t, "redis_hit_ratio", map[string]string{"cache": probe}); got != 0 {
-		t.Errorf("HistogramCount on a gauge series = %v, want 0", got)
-	}
-	if got := obstest.GaugeValue(t, "overhead_seconds", map[string]string{"phase": probe, "streaming": "false"}); got != 0 {
-		t.Errorf("GaugeValue on a histogram series = %v, want 0", got)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &recordingTB{TB: t}
+			got := tc.call(stub)
+
+			if len(stub.fatalMessages) != 1 {
+				t.Fatalf("Fatalf calls = %d, want exactly 1; messages: %v", len(stub.fatalMessages), stub.fatalMessages)
+			}
+			msg := stub.fatalMessages[0]
+			if !strings.Contains(msg, probe) {
+				t.Errorf("failure message %q does not name the queried metric's own label value %q", msg, probe)
+			}
+			if !strings.Contains(msg, tc.wantMessage) {
+				t.Errorf("failure message %q does not contain %q", msg, tc.wantMessage)
+			}
+			if got != 0 {
+				t.Errorf("helper returned %v after a kind mismatch, want the unreachable-on-a-real-*testing.T placeholder 0", got)
+			}
+		})
 	}
 }
