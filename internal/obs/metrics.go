@@ -107,6 +107,21 @@ var (
 		Name:      "client_disconnect_midstream_total",
 		Help:      "Clients that went away before the terminating event.",
 	})
+
+	// LateRequestStateWriteTotal's "field" values are the RequestStateField*
+	// constants in phases.go. A write here means some goroutine tried to set
+	// a per-request field after accessLog had already sealed and read that
+	// request's own state back for its metric labels — most plausibly a
+	// background goroutine the handler spawned and did not wait for before
+	// returning, still holding a context whose value lookups reach the same
+	// state. The write is refused rather than applied, since the read it
+	// would have raced against has already happened; this counter is how an
+	// operator learns that happened instead of it vanishing silently.
+	LateRequestStateWriteTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "late_request_state_write_total",
+		Help:      "Marker calls that arrived after the request state had already been sealed.",
+	}, []string{"field"})
 )
 
 // Conversations, history and prefix reuse.

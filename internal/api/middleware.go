@@ -120,13 +120,19 @@ func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
 			r = r.WithContext(withRequestState(obs.WithLogger(r.Context(), reqLog), state))
 
 			defer func() {
+				// Sealing first, before anything else in this func, keeps the
+				// window in which a marker call from some other goroutine could
+				// still land in state as small as the deferred func's own first
+				// line: everything below reads a state that cannot change again.
+				state.seal()
+
 				status := rec.statusOr(http.StatusOK)
 				endpoint := routePattern(r)
 				elapsed := time.Since(start)
 
 				obs.RequestsTotal.WithLabelValues(endpoint, strconv.Itoa(status), storeLabel(r)).Inc()
 				if !rec.firstByte.IsZero() {
-					obs.TTFBSeconds.WithLabelValues(endpoint, obs.BoolLabel(isStreamingRequest(r))).
+					obs.TTFBSeconds.WithLabelValues(endpoint, streamingLabel(r)).
 						Observe(rec.firstByte.Sub(start).Seconds())
 				}
 
@@ -173,11 +179,13 @@ func routePattern(r *http.Request) string {
 // a stray "?store=" on the URL is not the same claim as the body actually
 // making it and must not override an unset state with a guess.
 func storeLabel(r *http.Request) string {
-	if st := requestStateFrom(r.Context()); st != nil && st.StoreSet {
-		return obs.BoolLabel(st.Store)
+	if st := requestStateFrom(r.Context()); st != nil {
+		if store, ok := st.storeSnapshot(); ok {
+			return obs.BoolLabel(store)
+		}
 	}
 	if r.Method != http.MethodGet {
-		return obs.StoreUnset
+		return obs.Unset
 	}
 	switch r.URL.Query().Get("store") {
 	case "true":
@@ -185,18 +193,24 @@ func storeLabel(r *http.Request) string {
 	case "false":
 		return obs.BoolLabel(false)
 	default:
-		return obs.StoreUnset
+		return obs.Unset
 	}
 }
 
-// isStreamingRequest reports whether the handler is serving this request as
-// an SSE stream. Request state, once a handler has parsed enough of the
-// request to fill it in, is authoritative; the query string is the
-// fallback for a request whose context never carried a state at all, for
-// example a handler exercised outside the full middleware chain.
-func isStreamingRequest(r *http.Request) bool {
+// streamingLabel reports whether the handler served this request as an SSE
+// stream, mirroring storeLabel's three-state shape: "true"/"false" once a
+// handler has determined it, "unset" for a request whose handler never got
+// that far — an authentication failure or a validation error ahead of the
+// body field that would have supplied the answer, for instance — and the
+// query string only as a fallback for a request whose context never
+// carried a state at all, for example a handler exercised outside the full
+// middleware chain.
+func streamingLabel(r *http.Request) string {
 	if st := requestStateFrom(r.Context()); st != nil {
-		return st.Streaming
+		if streaming, ok := st.streamingSnapshot(); ok {
+			return obs.BoolLabel(streaming)
+		}
+		return obs.Unset
 	}
-	return r.URL.Query().Get("stream") == "true"
+	return obs.BoolLabel(r.URL.Query().Get("stream") == "true")
 }

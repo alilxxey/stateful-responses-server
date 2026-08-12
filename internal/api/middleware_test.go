@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
@@ -13,21 +14,22 @@ import (
 // TestRequestStateCarriesOwnerAndBearer exercises context.go's own storage
 // contract directly, with no HTTP layer in between: markOwner is the only
 // marker that touches OwnerID and Bearer, and both fields must come back
-// out of requestStateFrom exactly as given, not merely non-empty.
+// out of ownerSnapshot exactly as given, not merely non-empty.
 func TestRequestStateCarriesOwnerAndBearer(t *testing.T) {
-	ctx := withRequestState(context.Background(), &requestState{})
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
 
 	markOwner(ctx, "owner-77", "sk-test-bearer-91")
 
-	st := requestStateFrom(ctx)
-	if st == nil {
+	if requestStateFrom(ctx) == nil {
 		t.Fatal("requestStateFrom returned nil after withRequestState attached a state")
 	}
-	if st.OwnerID != "owner-77" {
-		t.Fatalf("OwnerID = %q, want %q", st.OwnerID, "owner-77")
+	ownerID, bearer := st.ownerSnapshot()
+	if ownerID != "owner-77" {
+		t.Fatalf("OwnerID = %q, want %q", ownerID, "owner-77")
 	}
-	if st.Bearer != "sk-test-bearer-91" {
-		t.Fatalf("Bearer = %q, want %q", st.Bearer, "sk-test-bearer-91")
+	if bearer != "sk-test-bearer-91" {
+		t.Fatalf("Bearer = %q, want %q", bearer, "sk-test-bearer-91")
 	}
 }
 
@@ -41,31 +43,37 @@ func TestRequestStateCarriesOwnerAndBearer(t *testing.T) {
 // state's fields, which the second block below would catch.
 func TestMarkersNoOpOnBareContext(t *testing.T) {
 	bare := context.Background()
-	unrelated := withRequestState(context.Background(), &requestState{})
+	st := &requestState{}
+	unrelated := withRequestState(context.Background(), st)
 
 	markOwner(bare, "owner-should-not-attach", "bearer-should-not-attach")
 	markStore(bare, true)
 	markStreaming(bare, true)
 
-	if st := requestStateFrom(bare); st != nil {
-		t.Fatalf("requestStateFrom(bare context) = %+v, want nil: nothing ever attached a state to it", st)
+	if got := requestStateFrom(bare); got != nil {
+		t.Fatalf("requestStateFrom(bare context) = %+v, want nil: nothing ever attached a state to it", got)
+	}
+	if got := requestStateFrom(unrelated); got != st {
+		t.Fatalf("requestStateFrom(unrelated) = %p, want %p: the marker calls on bare must not have redirected this context's own lookup", got, st)
 	}
 
-	st := requestStateFrom(unrelated)
-	if st.OwnerID != "" || st.Bearer != "" || st.Store || st.StoreSet || st.Streaming {
-		t.Fatalf("unrelated context's state changed after marking a bare one: %+v, want the zero value", st)
+	ownerID, bearer := st.ownerSnapshot()
+	store, storeSet := st.storeSnapshot()
+	streaming, streamingSet := st.streamingSnapshot()
+	if ownerID != "" || bearer != "" || store || storeSet || streaming || streamingSet {
+		t.Fatalf("unrelated context's state changed after marking a bare one: owner=%q bearer=%q store=%v/%v streaming=%v/%v, want every field at its zero value",
+			ownerID, bearer, store, storeSet, streaming, streamingSet)
 	}
 }
 
 // TestAccessLogRecordsMarkedStoreAndStreamingLabels exercises the real
 // production wiring, not a copy of it: accessLog is what attaches the
-// state in the first place, and storeLabel/isStreamingRequest are what
-// read it back in accessLog's own deferred func after the handler
-// returns. A handler that calls markOwner, markStore(false) and
-// markStreaming(true) before returning must produce a
-// requests_total{store="false"} observation and a
-// ttfb_seconds{streaming="true"} observation, not the labels accessLog
-// would have guessed at entry.
+// state in the first place, and storeLabel/streamingLabel are what read it
+// back in accessLog's own deferred func after the handler returns. A
+// handler that calls markOwner, markStore(false) and markStreaming(true)
+// before returning must produce a requests_total{store="false"}
+// observation and a ttfb_seconds{streaming="true"} observation, not the
+// labels accessLog would have guessed at entry.
 func TestAccessLogRecordsMarkedStoreAndStreamingLabels(t *testing.T) {
 	handler := accessLog(slog.Default())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		markOwner(r.Context(), "owner-mark", "bearer-mark")
@@ -140,5 +148,154 @@ func TestAccessLogStoreLabelFallsBackToQueryOnlyForGET(t *testing.T) {
 				t.Fatalf("requests_total{endpoint=%s,code=200,store=%s} = %v, want %v", endpoint, c.want, after, before+1)
 			}
 		})
+	}
+}
+
+// TestAccessLogStreamingLabelDistinguishesFalseFromUnset is streamingLabel's
+// counterpart to storeLabel's tri-state coverage. A handler that decodes a
+// body naming stream=false and calls markStreaming(false) has genuinely
+// decided; a handler that never gets that far — an authentication failure
+// or a validation error ahead of the field that would have supplied the
+// answer, modelled here by a handler that just answers without calling any
+// marker — has not decided anything. The two must land in different
+// ttfb_seconds buckets, not the same "false" one: collapsing them was
+// exactly the bug this metric existed to fix for store, left open here
+// until now.
+func TestAccessLogStreamingLabelDistinguishesFalseFromUnset(t *testing.T) {
+	decided := accessLog(slog.Default())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		markStreaming(r.Context(), false)
+		w.WriteHeader(http.StatusOK)
+	}))
+	neverAsked := accessLog(slog.Default())(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+
+	falseLabels := map[string]string{"endpoint": "POST other", "streaming": "false"}
+	unsetLabels := map[string]string{"endpoint": "POST other", "streaming": "unset"}
+
+	falseBefore := obstest.HistogramCount(t, "ttfb_seconds", falseLabels)
+	unsetBefore := obstest.HistogramCount(t, "ttfb_seconds", unsetLabels)
+
+	decided.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/streaming-decided-false", nil))
+	neverAsked.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/streaming-never-asked", nil))
+
+	falseAfter := obstest.HistogramCount(t, "ttfb_seconds", falseLabels)
+	unsetAfter := obstest.HistogramCount(t, "ttfb_seconds", unsetLabels)
+
+	if falseAfter != falseBefore+1 {
+		t.Fatalf("ttfb_seconds{streaming=false} count = %v, want %v: an explicit markStreaming(false) must land in the false bucket",
+			falseAfter, falseBefore+1)
+	}
+	if unsetAfter != unsetBefore+1 {
+		t.Fatalf("ttfb_seconds{streaming=unset} count = %v, want %v: a handler that never called markStreaming must land in the unset bucket, not false",
+			unsetAfter, unsetBefore+1)
+	}
+}
+
+// TestRequestStateLateMarkerFromDetachedGoroutineIsRefusedAndCounted
+// reproduces the shape a background persistence task is expected to use: a
+// goroutine spawned from inside the handler, not waited on before the
+// handler returns, holding a context.WithoutCancel derived from the
+// request's own context. WithoutCancel strips cancellation but not value
+// lookups, so the exact *requestState accessLog attached stays reachable
+// through it — including after accessLog's own deferred func has already
+// sealed and read that state back for this request's metrics, which by
+// the time ServeHTTP returns to this test has already happened. A marker
+// call arriving on that pointer this late must not silently apply, and
+// must show up as a LateRequestStateWriteTotal observation rather than
+// vanish.
+func TestRequestStateLateMarkerFromDetachedGoroutineIsRefusedAndCounted(t *testing.T) {
+	var detachedCtx context.Context
+
+	handler := accessLog(slog.Default())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		detachedCtx = context.WithoutCancel(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	before := obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": "store"})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/detached-marker", nil))
+	// accessLog's deferred func has already run to completion by the time
+	// ServeHTTP returns here — sealing state is the first thing it does,
+	// synchronously, in the same goroutine, before this call returns.
+
+	st := requestStateFrom(detachedCtx)
+	if st == nil {
+		t.Fatal("requestStateFrom(detachedCtx) = nil, want the same state accessLog attached: this is what makes the hazard real")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		markStore(detachedCtx, true)
+	}()
+	<-done
+
+	store, ok := st.storeSnapshot()
+	if ok || store {
+		t.Fatalf("storeSnapshot() = (%v, %v), want (false, false): a marker call arriving after sealing must not apply", store, ok)
+	}
+
+	after := obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": "store"})
+	if after != before+1 {
+		t.Fatalf("late_request_state_write_total{field=store} = %v, want %v: a marker call after sealing must be counted, not silently dropped",
+			after, before+1)
+	}
+}
+
+// TestRequestStateSealAndMarkersAreRaceFreeUnderConcurrency hammers a
+// single requestState from many goroutines racing an actual seal call —
+// the shape -race needs to exercise the locks this file takes under real
+// contention, rather than the deterministically sequenced-after call in
+// TestRequestStateLateMarkerFromDetachedGoroutineIsRefusedAndCounted. It
+// does not assert which markers land before or after seal: that split is
+// legitimately nondeterministic by construction. What must hold regardless
+// of how the race resolves is that every marker call is accounted for
+// exactly once — either it applied (StoreSet ends up true) or it was
+// counted late — and that storeSnapshot's own answer agrees with the
+// counter about which of those happened.
+func TestRequestStateSealAndMarkersAreRaceFreeUnderConcurrency(t *testing.T) {
+	const n = 50
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
+
+	before := obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": "store"})
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			markStore(ctx, true)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		st.seal()
+	}()
+
+	close(start)
+	wg.Wait()
+
+	after := obstest.CounterValue(t, "late_request_state_write_total", map[string]string{"field": "store"})
+	lateCount := after - before
+	if lateCount < 0 || lateCount > n {
+		t.Fatalf("late_request_state_write_total{field=store} grew by %v, want between 0 and %d", lateCount, n)
+	}
+
+	store, ok := st.storeSnapshot()
+	if lateCount == n {
+		if ok {
+			t.Fatalf("storeSnapshot() = (%v, %v), want ok=false: every one of %d marker calls was counted as late, so none should have applied", store, ok, n)
+		}
+	} else if !ok || !store {
+		t.Fatalf("storeSnapshot() = (%v, %v), want (true, true): only %v of %d marker calls were counted as late, so at least one must have applied",
+			store, ok, lateCount, n)
 	}
 }

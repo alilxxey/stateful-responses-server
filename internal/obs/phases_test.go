@@ -53,14 +53,31 @@ func TestPhaseConstantsEqualLiterals(t *testing.T) {
 	}
 }
 
-// TestStoreUnsetConstantEqualsLiteral pins RequestsTotal's third "store"
-// label value the same way TestPhaseConstantsEqualLiterals pins the phase
-// names: against its own literal, not derived from the constant itself, so
-// a rename of the exported symbol that silently changed the value on the
+// TestUnsetConstantEqualsLiteral pins the shared third value for any
+// boolean-shaped label (RequestsTotal's "store", TTFBSeconds' "streaming")
+// the same way TestPhaseConstantsEqualLiterals pins the phase names:
+// against its own literal, not derived from the constant itself, so a
+// rename of the exported symbol that silently changed the value on the
 // wire would fail here.
-func TestStoreUnsetConstantEqualsLiteral(t *testing.T) {
-	if obs.StoreUnset != "unset" {
-		t.Fatalf("StoreUnset = %q, want %q", obs.StoreUnset, "unset")
+func TestUnsetConstantEqualsLiteral(t *testing.T) {
+	if obs.Unset != "unset" {
+		t.Fatalf("Unset = %q, want %q", obs.Unset, "unset")
+	}
+}
+
+// TestRequestStateFieldConstantsEqualLiterals pins
+// LateRequestStateWriteTotal's "field" vocabulary the same way: against its
+// own literals, not derived from the constants themselves.
+func TestRequestStateFieldConstantsEqualLiterals(t *testing.T) {
+	cases := []struct{ got, want string }{
+		{obs.RequestStateFieldOwner, "owner"},
+		{obs.RequestStateFieldStore, "store"},
+		{obs.RequestStateFieldStreaming, "streaming"},
+	}
+	for _, c := range cases {
+		if c.got != c.want {
+			t.Fatalf("request state field constant = %q, want %q", c.got, c.want)
+		}
 	}
 }
 
@@ -68,8 +85,9 @@ func TestStoreUnsetConstantEqualsLiteral(t *testing.T) {
 // counterpart of TestPhaseConstantsEqualLiterals, over the full nine-value
 // vocabulary this package is now the one place to read: the six already
 // wired to a real caller (internal/api's Emitter and StreamGate,
-// cmd/server's shutdown drain) and the three still-unused ones the brief
-// asked for as scaffolding.
+// cmd/server's shutdown drain) and the three not called from anywhere in
+// this tree yet, named here as constants rather than left for a future
+// caller to invent as bare literals beside this block.
 func TestTerminationConstantsEqualLiterals(t *testing.T) {
 	cases := []struct{ got, want string }{
 		{obs.TerminationCompleted, "completed"},

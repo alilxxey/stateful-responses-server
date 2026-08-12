@@ -39,15 +39,26 @@ const (
 	BlobKindDelta    = "delta"
 )
 
-// StoreUnset is RequestsTotal's "store" label value for a request whose
-// handler never determined whether the turn was stateful before the
-// access-log middleware's deferred read runs: a request that errored or
-// panicked before its own body-parsing reached that answer, or a route
-// with no store concept to report at all. "true" and "false", the label's
-// other two values, come from BoolLabel once a handler does know; folding
-// this third state into "false" would misreport a request nobody actually
-// classified as one this service chose, on purpose, to serve statelessly.
-const StoreUnset = "unset"
+// Unset is the third value for a boolean-shaped label whose other two
+// values come from BoolLabel, used wherever a request's own handler never
+// determined the true/false answer before the access-log middleware's
+// deferred read runs: an auth failure or a validation error ahead of the
+// body-parsing that would have supplied it, a panic, or a route with no
+// concept of the label to report at all. RequestsTotal's "store" label and
+// TTFBSeconds' "streaming" label both use it, for the same reason on
+// both: folding that state into BoolLabel's "false" would misreport a
+// request nobody actually classified as one this service chose, on
+// purpose, to handle the false way.
+const Unset = "unset"
+
+// Field names for LateRequestStateWriteTotal's "field" label: which
+// per-request field a marker call tried to set after that request's own
+// state had already been sealed and read back for its metrics.
+const (
+	RequestStateFieldOwner     = "owner"
+	RequestStateFieldStore     = "store"
+	RequestStateFieldStreaming = "streaming"
+)
 
 // Termination reasons for StreamTerminationsTotal's "reason" label. This
 // block is the metric's one enumerable source: every caller that increments

@@ -1,6 +1,11 @@
 package api
 
-import "context"
+import (
+	"context"
+	"sync"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+)
 
 // requestState carries facts a handler only learns while it runs, for the
 // metrics middleware to read back out once the handler has already
@@ -17,30 +22,41 @@ import "context"
 // that record back after the handler returns, so the label describes what
 // actually happened rather than what the middleware assumed on the way in.
 //
-// StoreSet exists because Store's own zero value, false, is a legitimate
-// answer a handler can give on purpose, and is indistinguishable from
-// "never asked" without a second field. Streaming carries no such flag:
-// its zero value, false, is already the right default for a request whose
-// handler has not determined otherwise, so there is no third state for it
-// to express.
+// StoreSet and StreamingSet exist because Store's and Streaming's own zero
+// value, false, is a legitimate answer a handler can give on purpose, and
+// is indistinguishable from "never asked" without a second field: a
+// request that fails before the handler reaches the marker call that would
+// have supplied the real answer — an authentication error, a validation
+// failure ahead of the body field that names it — must report that it
+// never decided, not a guessed false.
 //
-// A requestState is created once per request, attached to that request's
-// context, and mutated in place by whichever handler goroutine owns it.
-// The metrics middleware reads it back in a deferred func that runs after
-// next.ServeHTTP returns. That return is the synchronization: Go's memory
-// model guarantees a function's writes are visible to its own caller once
-// it returns, with no lock or atomic required, as long as only that one
-// goroutine ever touches the state. A handler that hands the state, or a
-// context carrying it, to a goroutine it does not wait on before returning
-// puts a write on the wrong side of that edge, and the read may or may not
-// see it.
+// A requestState is created once per request and attached to that
+// request's context, but nothing about the context it travels on limits it
+// to one goroutine. A handler is free to spawn work it does not wait for
+// before returning, on a context derived from the request's own —
+// context.WithoutCancel, for instance, detaches cancellation but not value
+// lookups, so the exact same *requestState stays reachable through it. mu
+// is what makes that safe rather than merely undocumented: every field
+// read and every field write goes through it. seal is the other half —
+// accessLog's deferred func calls it, once, as the first thing it does,
+// before reading any field for this request's own metric labels. A marker
+// call that acquires the lock afterward, from any goroutine, finds sealed
+// already true and is refused: the value it carried is not applied, and
+// LateRequestStateWriteTotal counts it by field instead, so a caller that
+// reaches a requestState after its request has already been accounted for
+// finds out from a metric on its very first request rather than losing the
+// value in silence.
 type requestState struct {
+	mu     sync.Mutex
+	sealed bool
+
 	OwnerID string
 	Bearer  string
 
-	Store     bool
-	StoreSet  bool
-	Streaming bool
+	Store        bool
+	StoreSet     bool
+	Streaming    bool
+	StreamingSet bool
 }
 
 type requestStateKey struct{}
@@ -59,32 +75,93 @@ func requestStateFrom(ctx context.Context) *requestState {
 	return st
 }
 
+// seal freezes st against further writes. See requestState's own doc
+// comment for why this exists and what happens to a marker call that
+// reaches st afterward.
+func (st *requestState) seal() {
+	st.mu.Lock()
+	st.sealed = true
+	st.mu.Unlock()
+}
+
+// storeSnapshot returns Store and StoreSet under lock, for a reader that
+// must not itself hold requestState's mutex across unrelated work, such as
+// a metric WithLabelValues call or a query-string fallback.
+func (st *requestState) storeSnapshot() (store, ok bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.Store, st.StoreSet
+}
+
+// streamingSnapshot is storeSnapshot's Streaming/StreamingSet counterpart.
+func (st *requestState) streamingSnapshot() (streaming, ok bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.Streaming, st.StreamingSet
+}
+
+// ownerSnapshot returns OwnerID and Bearer under lock.
+func (st *requestState) ownerSnapshot() (ownerID, bearer string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.OwnerID, st.Bearer
+}
+
 // markOwner records the caller identity an authenticator resolved for this
 // request. It is a no-op when ctx carries no requestState, so a handler
 // exercised outside the full middleware stack can call it unconditionally
-// instead of guarding every call site on whether the state exists.
+// instead of guarding every call site on whether the state exists. See
+// requestState's own doc comment for what happens when this arrives after
+// sealing.
 func markOwner(ctx context.Context, ownerID, bearer string) {
-	if st := requestStateFrom(ctx); st != nil {
-		st.OwnerID = ownerID
-		st.Bearer = bearer
+	st := requestStateFrom(ctx)
+	if st == nil {
+		return
 	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sealed {
+		obs.LateRequestStateWriteTotal.WithLabelValues(obs.RequestStateFieldOwner).Inc()
+		return
+	}
+	st.OwnerID = ownerID
+	st.Bearer = bearer
 }
 
 // markStore records whether this turn is stateful, once the handler has
 // parsed the request body far enough to know. See requestState's own doc
-// comment for why this also sets StoreSet rather than leaving the true/false
-// answer to be inferred from Store alone.
+// comment for why this also sets StoreSet, and for what happens when this
+// arrives after sealing.
 func markStore(ctx context.Context, store bool) {
-	if st := requestStateFrom(ctx); st != nil {
-		st.Store = store
-		st.StoreSet = true
+	st := requestStateFrom(ctx)
+	if st == nil {
+		return
 	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sealed {
+		obs.LateRequestStateWriteTotal.WithLabelValues(obs.RequestStateFieldStore).Inc()
+		return
+	}
+	st.Store = store
+	st.StoreSet = true
 }
 
 // markStreaming records whether the handler is serving this request as an
-// SSE stream, once it has parsed enough of the request to know.
+// SSE stream, once it has parsed enough of the request to know. See
+// requestState's own doc comment for why this also sets StreamingSet, and
+// for what happens when this arrives after sealing.
 func markStreaming(ctx context.Context, streaming bool) {
-	if st := requestStateFrom(ctx); st != nil {
-		st.Streaming = streaming
+	st := requestStateFrom(ctx)
+	if st == nil {
+		return
 	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sealed {
+		obs.LateRequestStateWriteTotal.WithLabelValues(obs.RequestStateFieldStreaming).Inc()
+		return
+	}
+	st.Streaming = streaming
+	st.StreamingSet = true
 }
