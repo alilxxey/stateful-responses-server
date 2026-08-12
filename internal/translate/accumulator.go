@@ -606,8 +606,10 @@ type callState struct {
 //     openReasoning, openMessage, openCall, or openNone if the turn's own
 //     last real event already closed everything — closes with a status
 //     that depends on FinishReason(): ItemStatusIncomplete when it is
-//     exactly FinishLength (the model hit its output cap mid-item, a
-//     normal, documented outcome, not an error), and
+//     exactly FinishLength (the model hit its output cap mid-item — a
+//     normal outcome, not an error: the client's own requested token limit
+//     ending generation partway through, never a failure of the model or
+//     this service), and
 //     ItemStatusCompleted for every other case (FinishStop, FinishToolCalls,
 //     FinishContentFilter, or the stream simply disconnecting with no
 //     finish reason at all) — the same status every mid-stream transition

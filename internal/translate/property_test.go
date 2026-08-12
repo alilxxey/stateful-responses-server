@@ -75,11 +75,14 @@ func renderAndHash(t *testing.T, items []HistoryItem, opts RenderOptions) ([]byt
 // different failure and neither substitutes for the other:
 //
 //   - Two INDEPENDENTLY built copies of the same conversation (separate
-//     struct trees) must render to identical bytes and hash. This direction
-//     catches cross-call state — a package-level variable, an accidentally
-//     shared cache — that would make renders of two freshly allocated,
-//     structurally identical conversations disagree with each other even
-//     though neither copy's own memory is ever touched.
+//     struct trees, at different addresses) must render to identical bytes
+//     and hash. This is the only direction that can tell a render that is a
+//     pure function of VALUES apart from one that is a function of
+//     ALLOCATION IDENTITY too: a render that embedded an item's own pointer,
+//     or branched on it, would render two structurally identical items
+//     differently depending on which one happened to land at which address,
+//     and the direction below would never expose that, since it always
+//     renders the exact same allocation both times.
 //   - The SAME slice, rendered twice in a row, must also produce identical
 //     bytes and hash. This direction, and only this one, catches a render
 //     that writes into an item's own pointer fields in place: two
@@ -220,6 +223,48 @@ func legalAppendCut(items []HistoryItem, k int) bool {
 	prev, next := items[k-1], items[k]
 	sameOutputTurn := prev.ResponseID == next.ResponseID && prev.Origin == next.Origin && prev.Origin == originOutput
 	return !sameOutputTurn
+}
+
+// countingOpts mirrors strictOpts' three render-time drift callbacks but
+// counts instead of failing outright: strictOpts' own t.Errorf wiring
+// already fails the whole test the instant one of them fires, which is
+// enough to catch a genuine regression but attributes the failure to
+// whichever subtest happens to be running when the shared *testing.T
+// closure fires, not to the specific chain that produced it, and gives no
+// number to assert on. A fresh counter per call gives the caller its own,
+// correctly attributed assertion instead.
+func countingOpts(instructions string) (RenderOptions, *int) {
+	n := 0
+	return RenderOptions{
+		Instructions:    &instructions,
+		OnUnknownRole:   func(string) { n++ },
+		OnUnknownItem:   func(string) { n++ },
+		OnUnknownCallID: func(string) { n++ },
+	}, &n
+}
+
+// historyItemAtoms extracts every distinct piece of text conversation()'s
+// own items themselves carry — independent of which ChatMessage boundary
+// any of it ends up inside once rendered. Used only to tell a cut that
+// merely fragments or reorders a turn apart from one that drops data
+// outright: fragmentation changes WHERE an atom lands, never WHETHER it
+// appears somewhere in the render at all.
+func historyItemAtoms(items []HistoryItem) []string {
+	var atoms []string
+	for _, hi := range items {
+		it := hi.Item
+		switch {
+		case it.Message != nil:
+			atoms = append(atoms, renderContentText(it.Message.Content))
+		case it.Reasoning != nil:
+			atoms = append(atoms, reasoningText(it.Reasoning))
+		case it.FunctionCall != nil:
+			atoms = append(atoms, it.FunctionCall.CallID, it.FunctionCall.Name, it.FunctionCall.Arguments)
+		case it.FunctionCallOutput != nil:
+			atoms = append(atoms, it.FunctionCallOutput.CallID, it.FunctionCallOutput.Output)
+		}
+	}
+	return atoms
 }
 
 // TestPropertySnapshotPlusDeltasMatchesFullRender is the chunking-invariance
@@ -366,13 +411,18 @@ func TestPropertySnapshotPlusDeltasMatchesFullRender(t *testing.T) {
 					}
 				}
 			} else {
-				// Documented divergence: splitting a single assistant
-				// turn's own output items apart fragments what should be
-				// ONE rendered message into more than one — see
+				// Documented divergence: an illegal cut splits apart items
+				// that belong to ONE accumulated assistant turn. On its
+				// own, a single cut like this one fragments that turn into
+				// two separate messages — see
 				// TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary
-				// for the general case pinned on its own fixture; this
-				// confirms THIS fixture's own illegal cuts take that same
-				// shape rather than some other, unexpected one.
+				// for the general case pinned on its own fixture. That is
+				// the MILD end of what an illegal cut can do: the two-cut
+				// sweep below shows the worse shape two of them compound
+				// into, an open call stranded behind a second assistant
+				// turn rather than merely split into a message of its own.
+				// This confirms THIS fixture's own single illegal cuts take
+				// the fragmenting shape, not the stranding one.
 				if bytes.Equal(chunkedBytes, fullBytes) {
 					t.Fatalf("cut %d is contract-illegal (splits one assistant turn's own output) but matched a full render byte for byte: the documented divergence did not happen", k)
 				}
@@ -388,6 +438,23 @@ func TestPropertySnapshotPlusDeltasMatchesFullRender(t *testing.T) {
 	// choose two cut positions (with repetition, k1 <= k2) out of the 11
 	// available on a ten-item history; 45 of those never touch either
 	// illegal cut.
+	//
+	// An illegal chain is free to diverge from a full render — that
+	// divergence is the contract violation callers are warned against — but
+	// "diverges" alone says nothing about HOW: catastrophic misrouting and
+	// benign reordering both satisfy mere non-equality equally well.
+	// Cutting at both 3 and 4 is the concrete worst case: call_nyc's own
+	// function_call lands in one assistant message and call_sf's in a
+	// SECOND, separate one, so both results end up filed after the second
+	// turn instead of immediately after the calls that opened them — an
+	// open call stranded across an intervening assistant turn, which this
+	// package's own positional tool-result matching (see RenderMessages'
+	// Turn boundary rules) would misroute. Nothing about that divergence is
+	// asserted false below; what IS asserted is that misuse can never get
+	// WORSE than it: no genuine drift callback fires, no content the
+	// conversation actually carried goes missing, and the result is never
+	// strictly fewer messages than a correct render has.
+	atoms := historyItemAtoms(items)
 	legalChains, totalChains := 0, 0
 	for k1 := 0; k1 <= n; k1++ {
 		for k2 := k1; k2 <= n; k2++ {
@@ -398,20 +465,50 @@ func TestPropertySnapshotPlusDeltasMatchesFullRender(t *testing.T) {
 				legalChains++
 			}
 			t.Run(fmt.Sprintf("chain/k1=%d/k2=%d", k1, k2), func(t *testing.T) {
-				stage1 := RenderMessages(items[:k1], opts)
-				stage2 := AppendMessages(stage1, items[k1:k2], opts)
-				stage3 := AppendMessages(stage2, items[k2:], opts)
+				chainOpts, drift := countingOpts(*opts.Instructions)
+				stage1 := RenderMessages(items[:k1], chainOpts)
+				stage2 := AppendMessages(stage1, items[k1:k2], chainOpts)
+				stage3 := AppendMessages(stage2, items[k2:], chainOpts)
 				gotBytes, err := MarshalMessages(stage3)
 				if err != nil {
 					t.Fatalf("MarshalMessages: unexpected error: %v", err)
+				}
+
+				if *drift != 0 {
+					t.Fatalf("chain (%d,%d): %d unknown-drift callback(s) fired (ghost call id, unrecognised role or item): a well-formed conversation must never trigger these regardless of where it is cut", k1, k2, *drift)
 				}
 
 				if wantLegal {
 					if !bytes.Equal(gotBytes, fullBytes) {
 						t.Fatalf("chain (%d,%d) is contract-legal but diverged:\nfull %s\ngot  %s", k1, k2, fullBytes, gotBytes)
 					}
-				} else if bytes.Equal(gotBytes, fullBytes) {
+					return
+				}
+
+				if bytes.Equal(gotBytes, fullBytes) {
 					t.Fatalf("chain (%d,%d) is contract-illegal but matched a full render byte for byte", k1, k2)
+				}
+				if len(stage3) < len(full) {
+					t.Fatalf("chain (%d,%d): illegal chain produced %d messages, fewer than the full render's %d: a cut may fragment or misorder a turn, but must never lose a whole message", k1, k2, len(stage3), len(full))
+				}
+				for _, atom := range atoms {
+					if atom == "" {
+						continue
+					}
+					// Searched for in its JSON-ENCODED form (quotes and all),
+					// not the raw atom: an atom like a function_call's own
+					// arguments string is itself JSON text, and wherever it
+					// lands on the wire it is embedded as a plain STRING
+					// field's value, with its own quotes backslash-escaped —
+					// exactly what json.Marshal produces, and exactly what a
+					// raw substring search would never match against.
+					encoded, err := json.Marshal(atom)
+					if err != nil {
+						t.Fatalf("json.Marshal(%q): unexpected error: %v", atom, err)
+					}
+					if !bytes.Contains(gotBytes, encoded) {
+						t.Fatalf("chain (%d,%d): lost content %q entirely, not found anywhere in the illegal render: a cut may reorder or fragment a turn, but must never drop what the conversation actually said", k1, k2, atom)
+					}
 				}
 			})
 		}

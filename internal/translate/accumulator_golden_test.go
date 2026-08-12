@@ -745,18 +745,19 @@ func TestGoldenTextReasoning(t *testing.T) {
 		t.Errorf("FinishReason() = %q, want %q", got, wantFinishStop)
 	}
 
-	// 117 is typed here as an independent literal, not re-derived from
-	// the fixture's own usage chunk, so a
-	// mutation to the fixture's usage line and a mutation to whatever reads
-	// it cannot silently agree with each other. TotalTokens is deliberately
-	// NOT prompt+completion (58+149=207, not 205): every other usage-bearing
-	// fixture in this module happened to satisfy total==sum, which made
-	// UsageFromChat's pass-through of the upstream's own total indistinguishable
-	// from a computed fallback — measured directly, replacing the pass-through
-	// with the computed sum left the whole module green. An upstream that
-	// reports a total which is not the sum is the real case this field's
-	// pass-through contract exists for: this Accumulator must report exactly
-	// what the upstream said, not recompute it.
+	// 117 is a real recorded upstream value, not a convenient round number
+	// (see this fixture's own usage chunk, testdata/streams/text_reasoning/
+	// chunks.jsonl), typed here as an independent literal rather than
+	// re-derived from it, so a mutation to the fixture's usage line and a
+	// mutation to whatever reads it cannot silently agree with each other.
+	// TotalTokens is deliberately NOT prompt+completion (58+149=207, not 205):
+	// every other usage-bearing fixture in this module happened to satisfy
+	// total==sum, which made UsageFromChat's pass-through of the upstream's own
+	// total indistinguishable from a computed fallback — measured directly,
+	// replacing the pass-through with the computed sum left the whole module
+	// green. An upstream that reports a total which is not the sum is the real
+	// case this field's pass-through contract exists for: this Accumulator must
+	// report exactly what the upstream said, not recompute it.
 	wantUsage := Usage{
 		InputTokens:         58,
 		InputTokensDetails:  InputTokensDetails{CachedTokens: 12},

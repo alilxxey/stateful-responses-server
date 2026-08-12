@@ -517,7 +517,7 @@ func TestReasoningOnlyTurnLeavesSingleInProgressItemNoPadding(t *testing.T) {
 	}
 }
 
-// --- snapshot isolation: guarding against an event's item snapshot silently reflecting LATER state instead of the state it was documented to carry ---
+// --- snapshot isolation: an item's captured snapshot must not reflect later mutation ---
 
 // TestOutputItemAddedSnapshotIsImmuneToLaterMutation proves output_item.added
 // keeps showing the EMPTY item it was documented to carry even after later
@@ -1204,7 +1204,7 @@ func TestIDPrefixesMatchIDsPackage(t *testing.T) {
 	}
 }
 
-// --- unexported item constructors: pinned directly, since nothing else in this file exercises each one individually ---
+// --- unexported item constructors: pinned directly, exercised nowhere else in this file ---
 
 func TestNewReasoningItemShape(t *testing.T) {
 	item := newReasoningItem("rs_x")
