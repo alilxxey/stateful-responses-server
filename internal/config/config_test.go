@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
 
 // env builds a Lookup with the one variable every Load call needs to clear
@@ -212,5 +214,327 @@ func TestLoadReasoningModeRejectsUnknownValue(t *testing.T) {
 	const want = `SRS_UPSTREAM_REASONING_MODE: must be one of`
 	if !strings.Contains(err.Error(), want) {
 		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+// TestReasoningModeConstantsMatchUpstream pins all four of this package's
+// ReasoningMode values against internal/upstream's own ReasoningMode
+// constants, byte for byte, the same technique
+// internal/upstream/reasoning_test.go uses to pin its own four values
+// against the internal/reasoning leaf. internal/upstream never imports this
+// package, so this is a genuine cross-package check, not a literal restated
+// next to itself: cmd/server's newUpstreamOptions carries a Config value
+// into an upstream.Options with a bare string conversion
+// (upstream.ReasoningMode(cfg.Upstream.ReasoningMode)), so nothing else in
+// the build would ever catch these two sets of four silently drifting
+// apart — the two typed enums would keep compiling, and a value this
+// package accepts would just arrive at upstream's client as a different
+// mode than the operator asked for, or as one it does not recognise at all.
+func TestReasoningModeConstantsMatchUpstream(t *testing.T) {
+	cases := []struct {
+		name   string
+		config ReasoningMode
+		want   upstream.ReasoningMode
+	}{
+		{"auto", ReasoningAuto, upstream.ReasoningAuto},
+		{"content_field", ReasoningContentField, upstream.ReasoningContentField},
+		{"inline_think_tags", ReasoningInlineThinkTags, upstream.ReasoningInlineThinkTags},
+		{"inline_think_tags_preseeded", ReasoningInlineThinkTagsPreseeded, upstream.ReasoningInlineThinkTagsPreseeded},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got, want := string(c.config), string(c.want); got != want {
+				t.Fatalf("config.%s = %q, upstream.%s = %q, want equal", c.name, got, c.name, want)
+			}
+		})
+	}
+}
+
+// The tests below cover validate's other cross-field branches and the
+// static-token parser: decision points that were already present before
+// this file existed, exercised here for the first time. Each pins the exact
+// message and offending value on its reject side, the same discipline the
+// bound tests above already use, not merely that an error occurred.
+
+// TestLoadAuthModeRequiredFieldRejectsWhenMissing covers all three of
+// validate's Auth.Mode cases that demand a companion field: each is
+// independent (a static token has nothing to do with an OIDC issuer), so a
+// regression in one case's check must not be maskable by another case still
+// passing.
+func TestLoadAuthModeRequiredFieldRejectsWhenMissing(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+		want string
+	}{
+		{"static", "static", "SRS_AUTH_STATIC_TOKENS: is required when SRS_AUTH_MODE=static"},
+		{"upstream_introspect", "upstream-introspect", "SRS_AUTH_INTROSPECT_URL: is required when SRS_AUTH_MODE=upstream-introspect"},
+		{"oidc", "oidc", "SRS_AUTH_OIDC_ISSUER: is required when SRS_AUTH_MODE=oidc"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Load(env(map[string]string{"SRS_AUTH_MODE": c.mode}))
+			if err == nil {
+				t.Fatalf("Load() = nil error, want rejection of SRS_AUTH_MODE=%s with its companion field unset", c.mode)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), c.want)
+			}
+		})
+	}
+}
+
+// TestLoadAuthModeRequiredFieldAcceptsWhenPresent is the accept side of the
+// table above: supplying the one field each mode demands clears validate
+// and the value actually lands on Config, not just "no error."
+func TestLoadAuthModeRequiredFieldAcceptsWhenPresent(t *testing.T) {
+	t.Run("upstream_introspect", func(t *testing.T) {
+		cfg := mustLoad(t, map[string]string{
+			"SRS_AUTH_MODE":           "upstream-introspect",
+			"SRS_AUTH_INTROSPECT_URL": "http://introspect.invalid/introspect",
+		})
+		if cfg.Auth.Mode != AuthUpstreamIntrospect {
+			t.Fatalf("Auth.Mode = %q, want %q", cfg.Auth.Mode, AuthUpstreamIntrospect)
+		}
+		if cfg.Auth.IntrospectURL != "http://introspect.invalid/introspect" {
+			t.Fatalf("Auth.IntrospectURL = %q, want %q", cfg.Auth.IntrospectURL, "http://introspect.invalid/introspect")
+		}
+	})
+	t.Run("oidc", func(t *testing.T) {
+		cfg := mustLoad(t, map[string]string{
+			"SRS_AUTH_MODE":        "oidc",
+			"SRS_AUTH_OIDC_ISSUER": "https://oidc.invalid",
+		})
+		if cfg.Auth.Mode != AuthOIDC {
+			t.Fatalf("Auth.Mode = %q, want %q", cfg.Auth.Mode, AuthOIDC)
+		}
+		if cfg.Auth.OIDCIssuer != "https://oidc.invalid" {
+			t.Fatalf("Auth.OIDCIssuer = %q, want %q", cfg.Auth.OIDCIssuer, "https://oidc.invalid")
+		}
+	})
+}
+
+// TestLoadAuthModePassthroughAndNoneNeedNoCompanionField proves validate's
+// switch has no default case reachable by accident: the two modes with no
+// case at all must clear validate with none of the three companion fields
+// set, since a switch that quietly grew a default branch demanding one of
+// them would break every passthrough deployment that has never set any of
+// AUTH_STATIC_TOKENS/AUTH_INTROSPECT_URL/AUTH_OIDC_ISSUER.
+func TestLoadAuthModePassthroughAndNoneNeedNoCompanionField(t *testing.T) {
+	for _, mode := range []string{"passthrough", "none"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := mustLoad(t, map[string]string{"SRS_AUTH_MODE": mode})
+			if string(cfg.Auth.Mode) != mode {
+				t.Fatalf("Auth.Mode = %q, want %q", cfg.Auth.Mode, mode)
+			}
+		})
+	}
+}
+
+// TestLoadStaticTokenSingularDefaultsOwnerToStatic pins the map's actual
+// content, not merely that the token key is present: an owner_id of ""
+// would also leave the key present and would authenticate as an empty
+// owner, a materially different (and dangerous) outcome from the "static"
+// default this asserts.
+func TestLoadStaticTokenSingularDefaultsOwnerToStatic(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_AUTH_MODE":         "static",
+		"SRS_AUTH_STATIC_TOKEN": "tok-abc",
+	})
+	want := map[string]string{"tok-abc": "static"}
+	if len(cfg.Auth.StaticTokens) != len(want) || cfg.Auth.StaticTokens["tok-abc"] != "static" {
+		t.Fatalf("Auth.StaticTokens = %#v, want %#v", cfg.Auth.StaticTokens, want)
+	}
+}
+
+func TestLoadStaticTokenSingularWithCustomOwnerID(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_AUTH_MODE":            "static",
+		"SRS_AUTH_STATIC_TOKEN":    "tok-abc",
+		"SRS_AUTH_STATIC_OWNER_ID": "owner-xyz",
+	})
+	if got := cfg.Auth.StaticTokens["tok-abc"]; got != "owner-xyz" {
+		t.Fatalf("Auth.StaticTokens[%q] = %q, want %q", "tok-abc", got, "owner-xyz")
+	}
+}
+
+// TestLoadStaticTokensListParsesEntries covers the comma-separated form's
+// two shapes together: an explicit token:owner pair, and a bare token
+// falling back to the "static" default the same way the singular variable
+// does.
+func TestLoadStaticTokensListParsesEntries(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_AUTH_MODE":          "static",
+		"SRS_AUTH_STATIC_TOKENS": "tok-1:owner-a, tok-2",
+	})
+	want := map[string]string{"tok-1": "owner-a", "tok-2": "static"}
+	if len(cfg.Auth.StaticTokens) != len(want) {
+		t.Fatalf("Auth.StaticTokens = %#v, want %#v", cfg.Auth.StaticTokens, want)
+	}
+	for token, owner := range want {
+		if got := cfg.Auth.StaticTokens[token]; got != owner {
+			t.Fatalf("Auth.StaticTokens[%q] = %q, want %q", token, got, owner)
+		}
+	}
+}
+
+// TestLoadStaticTokensListRejectsMalformedEntry pins the parser's own
+// rejection, distinct from validate's separate "must be non-empty" check
+// above: this fires while STILL BUILDING the map, for one bad entry within
+// an otherwise well-formed list, before validate ever runs.
+func TestLoadStaticTokensListRejectsMalformedEntry(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_AUTH_MODE":          "static",
+		"SRS_AUTH_STATIC_TOKENS": "tok-1:owner-a,tok-2:",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of a token:owner_id entry with an empty owner")
+	}
+	const want = "SRS_AUTH_STATIC_TOKENS: entries must be token or token:owner_id"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+// TestLoadPostgresMinConnsExceedsMaxConns pins the offending MaxConns value
+// into the message, the same way the earlier bound tests do, and uses
+// explicit values for both sides rather than relying on MaxConns' own
+// default so the test keeps meaning the same thing if that default ever
+// changes.
+func TestLoadPostgresMinConnsExceedsMaxConns(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_POSTGRES_MAX_CONNS": "5",
+		"SRS_POSTGRES_MIN_CONNS": "6",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of SRS_POSTGRES_MIN_CONNS > SRS_POSTGRES_MAX_CONNS")
+	}
+	const want = "SRS_POSTGRES_MIN_CONNS: must be <= SRS_POSTGRES_MAX_CONNS (5)"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+// TestLoadPostgresMinConnsEqualsMaxConnsAccepted is the boundary this bound
+// actually turns on: MinConns == MaxConns is a legal pool of exactly one
+// size, not "min exceeds max," so it must not be rejected.
+func TestLoadPostgresMinConnsEqualsMaxConnsAccepted(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_POSTGRES_MAX_CONNS": "6",
+		"SRS_POSTGRES_MIN_CONNS": "6",
+	})
+	if cfg.Postgres.MaxConns != 6 || cfg.Postgres.MinConns != 6 {
+		t.Fatalf("Postgres.{Min,Max}Conns = %d,%d, want 6,6", cfg.Postgres.MinConns, cfg.Postgres.MaxConns)
+	}
+}
+
+// TestLoadRedisURLRejectsParseFailure and
+// TestLoadRedisURLRejectsMissingScheme cover the check's two independent
+// failure shapes (url.Parse itself erroring, versus parsing fine but
+// resolving no scheme at all) separately, since a mutation could plausibly
+// break either half of the `||` while leaving the other intact.
+func TestLoadRedisURLRejectsParseFailure(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REDIS_URL": "://bad",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of an unparseable SRS_REDIS_URL")
+	}
+	const want = `SRS_REDIS_URL: must be a redis:// or rediss:// url, got "://bad"`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadRedisURLRejectsMissingScheme(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REDIS_URL": "just-a-string",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of a schemeless SRS_REDIS_URL")
+	}
+	const want = `SRS_REDIS_URL: must be a redis:// or rediss:// url, got "just-a-string"`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadRedisURLAcceptsRedisAndRediss(t *testing.T) {
+	for _, scheme := range []string{"redis", "rediss"} {
+		t.Run(scheme, func(t *testing.T) {
+			url := scheme + "://cache.invalid:6379"
+			cfg := mustLoad(t, map[string]string{"SRS_REDIS_URL": url})
+			if cfg.Redis.URL != url {
+				t.Fatalf("Redis.URL = %q, want %q", cfg.Redis.URL, url)
+			}
+		})
+	}
+}
+
+// TestLoadTracingEndpointRequiredWhenEnabled and
+// TestLoadTracingEndpointNotRequiredWhenDisabled cover both sides of the
+// `&&`: the requirement must fire when tracing is on and vanish when it is
+// off, not merely "an empty endpoint is always fine" or "always rejected."
+func TestLoadTracingEndpointRequiredWhenEnabled(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_TRACING_ENABLED": "true",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of SRS_TRACING_ENABLED=true with no endpoint")
+	}
+	const want = "SRS_TRACING_ENDPOINT: is required when SRS_TRACING_ENABLED=true"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadTracingEndpointNotRequiredWhenDisabled(t *testing.T) {
+	cfg := mustLoad(t, nil)
+	if cfg.Tracing.Enabled {
+		t.Fatalf("Tracing.Enabled = true, want false (default)")
+	}
+	if cfg.Tracing.Endpoint != "" {
+		t.Fatalf("Tracing.Endpoint = %q, want empty", cfg.Tracing.Endpoint)
+	}
+}
+
+func TestLoadTracingAcceptsEndpointWhenEnabled(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_TRACING_ENABLED":  "true",
+		"SRS_TRACING_ENDPOINT": "http://collector.invalid:4318",
+	})
+	if !cfg.Tracing.Enabled {
+		t.Fatal("Tracing.Enabled = false, want true")
+	}
+	if cfg.Tracing.Endpoint != "http://collector.invalid:4318" {
+		t.Fatalf("Tracing.Endpoint = %q, want %q", cfg.Tracing.Endpoint, "http://collector.invalid:4318")
+	}
+}
+
+// TestLoadAPIAddrEqualsAdminAddrRejected and
+// TestLoadAPIAddrDiffersFromAdminAddrAccepted use non-default addresses on
+// both sides so the assertion is about the equality check itself, not about
+// either field happening to keep its default.
+func TestLoadAPIAddrEqualsAdminAddrRejected(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_API_ADDR":   ":9999",
+		"SRS_ADMIN_ADDR": ":9999",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of SRS_API_ADDR == SRS_ADMIN_ADDR")
+	}
+	const want = "SRS_ADMIN_ADDR: must differ from SRS_API_ADDR so metrics and probes stay off the public listener"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadAPIAddrDiffersFromAdminAddrAccepted(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_API_ADDR":   ":9001",
+		"SRS_ADMIN_ADDR": ":9002",
+	})
+	if cfg.APIAddr != ":9001" || cfg.AdminAddr != ":9002" {
+		t.Fatalf("APIAddr,AdminAddr = %q,%q, want :9001,:9002", cfg.APIAddr, cfg.AdminAddr)
 	}
 }
