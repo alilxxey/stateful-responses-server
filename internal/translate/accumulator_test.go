@@ -653,25 +653,26 @@ func TestClosedMessageAppendsRefusalPartWhenPresent(t *testing.T) {
 }
 
 // --- ROUTING ORDER: a single call yielding both spans, and the two shapes
-// TWO MARKERS IN ONE BUFFER separates (fix round 1: these were previously
-// conflated into one test that pinned the ordering bug C-1 described; they
-// are now two tests, on purpose, so a future edit cannot silently re-merge
-// the fixable case back into the genuinely-lost one) ---
+// TWO MARKERS IN ONE BUFFER separates — marker-leading, where reasoning-first
+// is the genuinely correct order, and leading-content, where reasoning-first
+// is only the accepted default — each get their own dedicated tests instead
+// of being pinned together, so a regression in either shape's ordering
+// cannot hide behind the other shape still passing ---
 
-// TestSingleChunkMarkerLeadingOnePairRoutesReasoningFirst is fix round 2's
-// required regression test: ONE upstream chunk, nothing open beforehand,
+// TestSingleChunkMarkerLeadingOnePairRoutesReasoningFirst is the required
+// regression test for ROUTING ORDER's "nothing open" branch on its most
+// common real-world shape: ONE upstream chunk, nothing open beforehand,
 // containing a complete "<think>reasoning</think>content" sequence with NO
 // leading content before the marker — the normal shape of the FIRST chunk
 // of an inline-think turn, since a reasoning model thinks before it
-// answers. Round 1's fix made this emit the message FIRST and reasoning
-// second, exactly the failure this component exists to prevent: a client
-// that finalises a turn on the message's own done event would render the
-// answer complete with the thinking demoted to trailing junk it may not
-// even render. This test's absence in round 1 is why that shipped — the
-// only marker-leading case tested then was the two-pair one below, and it
-// happened to look identical in event-count and structure regardless of
-// which span went first, so nothing forced the ordering itself to be
-// checked against the source text's own shape.
+// answers. Routing this as message-first, reasoning-second is exactly the
+// failure this component exists to prevent: a client that finalises a turn
+// on the message's own done event would render the answer complete with
+// the thinking demoted to trailing junk it may not even render. This
+// single-pair shape needs its own test because the two-pair shape below
+// happens to look identical in event-count and structure regardless of
+// which span goes first, so that test alone cannot force the ordering
+// itself to be checked against the source text's own shape.
 func TestSingleChunkMarkerLeadingOnePairRoutesReasoningFirst(t *testing.T) {
 	a, _ := newTestAccumulator("inline_think")
 
@@ -760,8 +761,11 @@ func TestSingleChunkMarkerLeadingTwoPairsRoutesReasoningFirst(t *testing.T) {
 // merged into the message that opens second rather than getting the lower
 // index its own chronology would deserve. This is deliberate, documented,
 // and pinned explicitly so a future edit cannot "fix" this case back to
-// content-first without also breaking the two tests above, which is exactly
-// the mistake fix round 1 made in the other direction.
+// content-first without also breaking the two tests above — the same
+// error as treating the "nothing open" branch as an extension of the
+// message-already-open case, just approached from the opposite direction
+// (see ROUTING ORDER in accumulator.go for why the two branches need
+// separate arguments).
 func TestSingleChunkLeadingContentStillRoutesReasoningFirstWhenNothingOpen(t *testing.T) {
 	a, _ := newTestAccumulator("inline_think")
 
@@ -952,8 +956,8 @@ func TestReasoningAccumulationIdenticalWholeVsByteByByte(t *testing.T) {
 // multi-item-interleave chunking-invariance check, across THREE chunkings,
 // not two: coarse (splits exactly on marker boundaries, so no single Split
 // call in this arm ever sees both a content span and a reasoning span —
-// fix round 1 finding: this arm alone "exercises nothing the whole-string
-// case does not"), middle (deliberately cuts INSIDE both the leading word
+// this arm alone exercises nothing the whole-string case does not),
+// middle (deliberately cuts INSIDE both the leading word
 // and the marker itself, so at least two of its chunks DO yield both spans
 // from one Split call, the exact shape ROUTING ORDER exists for — this is
 // the genuinely adversarial granularity, not the two extremes), and
@@ -983,8 +987,8 @@ func TestCoarseVsMiddleVsByteByByteInterleaveProducesIdenticalItems(t *testing.T
 	// message-already-open direction); "ING</think>af" carries the tail of
 	// the reasoning span, its close, AND the head of "after" in one call
 	// (ROUTING ORDER's reasoning-already-open direction). Both directions
-	// of the rule this fix round added are exercised by construction, not
-	// by accident of where a coarser chunking happened to land.
+	// of the already-open ordering rule are exercised by construction here,
+	// not by accident of where a coarser chunking happened to land.
 	middle, _ := newTestAccumulator("inline_think")
 	for _, piece := range []string{"befor", "e<think>THINK", "ING</think>af", "ter"} {
 		if _, err := middle.Ingest(contentChunk(piece)); err != nil {
@@ -1297,7 +1301,7 @@ func TestUsageSurvivesATrailingChunkWithNoUsage(t *testing.T) {
 	}
 }
 
-// --- Task 16: tool calls ---
+// --- tool calls ---
 
 // TestToolCallOpensEmitsAddedThenArgumentDeltasNoContentPart is required
 // scenario 1: a function call emits output_item.added then argument
@@ -1357,13 +1361,12 @@ func TestToolCallOpensEmitsAddedThenArgumentDeltasNoContentPart(t *testing.T) {
 	}
 }
 
-// TestToolCallTwoIndicesBothStayOpenSimultaneously supersedes required
-// scenario 2 as originally written ("a second tool index closes the first
-// call"): that was itself the fix-round-1 Critical. A real acceptance
-// upstream honouring ChatRequest.ParallelToolCalls streams several calls'
-// fragments genuinely interleaved by index, none finishing before another
-// starts, so a second index arriving must NOT close the first — both stay
-// open, tracked independently.
+// TestToolCallTwoIndicesBothStayOpenSimultaneously pins that a second tool
+// call's own stream index arriving does not close a first, still-open
+// call. A real acceptance upstream honouring ChatRequest.ParallelToolCalls
+// streams several calls' fragments genuinely interleaved by index, none
+// finishing before another starts, so a second index arriving must NOT
+// close the first — both stay open, tracked independently.
 func TestToolCallTwoIndicesBothStayOpenSimultaneously(t *testing.T) {
 	a, _ := newTestAccumulator("reasoning_content")
 
@@ -1377,8 +1380,9 @@ func TestToolCallTwoIndicesBothStayOpenSimultaneously(t *testing.T) {
 		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id0 + `","output_index":0,"delta":"{}"}`},
 	})
 
-	// The second call's own index arriving must NOT close the first: this
-	// is exactly the shape the fix-round-1 Critical measured getting wrong.
+	// The second call's own index arriving must NOT close the first:
+	// closing on a different index's mere arrival is exactly the bug this
+	// test guards against.
 	events2, err := a.Ingest(toolCallChunk(1, "call_2", "bar", ""))
 	if err != nil {
 		t.Fatalf("Ingest (second call): unexpected error: %v", err)
@@ -1400,25 +1404,28 @@ func TestToolCallTwoIndicesBothStayOpenSimultaneously(t *testing.T) {
 	}
 }
 
-// TestToolCallsInterleavedMultiFragmentArgumentsForTwoCalls is fix-round-1's
-// required regression test for the Critical: two calls each stream SEVERAL
-// argument fragments, genuinely interleaved by index — some sharing one
-// chunk's own tool_calls array, some arriving in separate chunks in the
-// opposite order — and neither call's own index arriving may close the
-// OTHER. This is the shape an earlier version of this file measured wrong:
-// a premature function_call_arguments.done carrying truncated, invalid JSON
-// for whichever call was still receiving fragments when the other call's
-// index appeared, while the correctly-routed full string sat only in the
-// stored item. It is also the coverage hole fix-round-1 named directly: no
-// prior test streamed a multi-fragment argument to any call except the
-// first, so a mutation that appends every continuation onto whichever call
-// opened first (merging both calls' fragments into one nonsense string
-// while leaving the other's Arguments empty) survived the whole suite.
+// TestToolCallsInterleavedMultiFragmentArgumentsForTwoCalls is the
+// regression test for treating a different call's own stream index as a
+// closing signal: two calls each stream SEVERAL argument fragments,
+// genuinely interleaved by index — some sharing one chunk's own tool_calls
+// array, some arriving in separate chunks in the opposite order — and
+// neither call's own index arriving may close the OTHER. Closing on that
+// signal would produce a premature function_call_arguments.done carrying
+// truncated, invalid JSON for whichever call was still receiving fragments
+// when the other call's index appeared, while the correctly-routed full
+// string sat only in the stored item. This is also the coverage a single
+// call streaming multiple fragments cannot exercise on its own: no
+// single-call test streams a multi-fragment argument to any call except
+// the first, so a mutation that appends every continuation onto whichever
+// call opened first (merging both calls' fragments into one nonsense
+// string while leaving the other's Arguments empty) would survive a suite
+// that never puts two calls' own fragments in flight together.
 func TestToolCallsInterleavedMultiFragmentArgumentsForTwoCalls(t *testing.T) {
 	a, _ := newTestAccumulator("reasoning_content")
 
-	// Both calls open together, in ONE chunk's tool_calls array — the
-	// "both calls arrive in one chunk" shape named in the same finding.
+	// Both calls open together, in ONE chunk's tool_calls array, since a
+	// real upstream streaming parallel calls routinely opens more than one
+	// per chunk rather than one at a time.
 	events1, err := a.Ingest(multiToolCallChunk(
 		toolCallFragment(0, "call_a", "fn_a", ""),
 		toolCallFragment(1, "call_b", "fn_b", ""),
@@ -1515,15 +1522,14 @@ func TestToolCallsInterleavedMultiFragmentArgumentsForTwoCalls(t *testing.T) {
 	}
 }
 
-// TestReusedIndexAfterCloseOpensFreshItemNeverAppendsToClosed replaces
-// TestToolDeltaFoldsFragmentForAlreadyClosedCallSilently, which pinned
-// exactly the defect fix-round-1 found: silently folding a re-issued
-// fragment into an already-closed item's Arguments risks corrupting
-// already-final JSON, or misattributing a genuinely new call's own id and
-// name onto the wrong item. The corrected behaviour: a fragment for an
-// index whose call has already closed opens a FRESH item at a NEW output
-// index instead, using whatever id/name/arguments THIS fragment carries,
-// and never touches the closed item's own stored Arguments again.
+// TestReusedIndexAfterCloseOpensFreshItemNeverAppendsToClosed pins that a
+// fragment for an index whose call has already closed opens a FRESH item
+// at a NEW output index, using whatever id/name/arguments THIS fragment
+// carries, and never touches the closed item's own stored Arguments again.
+// Silently folding a re-issued fragment into an already-closed item's
+// Arguments instead would risk corrupting already-final JSON, or
+// misattributing a genuinely new call's own id and name onto the wrong
+// item.
 func TestReusedIndexAfterCloseOpensFreshItemNeverAppendsToClosed(t *testing.T) {
 	a, _ := newTestAccumulator("reasoning_content")
 
@@ -1803,7 +1809,9 @@ func TestToolCallArgumentAccumulationIdenticalWholeVsMiddleVsByteByByte(t *testi
 	}
 }
 
-// --- Task 16: Close discharges the two obligations Task 15 left owed ---
+// --- Close discharges two obligations: flushing any content or reasoning
+// bytes the splitter was still holding back, and closing every still-open
+// item with the correct terminal status for how the stream ended ---
 
 // TestCloseFlushesHeldBackContentBytesEndingMidMarker discharges the
 // "held-back bytes" obligation for content: a stream ending mid-marker
@@ -2044,7 +2052,7 @@ func TestCloseIsIdempotent(t *testing.T) {
 	}
 }
 
-// --- Task 16: AssistantMessages ---
+// --- AssistantMessages ---
 
 // TestAssistantMessagesRendersReasoningAndToolCall is required scenario 4.
 func TestAssistantMessagesRendersReasoningAndToolCall(t *testing.T) {
@@ -2099,8 +2107,8 @@ func TestAssistantMessagesErrorsBeforeClose(t *testing.T) {
 	}
 }
 
-// --- Task 16: multiple choices — declared, not fixed (see the doc
-// comment's MULTIPLE CHOICES IN ONE CHUNK section) ---
+// --- multiple choices — declared, not fixed (see the doc comment's
+// MULTIPLE CHOICES IN ONE CHUNK section) ---
 
 // TestMultipleChoicesInOneChunkShareOneItemDeclaredLimitation pins the
 // current, deliberately-declared-as-a-default merge behaviour so a future
@@ -2131,7 +2139,9 @@ func TestMultipleChoicesInOneChunkShareOneItemDeclaredLimitation(t *testing.T) {
 	}
 }
 
-// --- fix round 2: cross-file justifications must be pinned or not used ---
+// --- cross-file justifications: a doc comment that argues from a fact in
+// another file must have that fact pinned by a test, not just asserted in
+// prose ---
 
 // TestChatRequestHasNoChoiceCountField pins the MULTIPLE CHOICES IN ONE
 // CHUNK section's own premise, per the doc comment's CROSS-FILE
@@ -2198,7 +2208,7 @@ func TestToolDeltaTwoIndexlessFragmentsMergeAcceptedRisk(t *testing.T) {
 	}
 }
 
-// --- fix round 3: the REFUSAL section's own cross-file premise, pinned ---
+// --- the REFUSAL section's own cross-file premise, pinned ---
 
 // TestChatDeltaHasNoRefusalField is the twin of
 // TestChatRequestHasNoChoiceCountField, for the REFUSAL section's own

@@ -304,11 +304,11 @@ func TestMarshalItemBatchCarriesFieldsUnchanged(t *testing.T) {
 	}
 }
 
-// TestMarshalItemBatchPreservesPayloadBytesVerbatim is the regression case
-// for the bug marshalItemBatch's own doc comment names: an earlier version
-// built the whole batch through one json.Marshal([]batchItem) call, which
-// compacted every item's Payload on the way out, silently stripping the
-// insignificant whitespace an unmodelled item is stored to replay
+// TestMarshalItemBatchPreservesPayloadBytesVerbatim is the case
+// marshalItemBatch's own doc comment names as the reason it never builds
+// the whole batch through one json.Marshal([]batchItem) call: doing so
+// would compact every item's Payload on the way out, silently stripping
+// the insignificant whitespace an unmodelled item is stored to replay
 // unchanged. json.Unmarshal into a json.RawMessage field does not
 // re-compact (decoding a RawMessage is a verbatim sub-slice, unlike
 // encoding one), so comparing the decoded Payload against the original
@@ -548,7 +548,8 @@ func TestListInputItemsUsesAscendingWhenRequested(t *testing.T) {
 
 func TestListInputItemsPassesBothCursorHalvesThrough(t *testing.T) {
 	// page.AfterSeq and page.AfterID must travel together to the query in
-	// both orders: this is exactly what closes Finding 3 for real callers.
+	// both orders: that's what guarantees a real caller's cursor survives
+	// intact no matter which sort order they request.
 	seq := int32(5)
 	id := "msg_boundary"
 	for _, order := range []SortOrder{OrderDesc, OrderAsc} {

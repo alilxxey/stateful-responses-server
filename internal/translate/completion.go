@@ -10,7 +10,7 @@ import (
 // synchronous chat.completions response: the output items a client must see
 // identically whether it asked for a stream or not, the mandatory usage
 // object, and the response-level completeness the caller stamps onto the
-// assembled Response (see Task 18's StatusFromFinishReason).
+// assembled Response (see StatusFromFinishReason).
 type CompletionResult struct {
 	Output     []Item
 	Usage      *Usage
@@ -88,11 +88,12 @@ type CompletionResult struct {
 // against genuine streaming of the identical text rather than leaving it as
 // an unverified claim.
 //
-// This is NOT confined to an explicitly configured inline-think mode, and
-// an earlier version of this paragraph claimed otherwise on an unpinned
-// premise about which mode one particular deployment happens to run —
-// exactly the CROSS-FILE JUSTIFICATIONS mistake the accumulator's own doc
-// comment warns against, corrected here rather than repeated.
+// This is NOT confined to an explicitly configured inline-think mode.
+// Assuming otherwise on the premise that one particular deployment happens
+// to run a different mode would be exactly the CROSS-FILE JUSTIFICATIONS
+// mistake the accumulator's own doc comment warns against: this file has
+// no way to verify which mode any given deployment actually runs, so the
+// claim below holds across modes, pinned directly rather than assumed.
 // ModeContentField is the only branch of reasoning.Splitter.Split that
 // never scans content for a marker at all (see reasoning/split.go); every
 // other mode — ModeInlineThink(Preseeded), and ModeAuto despite trusting a
@@ -116,15 +117,16 @@ type CompletionResult struct {
 // usable synchronous reply at all (a chunk.Choices == nil is the documented
 // shape a genuinely aborted generation upstream returns, alongside a
 // populated Usage the caller is still billed for; see the Usage note
-// below). Reporting StatusCompleted for it, as an earlier version of this
-// function did by routing it through StatusFromFinishReason(""), silently
-// told a client "your model answered with nothing" instead of "upstream
-// did not answer" — the two have very different correct client behaviour
-// (accept an empty answer versus retry) and must not share one status.
+// below). Routing it through StatusFromFinishReason("") the way an
+// ordinary empty finish reason would resolve reports StatusCompleted,
+// which would silently tell a client "your model answered with nothing"
+// instead of "upstream did not answer" — the two have very different
+// correct client behaviour (accept an empty answer versus retry) and must
+// not share one status.
 // StatusFailed is used instead, decided here rather than deferred to
-// StatusFromFinishReason: that function's whole contract (see Task 18) is
-// a table keyed on a real finish reason string, and a malformed reply never
-// produced one to key on in the first place.
+// StatusFromFinishReason: that function's whole contract is a table keyed
+// on a real finish reason string, and a malformed reply never produced one
+// to key on in the first place.
 //
 // # Refusal
 //
@@ -179,13 +181,13 @@ func TranslateCompletion(chunk *ChatChunk, opts AccumulatorOptions) (CompletionR
 	// msg.Reasoning is the alternate dialect spelling (see ChatMessage's own
 	// doc comment on that field). BOTH are carried into the synthetic delta,
 	// exactly mirroring what a real streaming delta can carry, rather than
-	// this function pre-selecting one of the two the way an earlier version
-	// did by reading only ReasoningContent: pre-selecting here would make
-	// the accumulator's own by-value field-selection rule (see its EMPTY
-	// DELTAS section) something this file can never actually exercise for
-	// the alternate spelling, silently dropping any completion whose
-	// upstream happens to use it — the exact invisible-thinking failure
-	// class this project has already been bitten by more than once.
+	// this function pre-selecting one of the two by reading only
+	// ReasoningContent: pre-selecting here would make the accumulator's own
+	// by-value field-selection rule (see its EMPTY DELTAS section) something
+	// this file can never actually exercise for the alternate spelling,
+	// silently dropping any completion whose upstream happens to use it —
+	// the exact invisible-thinking failure class this project has already
+	// been bitten by more than once.
 	if msg.Reasoning != "" {
 		reasoning := msg.Reasoning
 		delta.Reasoning = &reasoning

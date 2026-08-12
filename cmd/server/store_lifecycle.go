@@ -29,15 +29,15 @@ var errPostgresNotConnected = errors.New("postgres: not yet connected")
 // retry could never fix.
 //
 // The returned *api.StoreHandle is the SAME object the readiness check and
-// (once a background retry succeeds) the retry loop both publish into: a
-// prior version of this function handed the API layer a bare store.Store
-// captured once at startup, so a database that came back after a startup
-// outage never actually reached request handlers even though /readyz
-// correctly flipped healthy again - the retry loop's own success updated a
-// handle nothing else ever read. Every outcome below hands back a live
-// handle rather than nil precisely so that gap cannot reopen: a caller
-// checks readiness through persistence.Get(), never through whether the
-// variable itself is nil.
+// (once a background retry succeeds) the retry loop both publish into.
+// Handing the API layer a bare store.Store captured once at startup would
+// let a database that comes back after a startup outage never actually
+// reach request handlers even though /readyz correctly flips healthy
+// again, since the retry loop's own eventual success would have nothing
+// shared left to update. Every outcome below hands back a live handle
+// rather than nil precisely so that gap cannot open: a caller checks
+// readiness through persistence.Get(), never through whether the variable
+// itself is nil.
 //
 // Three outcomes: no DSN configured, or no backend linked in this build,
 // both leave the handle empty and the store:false path serving in full. A

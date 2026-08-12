@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// --- retention window pass-through (fix round 1, finding 1) ---
+// --- retention window pass-through ---
 
 // A truncate-to-days conversion of the retention Duration would turn any of
 // these into 0 (or, for 36h, into 24h), which is exactly the "deletes rows
@@ -70,7 +70,7 @@ func TestDeleteFinishedJobsPassesSubDayRetentionExactly(t *testing.T) {
 	}
 }
 
-// --- batch floor (fix round 1, finding 3) ---
+// --- batch floor ---
 
 func TestDeleteExpiredConversationsFloorsZeroBatch(t *testing.T) {
 	db := &fakeDBTX{execTag: pgconn.NewCommandTag("DELETE 0")}

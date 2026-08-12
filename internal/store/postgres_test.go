@@ -77,8 +77,8 @@ func TestObserveMapsUniqueViolationToConflict(t *testing.T) {
 }
 
 func TestObservePassesThroughOtherPgErrorCodes(t *testing.T) {
-	// Foreign key violation (23503): not mapped to any sentinel, since Finding 2
-	// (conversation_id ownership check in the SQL itself) means the store layer
+	// Foreign key violation (23503): not mapped to any sentinel, because the
+	// conversation_id ownership check in the SQL itself means the store layer
 	// should never see one on the write paths that used to raise it.
 	pgErr := &pgconn.PgError{Code: "23503", Message: "foreign key violation"}
 	err := observe("op", time.Now(), pgErr)

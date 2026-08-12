@@ -180,8 +180,11 @@ func TestLoadPrefixWalkDepthZeroIsDerivedNotRejected(t *testing.T) {
 }
 
 // TestLoadReasoningModeNeverDefaultsToInlineThinkPreseeded guards the
-// carried-forward requirement that inline_think_preseeded is reachable only
-// by an operator naming it outright. auto is Load's own default with no
+// requirement that inline_think_preseeded is reachable only by an operator
+// naming it outright: it changes how a chat template's own preseeded think
+// tag is parsed, a template-specific assumption Load has no way to verify
+// holds for whichever upstream a deployment actually points at, so it must
+// never be guessed at as a default. auto is Load's own default with no
 // override supplied at all, so if anything in the loader ever started
 // resolving auto to the preseeded mode, this would be the first thing to
 // catch it.

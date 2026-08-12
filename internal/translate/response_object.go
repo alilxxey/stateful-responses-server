@@ -306,20 +306,17 @@ type AssembleOptions struct {
 // (types_response.go's own doc comment, pinned by
 // TestResponseNeverOmitsClientDereferencedFields), so this function must
 // choose SOME concrete boolean with no signal from the request to read it
-// off. An earlier version of this comment justified true by claiming "the
-// upstream's own documented default is true" - a claim about a specific
-// backend's undocumented runtime behaviour that this package cannot verify
-// and has no way to keep in step with, exactly the shape that already
-// rotted twice elsewhere in this codebase (accumulator.go's own
-// ParallelToolCalls accepted-risk claim, and completion.go's corrected
-// deployment-mode claim - see each file's own history). It is corrected
-// here rather than repeated: true is stated as this service's OWN wire
-// -contract default for the unset case, an accepted, undecided choice, not
-// a verified fact about what any particular backend actually did with
-// generation - the same category accumulator.go's TOOL CALLS section
-// already established a precedent for treating a claim that is "an absence
-// of evidence about every upstream this service might ever talk to" (see
-// that section's own CROSS-FILE JUSTIFICATIONS closing paragraph).
+// off. true is stated as this service's OWN wire-contract default for the
+// unset case, an accepted, undecided choice, not a verified fact about
+// what any particular backend actually did with generation: a claim about
+// a specific backend's undocumented runtime behaviour ("the upstream's own
+// documented default is true") is something this package cannot verify
+// and has no way to keep in step with. accumulator.go's own TOOL CALLS
+// section already establishes the same precedent for treating exactly this
+// shape of claim - an absence of evidence about every upstream this
+// service might ever talk to - as something to state as this service's own
+// choice rather than assert as fact (see that section's own CROSS-FILE
+// JUSTIFICATIONS closing paragraph).
 //
 // ToolsRaw and Metadata are defaulted to non-nil HERE, on the Go value, not
 // only at the wire (Response.MarshalJSON repairs both regardless): the same

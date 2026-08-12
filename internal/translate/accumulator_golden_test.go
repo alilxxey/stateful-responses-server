@@ -350,12 +350,12 @@ func diffJSONValue(path string, want, got any, out *[]string) {
 // the assertion agrees with the mutated code by construction and proves
 // nothing. This was not theoretical: the first version of
 // assertIdentifierPrefixes referenced messageItemPrefix directly and missed
-// exactly that mutation (see task-20-report.md, fix round 1), and the first
-// version of the check below, which read its expected sequence from
+// exactly that mutation, and the first version of the check below, which
+// read its expected sequence from
 // EventOutputItemAdded/EventContentPartAdded/etc., missed a mutation to one
-// of those same constants for the identical reason (fix round 2). Every
-// constant reference in this section has since been replaced with an
-// independent literal or shown to need none; do not put one back.
+// of those same constants for the identical reason. Every constant
+// reference in this section has since been replaced with an independent
+// literal or shown to need none; do not put one back.
 
 // wantEventOutputItemAdded/wantEventContentPartAdded/wantEventOutputTextDelta/
 // wantEventOutputTextDone/wantEventContentPartDone/wantEventOutputItemDone
@@ -369,7 +369,7 @@ func diffJSONValue(path string, want, got any, out *[]string) {
 // still passed, and the mismatch only ever showed up in assertGolden's own
 // byte comparison — which regeneration then blessed away, reproducing
 // exactly the identifier-prefix laundering path this file already closed
-// once (see task-20-report.md, fix round 2).
+// once.
 const (
 	wantEventOutputItemAdded  = "response.output_item.added"
 	wantEventContentPartAdded = "response.content_part.added"
@@ -403,7 +403,7 @@ const (
 
 // LITERAL-VS-SYMBOL AUDIT: independent literals, NOT references to
 // types_items.go's own ItemStatusCompleted/ItemStatusIncomplete constants.
-// This is the one pair fix round 1 found missing from this section: a
+// This pair closes a gap in this section's literal coverage: a
 // symbol-referencing version of TestGoldenLengthTruncated's status check
 // was measured directly — setting ItemStatusIncomplete = "truncated" fails
 // only assertGolden, and a single -update run then turns the whole module
@@ -483,8 +483,8 @@ func assertStrictNesting(t *testing.T, events []Event, want []string) {
 // the production minting code AND a symbol-referencing assertion expect, in
 // lockstep, so the assertion keeps "passing" against a target that mutated
 // along with it — proven directly by running that version of this check
-// against exactly this mutation (see task-20-report.md). Typing the values
-// here, the same way a person reading the real API's own id format would,
+// against exactly this mutation. Typing the values here, the same way a
+// person reading the real API's own id format would,
 // is what makes this assertion independent of accumulator.go's source
 // rather than merely independent of the golden file.
 const (
@@ -871,12 +871,12 @@ func TestGoldenToolSingle(t *testing.T) {
 // tracked independently once open — call_b's own fragments arriving while
 // call_a is still mid-argument must NOT close call_a, and neither call
 // closes until the true end of the stream (Close), where both close
-// together in the REVERSE of the order they opened. This is the one place
-// accumulator.go's own doc comment names a real, measured defect: an
-// earlier version closed whichever call was open the instant a different
-// index arrived, emitting a premature function_call_arguments.done carrying
-// truncated, syntactically invalid JSON marked completed while the correct
-// string sat only in the stored item. assertStrictNesting's own exact event
+// together in the REVERSE of the order they opened. accumulator.go's own
+// doc comment names why treating a different index's arrival as a closing
+// signal is wrong: it would close whichever call was open the instant a
+// different index arrived, emitting a premature function_call_arguments.done
+// carrying truncated, syntactically invalid JSON marked completed while the
+// correct string sat only in the stored item. assertStrictNesting's own exact event
 // TYPE sequence below is what actually guards against that regression: a
 // premature close would inject an extra done/item.done pair between call_a's
 // two argument deltas, which changes the type sequence itself, not merely

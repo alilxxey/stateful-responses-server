@@ -486,9 +486,9 @@ func unknownItemLabel(item Item) string {
 // not count, and does not reopen just because its id is scanned again) and
 // UNIONING them into opts.OpenCallIDs before rendering: whatever the caller
 // already put there survives, rather than being silently overwritten the
-// way an earlier version of this function overwrote opts.Instructions. See
-// RenderMessages's Turn boundary rules for what OpenCallIDs does from
-// there.
+// way opts.Instructions itself is (deliberately) below, once prefix is
+// non-empty. See RenderMessages's Turn boundary rules for what OpenCallIDs
+// does from there.
 //
 // Instructions render as the leading message of the very first turn only.
 // The call that starts a conversation from nothing passes an empty prefix,

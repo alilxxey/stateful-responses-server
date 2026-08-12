@@ -93,13 +93,12 @@ func TestAssembleResponseFullFieldEchoExactPayload(t *testing.T) {
 		t.Fatalf("Marshal: unexpected error: %v", err)
 	}
 
-	// reasoning carries only "effort" (summary is dropped: the accumulator
-	// never varies its output by verbosity, see fix round 1's IMPORTANT 4),
-	// text carries only "format" (verbosity is dropped: only format reaches
-	// the upstream, see IMPORTANT 3), and truncation is absent entirely
-	// (this service implements none, see CRITICAL 2) - all three diverge
-	// from the request fixture above on purpose, proving the echo is
-	// filtered, not a blind copy.
+	// reasoning carries only "effort" (summary is dropped because the
+	// accumulator never varies its output by verbosity), text carries only
+	// "format" (verbosity is dropped because only format ever reaches the
+	// upstream), and truncation is absent entirely (this service implements
+	// no truncation strategy) - all three diverge from the request fixture
+	// above on purpose, proving the echo is filtered, not a blind copy.
 	want := fmt.Sprintf(`{"id":"resp_test123","object":"response","created_at":%d,"status":"completed",`+
 		`"background":true,"error":null,"incomplete_details":null,"instructions":"be concise",`+
 		`"max_output_tokens":500,"model":"resolved-model",`+
@@ -220,7 +219,7 @@ func TestAssembleResponseZeroValueOptionsProducesNonNilCollectionsAndUsage(t *te
 	}
 }
 
-// --- AssembleResponse: invented error on a failed status (carried-forward item 1) ---
+// --- AssembleResponse: invented error on a failed status ---
 
 // CompletionResult (completion.go) reports StatusFailed for a malformed
 // upstream body but has no error field to explain why - see that type's own
@@ -289,7 +288,7 @@ func TestAssembleResponseDoesNotInventErrorWhenStatusIsNotFailed(t *testing.T) {
 	}
 }
 
-// --- AssembleResponse: the four sampling parameters (carried-forward item 2) ---
+// --- AssembleResponse: the four sampling parameters ---
 
 // An explicit zero is a real, distinguishable client choice for all four
 // fields, and each must survive as its literal zero on the wire, not be
@@ -465,7 +464,7 @@ func TestAssembleResponsePreviousResponseIDComesFromOptsNotRequest(t *testing.T)
 	}
 }
 
-// --- AssembleResponse: Instructions only when actually applied (CRITICAL 1) ---
+// --- AssembleResponse: Instructions only when actually applied ---
 
 // Instructions are echoed only when InstructionsApplied is true: the case
 // render.go's own AppendMessages doc comment describes as turn one, prefix
@@ -494,7 +493,7 @@ func TestAssembleResponseInstructionsOnlyEchoedWhenApplied(t *testing.T) {
 	}
 }
 
-// --- AssembleResponse: Truncation is never echoed (CRITICAL 2) ---
+// --- AssembleResponse: Truncation is never echoed ---
 
 // This service implements no truncation strategy at all, so the client's
 // requested one must never appear on the response - unlike a sampling
@@ -517,7 +516,7 @@ func TestAssembleResponseTruncationNeverEchoed(t *testing.T) {
 	}
 }
 
-// --- AssembleResponse: Text echoes only "format" (IMPORTANT 3) ---
+// --- AssembleResponse: Text echoes only "format" ---
 
 // Before: the whole text object round-tripped, including verbosity - a
 // sibling of format that never reaches the upstream at all (request.go's
@@ -556,7 +555,7 @@ func TestAssembleResponseTextWithoutFormatOmitsTextEntirely(t *testing.T) {
 	}
 }
 
-// --- AssembleResponse: Reasoning echoes only Effort, never Summary (IMPORTANT 4) ---
+// --- AssembleResponse: Reasoning echoes only Effort, never Summary ---
 
 // Before: the whole Reasoning object round-tripped, including summary -
 // a verbosity setting the Accumulator never actually varies by (it mirrors
@@ -597,7 +596,7 @@ func TestAssembleResponseReasoningWithOnlySummaryOmitsReasoningEntirely(t *testi
 	}
 }
 
-// --- AssembleResponse: response id ceiling enforcement (IMPORTANT 5) ---
+// --- AssembleResponse: response id ceiling enforcement ---
 
 // TestIdentifierMaxLenMatchesIDsPackage pins identifierMaxLen against
 // ids.MaxLen, the same technique accumulator_test.go's own
@@ -744,10 +743,11 @@ func TestAssembleResponseConversationIDIsBounded(t *testing.T) {
 	}
 }
 
-// All THREE identifier-shaped fields at once, in one Response, all bounded -
-// the shape the review named directly: "the response identifier is bounded,
-// but the previous-response identifier ... and the conversation identifier
-// both pass through ... unbounded."
+// All THREE identifier-shaped fields at once, in one Response, all bounded:
+// bounding the response's own ID is not sufficient on its own, since the
+// previous-response identifier and the conversation identifier are separate
+// fields that could each independently pass through unbounded even while
+// the primary ID is fixed.
 func TestAssembleResponseAllThreeIdentifiersBoundedTogether(t *testing.T) {
 	oversizedID := strings.Repeat("a", 449)
 	oversizedPrev := strings.Repeat("b", 449)
@@ -792,9 +792,9 @@ func TestAssembleResponseAllThreeIdentifiersBoundedTogether(t *testing.T) {
 
 // A later in-place mutation of Request.Metadata's own backing bytes must
 // not retroactively change a Response this function already returned -
-// unlike Reasoning and Text, which are freshly built rather than aliased as
-// part of fixing IMPORTANT 3/4, Metadata is copied through verbatim and
-// needed its own explicit defensive copy.
+// unlike Reasoning and Text, which are freshly built from scratch and so
+// are aliased with nothing, Metadata is copied through verbatim with no
+// filtering step of its own, and so needed its own explicit defensive copy.
 func TestAssembleResponseMetadataNotAliasedWithRequest(t *testing.T) {
 	raw := []byte(`{"trace":"original"}`)
 	request := &ResponseRequest{Metadata: raw}
@@ -812,7 +812,7 @@ func TestAssembleResponseMetadataNotAliasedWithRequest(t *testing.T) {
 }
 
 // --- AssembleResponse: every echoed Request field is independent of Request
-// after assembly (IMPORTANT 1, round 2) ---
+// after assembly ---
 
 // The doc comment on echoRequest ("Independence from Request after this
 // function returns") claims Instructions, MaxOutputTokens, Reasoning.Effort,
@@ -934,7 +934,7 @@ func TestAssembleResponseEchoedPointerFieldsAreNotTheSamePointerAsRequest(t *tes
 	}
 }
 
-// --- Skeleton / AssembleResponse agreement on every echoed field (IMPORTANT 6) ---
+// --- Skeleton / AssembleResponse agreement on every echoed field ---
 
 // Skeleton and AssembleResponse share echoRequest, but nothing previously
 // proved the two functions do not each apply a DIFFERENT override on top of

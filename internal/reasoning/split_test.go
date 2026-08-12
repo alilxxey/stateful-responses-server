@@ -97,16 +97,15 @@ func TestSplit_UnopenedPartialTag_FlushesAsContent(t *testing.T) {
 	}
 }
 
-// TestSplit_NoMarkerAnswer_HoldBackBoundedThroughoutStream is the
-// regression guard for NEW CRITICAL A: an earlier fix held back an entire
-// marker-free answer until Flush, waiting to see whether it might turn out
-// to be an implicitly pre-seeded block. That guessing was replaced by
-// ModeInlineThinkPreseeded, an explicit configuration choice, specifically
-// so this case goes back to bounded, incremental streaming. This asserts
-// that bound after every single byte fed in, not just on the final
-// concatenation, because only a per-call check can tell a genuine bounded
-// hold-back apart from a buffering regression that happens to still
-// produce the right total at the end.
+// TestSplit_NoMarkerAnswer_HoldBackBoundedThroughoutStream guards a
+// marker-free answer against being held back entirely until Flush while
+// the splitter waits to see whether it might turn out to be an implicitly
+// pre-seeded block: ModeInlineThinkPreseeded makes that an explicit
+// configuration choice instead, specifically so this case stays bounded,
+// incremental streaming. This asserts that bound after every single byte
+// fed in, not just on the final concatenation, because only a per-call
+// check can tell a genuine bounded hold-back apart from a buffering
+// regression that happens to still produce the right total at the end.
 func TestSplit_NoMarkerAnswer_HoldBackBoundedThroughoutStream(t *testing.T) {
 	full := "a plain answer with absolutely no markers in it at all, streamed a byte at a time"
 
@@ -136,9 +135,9 @@ func TestSplit_NoMarkerAnswer_HoldBackBoundedThroughoutStream(t *testing.T) {
 	}
 }
 
-// TestSplit_StrayClosingMarker is the regression guard for NEW CRITICAL B:
-// an answer whose text happens to contain a closing marker with no
-// matching open must come back completely intact as content when the
+// TestSplit_StrayClosingMarker guards an answer whose text happens to
+// contain a closing marker with no matching open: it must come back
+// completely intact as content when the
 // backend is not configured as pre-seeded, since that string is ordinary
 // text, not evidence of a block that began before the stream did. The same
 // input under ModeInlineThinkPreseeded is the deployment this package
@@ -195,7 +194,8 @@ func TestSplit_StrayClosingMarker(t *testing.T) {
 }
 
 // TestSplit_ModeInlineThinkPreseeded_MarkerFreeAnswerIsFiledEntirelyAsReasoning
-// PINS INTENDED BEHAVIOUR, IT IS NOT A BUG. Round 2 fixed this package's own
+// PINS INTENDED BEHAVIOUR, IT IS NOT A BUG. Making ModeInlineThinkPreseeded
+// an explicit, operator-set configuration choice removed this package's own
 // guessing at whether a stream is pre-seeded; it did not, and cannot, fix a
 // mismatch between what an operator configures and what a backend actually
 // does per request. On the backend this service targets, thinking is
@@ -206,13 +206,12 @@ func TestSplit_StrayClosingMarker(t *testing.T) {
 // is not unconditional, a plain, non-thinking response - which never emits
 // a marker at all - is filed wholesale as reasoning here, exactly as it is
 // below, and the caller sees an empty answer. There is no way to tell that
-// case apart from a genuinely truncated thought (round 2's CRITICAL A/B)
-// from content alone, so this package does not try; see
-// ModeInlineThinkPreseeded's doc comment for the operator-facing warning.
-// This test exists so a future change "fixing" this filing, without first
-// confirming the backend it targets pre-seeds unconditionally, has to
-// delete or rewrite a test that says explicitly why the behaviour is
-// correct as configured.
+// case apart from a genuinely truncated thought from content alone, so this
+// package does not try; see ModeInlineThinkPreseeded's doc comment for the
+// operator-facing warning. This test exists so a future change "fixing"
+// this filing, without first confirming the backend it targets pre-seeds
+// unconditionally, has to delete or rewrite a test that says explicitly why
+// the behaviour is correct as configured.
 func TestSplit_ModeInlineThinkPreseeded_MarkerFreeAnswerIsFiledEntirelyAsReasoning(t *testing.T) {
 	full := "a complete, ordinary answer that the model produced with no thinking at all, and so contains no marker whatsoever"
 
@@ -235,11 +234,11 @@ func TestSplit_ModeInlineThinkPreseeded_MarkerFreeAnswerIsFiledEntirelyAsReasoni
 	}
 }
 
-// TestSplit_NestedOpeningMarker_TracksDepth is CRITICAL 1: the inside
-// branch used to close on the first closing marker it saw, so a nested
-// opening marker was never counted and its own closing marker prematurely
-// ended the outer block, leaking the rest of the thinking (and a literal
-// closing marker) into the visible answer.
+// TestSplit_NestedOpeningMarker_TracksDepth guards against a bug where the
+// inside branch used to close on the first closing marker it saw, so a
+// nested opening marker was never counted and its own closing marker
+// prematurely ended the outer block, leaking the rest of the thinking (and
+// a literal closing marker) into the visible answer.
 //
 // Both a one-byte-per-chunk run (the chunking the original bug hides
 // behind) and a whole-string, single-call run are exercised: one byte at a
@@ -288,12 +287,12 @@ func TestSplit_NestedOpeningMarker_TracksDepth(t *testing.T) {
 	}
 }
 
-// TestSplit_ImplicitlyPreseededBlock is CRITICAL 2: a chat template can
-// pre-seed the opening marker into the assistant turn before the model's
-// own tokens start, so the streamed content never contains an opening
-// marker at all, only the closing one. This is the standard shape once the
-// engine's reasoning parser is off, the exact configuration responsible for
-// a past leak incident. Run at one byte per chunk.
+// TestSplit_ImplicitlyPreseededBlock covers a chat template that pre-seeds
+// the opening marker into the assistant turn before the model's own tokens
+// start, so the streamed content never contains an opening marker at all,
+// only the closing one. This is the standard shape once the engine's
+// reasoning parser is off, the exact configuration responsible for a past
+// leak incident. Run at one byte per chunk.
 // TestSplit_ErrIsStickyAfterFlushWithRealContent covers use after Flush:
 // Flush ends a Splitter's lifecycle, and a Split call
 // afterward that carries real content or field text is refused rather than
@@ -340,11 +339,11 @@ func TestSplit_ErrIsStickyAfterFlushWithRealContent(t *testing.T) {
 	}
 }
 
-// TestSplit_EmptyCallAfterFlush_IsNoOpAndDoesNotError guards the failure
-// mode the reviewer measured on a healthy request: a trailing chunk that
-// carries only usage information, with empty content and an empty field,
-// commonly arrives after the finish reason a caller already flushed on.
-// That must not be treated as misuse.
+// TestSplit_EmptyCallAfterFlush_IsNoOpAndDoesNotError guards a shape that
+// occurs on an entirely healthy request: a trailing chunk that carries only
+// usage information, with empty content and an empty field, commonly
+// arrives after the finish reason a caller already flushed on. That must
+// not be treated as misuse.
 func TestSplit_EmptyCallAfterFlush_IsNoOpAndDoesNotError(t *testing.T) {
 	s := NewSplitter(ModeInlineThink)
 	s.Split("plain answer", "")
@@ -359,7 +358,7 @@ func TestSplit_EmptyCallAfterFlush_IsNoOpAndDoesNotError(t *testing.T) {
 	}
 }
 
-// TestSplit_Auto_FieldWinsTieBreak is MINOR 5: when a field delta and a
+// TestSplit_Auto_FieldWinsTieBreak checks that when a field delta and a
 // tag both arrive in the very same call while auto is still unresolved,
 // the field wins the reported Mode, because a dedicated field is an
 // engine-emitted, unforgeable signal while an inline marker is just a

@@ -237,9 +237,8 @@ func TestRenderMessagesIsByteDeterministicAcrossRuns(t *testing.T) {
 // other. The fixture splits a tool call across the boundary the way the
 // Responses API actually shapes it — turn1's OUTPUT makes the call, turn2's
 // INPUT carries the answer — rather than keeping the call and its result
-// inside one turn's own items, which is the ordinary shape this property
-// exists to protect and the one earlier versions of this fixture never
-// actually exercised.
+// inside one turn's own items, which would leave the actual snapshot/delta
+// boundary this property exists to protect unexercised.
 func TestAppendMessagesFromSnapshotMatchesFromScratchByteForByte(t *testing.T) {
 	turn1 := []HistoryItem{
 		hist("resp_1", 0, 0, msg(ChatRoleUser, "first question")),
@@ -275,17 +274,15 @@ func TestAppendMessagesFromSnapshotMatchesFromScratchByteForByte(t *testing.T) {
 	}
 }
 
-// TestAppendMessagesHonoursInstructionsOnlyWhenPrefixIsEmpty pins the
-// corrected contract from fix round 1: AppendMessages renders Instructions
-// when given an EMPTY prefix, because that is turn one of a conversation
-// and there is nowhere else for a leading system message to come from, and
-// strips Instructions once prefix is non-empty, because a follow-up turn's
-// prefix already carries that leading message from whichever earlier call
-// rendered turn one. (An earlier version of this test asserted the
-// opposite — that AppendMessages always strips Instructions — which pinned
-// a real defect: turn one of every conversation reached the model with no
-// system message at all. Fix round 1 corrected both the code and this
-// test.)
+// TestAppendMessagesHonoursInstructionsOnlyWhenPrefixIsEmpty pins
+// AppendMessages's contract: it renders Instructions when given an EMPTY
+// prefix, because that is turn one of a conversation and there is nowhere
+// else for a leading system message to come from, and it strips
+// Instructions once prefix is non-empty, because a follow-up turn's prefix
+// already carries that leading message from whichever earlier call
+// rendered turn one. Always stripping Instructions instead would mean turn
+// one of every conversation reaches the model with no system message at
+// all.
 func TestAppendMessagesHonoursInstructionsOnlyWhenPrefixIsEmpty(t *testing.T) {
 	instructions := "leading instructions"
 	opts := RenderOptions{Instructions: &instructions}
@@ -363,8 +360,8 @@ func TestFunctionCallArgumentsAndOutputCarryVerbatimBytes(t *testing.T) {
 	}
 }
 
-// TestReasoningInterleavedInToolRunDoesNotSplitTheRun is fix round 1's
-// Critical 1: a reasoning item replayed out of order, landing between two
+// TestReasoningInterleavedInToolRunDoesNotSplitTheRun verifies that a
+// reasoning item replayed out of order, landing between two
 // function_call_output items of the same run, must not interrupt that run.
 // Matching is positional, so splitting the run would count the second tool
 // result against the wrong call.
@@ -403,12 +400,12 @@ func TestReasoningInterleavedInToolRunDoesNotSplitTheRun(t *testing.T) {
 	}
 }
 
-// TestSummaryOnlyReasoningEmitsNoPhantomAssistantMessage is fix round 1's
-// Critical 2: a reasoning item that carries only a Summary and no Content
-// text — the standard shape when the upstream engine does not expose its
-// raw thinking — must not, by itself, produce an assistant message. Doing
-// so would put a content-free {"role":"assistant"} turn into the prompt,
-// shifting every byte after it for no reason the model ever produced.
+// TestSummaryOnlyReasoningEmitsNoPhantomAssistantMessage verifies that a
+// reasoning item that carries only a Summary and no Content text — the
+// standard shape when the upstream engine does not expose its raw thinking
+// — must not, by itself, produce an assistant message. Doing so would put
+// a content-free {"role":"assistant"} turn into the prompt, shifting every
+// byte after it for no reason the model ever produced.
 func TestSummaryOnlyReasoningEmitsNoPhantomAssistantMessage(t *testing.T) {
 	items := []HistoryItem{
 		hist("resp_1", 0, 0, msg(ChatRoleUser, "question")),
@@ -455,11 +452,11 @@ func TestIncompleteToolRunAtEndOfInputStillRendersHeldBackItems(t *testing.T) {
 	}
 }
 
-// TestPromptHashTrimsAssistantContentEvenAlongsideToolCalls is fix round
-// 1's Important 4a: an assistant message carrying both padded text and
-// tool_calls must still have its content trimmed for the hash. No fixture
-// before this test combined the two on one message, so a mutation that
-// skipped the trim whenever tool_calls was also present went uncaught.
+// TestPromptHashTrimsAssistantContentEvenAlongsideToolCalls verifies that
+// an assistant message carrying both padded text and tool_calls must still
+// have its content trimmed for the hash. No other fixture in this file
+// combines the two on one message, so without this test a mutation that
+// skipped the trim whenever tool_calls was also present would go uncaught.
 func TestPromptHashTrimsAssistantContentEvenAlongsideToolCalls(t *testing.T) {
 	build := func(text string) []ChatMessage {
 		return RenderMessages([]HistoryItem{
@@ -484,11 +481,11 @@ func TestPromptHashTrimsAssistantContentEvenAlongsideToolCalls(t *testing.T) {
 	}
 }
 
-// TestPromptHashDoesNotTrimNonAssistantRoles is fix round 1's Important 4b,
-// the dangerous direction: the chat template never strips a user message's
-// whitespace, so trimming it here would make two prompts the model
-// genuinely sees differently hash as identical, silently disabling the
-// determinism check PromptHash exists to provide.
+// TestPromptHashDoesNotTrimNonAssistantRoles guards the dangerous
+// direction: the chat template never strips a user message's whitespace,
+// so trimming it here would make two prompts the model genuinely sees
+// differently hash as identical, silently disabling the determinism check
+// PromptHash exists to provide.
 func TestPromptHashDoesNotTrimNonAssistantRoles(t *testing.T) {
 	padded := RenderMessages([]HistoryItem{hist("resp_1", 0, 0, msg(ChatRoleUser, "  hello  "))}, RenderOptions{})
 	clean := RenderMessages([]HistoryItem{hist("resp_1", 0, 0, msg(ChatRoleUser, "hello"))}, RenderOptions{})
@@ -500,12 +497,12 @@ func TestPromptHashDoesNotTrimNonAssistantRoles(t *testing.T) {
 	}
 }
 
-// TestWhitespaceOnlyAssistantMessageRendersAsNothing is fix round 1's
-// Important 5: the template strips leading/trailing whitespace off
-// assistant content and renders whitespace-only content as nothing at all.
-// RenderMessages implements that at render time (not just in the hash): a
-// whitespace-only assistant message with nothing else in its turn produces
-// no ChatMessage, the same as if it had never arrived.
+// TestWhitespaceOnlyAssistantMessageRendersAsNothing verifies that the
+// template strips leading/trailing whitespace off assistant content and
+// renders whitespace-only content as nothing at all. RenderMessages
+// implements that at render time (not just in the hash): a whitespace-only
+// assistant message with nothing else in its turn produces no ChatMessage,
+// the same as if it had never arrived.
 func TestWhitespaceOnlyAssistantMessageRendersAsNothing(t *testing.T) {
 	items := []HistoryItem{
 		hist("resp_1", 0, 0, msg(ChatRoleUser, "question")),
@@ -524,11 +521,11 @@ func TestWhitespaceOnlyAssistantMessageRendersAsNothing(t *testing.T) {
 	}
 }
 
-// TestToolResultsPreserveArrivalOrderNotCallIDOrder is fix round 1's
-// Important 6: every prior fixture happened to have call ids already in
-// ascending order, so a mutation that sorted tool results by call_call_id
-// went uncaught. call_z here is issued and answered before call_a, and
-// arrival order must still win.
+// TestToolResultsPreserveArrivalOrderNotCallIDOrder exists because every
+// other fixture in this file happens to have call ids already in ascending
+// order, so without this one a mutation that sorted tool results by call
+// id would go uncaught. call_z here is issued and answered before call_a,
+// and arrival order must still win.
 func TestToolResultsPreserveArrivalOrderNotCallIDOrder(t *testing.T) {
 	items := []HistoryItem{
 		hist("resp_1", 1, 0, call("call_z", "lookup", `{}`)),
@@ -551,13 +548,13 @@ func TestToolResultsPreserveArrivalOrderNotCallIDOrder(t *testing.T) {
 	}
 }
 
-// TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary is
-// fix round 1's Minor 7. AppendMessages's own contract (documented on the
-// function) says callers split only at turn boundaries: one response's
-// items are never divided across a prefix/delta boundary — a stronger
-// condition than merely "an open run may straddle the boundary", which is
-// the normal, supported shape AppendMessages's OpenCallIDs seeding exists
-// for (see TestAppendMessagesRendersANormalTwoTurnToolConversation...).
+// TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary
+// exercises AppendMessages's own contract (documented on the function):
+// callers split only at turn boundaries, so one response's items are never
+// divided across a prefix/delta boundary — a stronger condition than
+// merely "an open run may straddle the boundary", which is the normal,
+// supported shape AppendMessages's OpenCallIDs seeding exists for (see
+// TestAppendMessagesRendersATwoCallToolConversationIdenticallyFromScratchAndIncrementally).
 // Here call_a and call_b are ONE assistant turn's two parallel calls, split
 // so that call_a lands alone in part1 and call_b lands with BOTH outputs in
 // part2: no single response's own items land intact on either side. This
@@ -569,14 +566,13 @@ func TestToolResultsPreserveArrivalOrderNotCallIDOrder(t *testing.T) {
 // (...FromSnapshotMatchesFromScratchByteForByte) guarantees only for
 // contract-compliant splits.
 //
-// Fix round 3 changed WHICH bytes this test pins, again: call_a's output
-// no longer looks like a ghost. AppendMessages now seeds OpenCallIDs from
-// whatever part1 (the snapshot) leaves unanswered, which is exactly
-// call_a, so call_a's output in part2 is recognised as answering that open
-// call rather than being dropped. Round 2's version of this test asserted
-// the opposite (call_a's output silently lost, reported as a ghost) — that
-// was the exact bug fix round 3 exists to fix, reproduced by this very
-// fixture, not a coincidence.
+// AppendMessages seeds OpenCallIDs from whatever part1 (the snapshot)
+// leaves unanswered, which is exactly call_a, so call_a's output in part2
+// is recognised as answering that open call rather than being dropped as a
+// ghost. Treating call_a's output as an orphan instead — because no
+// function_call for it appears in this render's own items — would
+// silently lose a real tool result, which is exactly the failure this
+// fixture pins against.
 func TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary(t *testing.T) {
 	part1 := []HistoryItem{hist("resp_1", 1, 0, call("call_a", "lookup", `{}`))}
 	part2 := []HistoryItem{
@@ -622,9 +618,9 @@ func TestAppendMessagesDivergesFromScratchWhenATurnIsSplitAcrossTheBoundary(t *t
 	}
 }
 
-// TestContentPartsConcatenateWithNoSeparator is fix round 1's Minor 8:
-// pinning the deliberate choice (no separator between parts) rather than
-// leaving it as an accident of the loop with no test either way.
+// TestContentPartsConcatenateWithNoSeparator pins the deliberate choice of
+// no separator between parts, rather than leaving it as an accident of the
+// loop with no test either way.
 func TestContentPartsConcatenateWithNoSeparator(t *testing.T) {
 	item := Item{Type: ItemTypeMessage, Message: &MessageItem{
 		Role: ChatRoleUser,
@@ -652,17 +648,17 @@ func mustMarshalMessages(t *testing.T, messages []ChatMessage) []byte {
 	return b
 }
 
-// TestHeldBackItemSurvivesAnIncompleteRunAtEndOfInput is fix round 2's new
-// Critical finding: call_c's output never arrives, so the run started by
-// call_a/call_b/call_c can only ever be partially answered. Whatever item
-// was held back between out_a and out_b — waiting for a run that never
-// finishes — must still render once input runs out, in every one of the
-// three shapes the reviewer reproduced losing: a reasoning item, an
-// unknown item (with its callback still firing), and a plain user message.
-// The earlier version of this fix only drained the held-back queue from
-// inside the deferral branch's own "queue just emptied" check, which the
-// function_call_output branch could also make true without ever running
-// that check, silently stranding whatever was held back.
+// TestHeldBackItemSurvivesAnIncompleteRunAtEndOfInput covers call_c's
+// output never arriving, so the run started by call_a/call_b/call_c can
+// only ever be partially answered. Whatever item was held back between
+// out_a and out_b — waiting for a run that never finishes — must still
+// render once input runs out, in each of three shapes: a reasoning item,
+// an unknown item (with its callback still firing), and a plain user
+// message. Draining the held-back queue must happen regardless of which
+// branch closes out the run: checking for it only from inside the
+// deferral branch's own "queue just emptied" check would miss the case
+// where the function_call_output branch makes that same condition true,
+// silently stranding whatever was held back.
 func TestHeldBackItemSurvivesAnIncompleteRunAtEndOfInput(t *testing.T) {
 	base := func() []HistoryItem {
 		return []HistoryItem{
@@ -723,12 +719,12 @@ func TestHeldBackItemSurvivesAnIncompleteRunAtEndOfInput(t *testing.T) {
 	})
 }
 
-// TestGhostOutputIsDroppedAndReportedWithoutSplittingOrShiftingTheRun is fix
-// round 2's second Critical finding, the counting hole in round 1's own
-// fix. Tracking a plain count of remaining outputs let a ghost output (a
-// call_id the preceding assistant turn never issued) drive the count to
-// zero one output early: the run got split by the following reasoning item
-// again, exactly reproducing round 1's Critical 1. Tracking the set of
+// TestGhostOutputIsDroppedAndReportedWithoutSplittingOrShiftingTheRun pins
+// why a run's remaining-output count must be tracked as the set of issued
+// call ids, not a plain count: a ghost output (a call_id the preceding
+// assistant turn never issued) would drive a plain count to zero one
+// output early, splitting the run at the following reasoning item the same
+// way an out-of-order reasoning item does on its own. Tracking the set of
 // issued call ids instead keeps the run contiguous, but is not sufficient
 // on its own — matching is positional, so a ghost rendered inline would
 // still occupy a slot and shift every later real result onto the wrong
@@ -797,13 +793,14 @@ func TestOrphanOutputWithNoPrecedingCallIsDroppedAndReported(t *testing.T) {
 }
 
 // TestAppendMessagesRendersATwoCallToolConversationIdenticallyFromScratchAndIncrementally
-// is fix round 3's new Critical finding, and the exact shape the reviewer
-// measured: in the Responses API a tool call's function_call item is part
-// of the turn that MADE the call, but its function_call_output is INPUT to
-// the NEXT turn, so the ordinary incremental render of turn two is a run of
-// outputs with no function_call anywhere in that render at all. Before this
-// fix, both outputs were misclassified as ghosts and dropped; the model
-// would have seen two calls it was never shown an answer to.
+// covers the shape where, in the Responses API, a tool call's
+// function_call item is part of the turn that MADE the call, but its
+// function_call_output is INPUT to the NEXT turn, so the ordinary
+// incremental render of turn two is a run of outputs with no function_call
+// anywhere in that render at all. Treating those outputs as ghosts because
+// no function_call appears in this render's own items would misclassify
+// and drop both of them, leaving the model shown two calls it was never
+// given an answer to.
 func TestAppendMessagesRendersATwoCallToolConversationIdenticallyFromScratchAndIncrementally(t *testing.T) {
 	turn1 := []HistoryItem{
 		hist("resp_1", 0, 0, msg(ChatRoleUser, "checking weather")),
@@ -852,16 +849,15 @@ func TestAppendMessagesRendersATwoCallToolConversationIdenticallyFromScratchAndI
 	}
 }
 
-// TestAppendMessagesAcceptsAPrefixCallAnswerButDropsAGenuineOrphan is fix
-// round 3's required proof for the orphan/prefix distinction: a call
-// answered entirely within the prefix (fully closed, nothing left open)
-// establishes there is no ambient "anything goes" mode — an output for a
-// call id that appears in neither this render nor the prefix is still a
-// genuine orphan, dropped and reported, exactly as it always was. The
-// earlier version of this coverage (TestOrphanOutputWithNoPrecedingCallIs...)
-// never went through AppendMessages or a real prefix at all, so it could
-// not by itself distinguish "no run open anywhere" from "a run is open in
-// the prefix, but this id is not it".
+// TestAppendMessagesAcceptsAPrefixCallAnswerButDropsAGenuineOrphan proves
+// the orphan/prefix distinction: a call answered entirely within the
+// prefix (fully closed, nothing left open) establishes there is no ambient
+// "anything goes" mode — an output for a call id that appears in neither
+// this render nor the prefix is still a genuine orphan, dropped and
+// reported. TestOrphanOutputWithNoPrecedingCallIsDroppedAndReported alone
+// never goes through AppendMessages or a real prefix, so it cannot by
+// itself distinguish "no run open anywhere" from "a run is open in the
+// prefix, but this id is not it".
 func TestAppendMessagesAcceptsAPrefixCallAnswerButDropsAGenuineOrphan(t *testing.T) {
 	// The prefix's own call is already fully answered inside the prefix
 	// itself: unansweredCallIDs(prefix) must come back empty, not "call_x".
@@ -891,12 +887,11 @@ func TestAppendMessagesAcceptsAPrefixCallAnswerButDropsAGenuineOrphan(t *testing
 	}
 }
 
-// TestDeferredItemsReplayAtRunClosureNotAtEndOfInput is fix round 3's
-// Important finding: round 1's own mutation table caught a mutant that
-// removed the early replay (at the instant a run closes) and left only the
-// end-of-input fallback, but round 2's rewrite of the fixture happened to
-// put nothing after the run's natural completion point, so that mutant
-// silently stopped being caught. Here a user message follows the run's
+// TestDeferredItemsReplayAtRunClosureNotAtEndOfInput exists because a
+// fixture with nothing after the run's natural completion point cannot
+// distinguish "replay held items the instant a run closes" from "replay
+// held items only once the whole walk is exhausted" — both produce the
+// same output when nothing follows. Here a user message follows the run's
 // completion within the SAME render: replaying late (only once the whole
 // walk is exhausted) would let that user message render BEFORE the held
 // reasoning item instead of after it, reordering the prefix.
@@ -924,21 +919,20 @@ func TestDeferredItemsReplayAtRunClosureNotAtEndOfInput(t *testing.T) {
 	}
 }
 
-// TestUserMessageInterjectedBetweenACallAndItsOutputIsDeferred is fix round
-// 4's Critical finding: flushAndTrack opened a run as a side effect from
-// three different branches, but only the function_call_output branch's own
-// item was ever deferral-checked in time. A user message that itself
-// triggers the flush (by arriving right after a call, before that call's
-// output) slipped through: it rendered immediately, landing between the
-// assistant's call and the tool result that answers it, which a positional
-// template would misread.
+// TestUserMessageInterjectedBetweenACallAndItsOutputIsDeferred guards
+// against flushAndTrack opening a run as a side effect from three
+// different branches while only the function_call_output branch's own
+// item is deferral-checked: a user message that itself triggers the flush
+// (by arriving right after a call, before that call's output) would then
+// slip through unchecked, rendering immediately and landing between the
+// assistant's call and the tool result that answers it, which a
+// positional template would misread.
 //
-// The ruling: a run opens the instant a flush reveals tool calls, no matter
+// The rule: a run opens the instant a flush reveals tool calls, no matter
 // what triggered that flush, and the triggering item — if it is not itself
 // a function_call_output — is deferred and replayed once the run closes,
-// exactly like a reasoning item interleaved mid-run. This is the exact
-// sequence measured in the finding: call_a, then a user message, then
-// call_a's own output.
+// exactly like a reasoning item interleaved mid-run. Here the sequence is
+// call_a, then a user message, then call_a's own output.
 func TestUserMessageInterjectedBetweenACallAndItsOutputIsDeferred(t *testing.T) {
 	items := []HistoryItem{
 		hist("resp_1", 1, 0, call("call_a", "lookup", `{}`)),
@@ -960,10 +954,11 @@ func TestUserMessageInterjectedBetweenACallAndItsOutputIsDeferred(t *testing.T) 
 	}
 }
 
-// TestAppendMessagesUnionsCallerSuppliedOpenCallIDsWithThePrefixScan is fix
-// round 4's Important finding 2: AppendMessages used to overwrite
-// opts.OpenCallIDs unconditionally, discarding whatever the caller had
-// already set — round 1's Instructions bug, repeated on a new field. Here
+// TestAppendMessagesUnionsCallerSuppliedOpenCallIDsWithThePrefixScan pins
+// that AppendMessages unions the caller's opts.OpenCallIDs with whatever
+// the prefix scan finds open, rather than overwriting one with the other:
+// callers may know about calls left open for reasons this render alone
+// cannot see, and that information must not be silently discarded. Here
 // the caller supplies "call_manual" (open for a reason this render has no
 // way to see on its own) alongside a prefix that separately leaves
 // "call_prefix" open; both must be honoured.
@@ -994,11 +989,11 @@ func TestAppendMessagesUnionsCallerSuppliedOpenCallIDsWithThePrefixScan(t *testi
 	}
 }
 
-// TestPrefixScanDoesNotReopenACallAnsweredEarlierInThePrefix is fix round
-// 4's Important finding 3: a prefix scan that ignored tool messages (never
-// closing an id once it is answered) would survive every previous test,
-// including the orphan-via-prefix test, because that test only ever
-// exercised an id that never appeared in the prefix at all. Here call_x IS
+// TestPrefixScanDoesNotReopenACallAnsweredEarlierInThePrefix exists
+// because a prefix scan that ignored tool messages (never closing an id
+// once it is answered) would survive every other test in this file,
+// including the orphan-via-prefix test, since that one only ever exercises
+// an id that never appeared in the prefix at all. Here call_x IS
 // answered, entirely inside the prefix, and then reappears as an output in
 // this render — the shape a scan that "ignores tool messages" gets wrong,
 // by leaving call_x looking open forever and letting the reused id render
@@ -1030,11 +1025,10 @@ func TestPrefixScanDoesNotReopenACallAnsweredEarlierInThePrefix(t *testing.T) {
 	}
 }
 
-// TestUnansweredCallIDsNeverDuplicatesAReusedID is fix round 4's Minor
-// finding: an id answered and then reissued within the same prefix must
-// appear at most once in unansweredCallIDs' result. Harmless only because
-// the sole consumer folds it into a set; pinned directly so it stays true
-// if that ever changes.
+// TestUnansweredCallIDsNeverDuplicatesAReusedID pins that an id answered
+// and then reissued within the same prefix must appear at most once in
+// unansweredCallIDs' result. Harmless only because the sole consumer folds
+// it into a set; pinned directly so it stays true if that ever changes.
 func TestUnansweredCallIDsNeverDuplicatesAReusedID(t *testing.T) {
 	prefix := RenderMessages([]HistoryItem{
 		hist("resp_0", 1, 0, call("call_x", "lookup", `{}`)),

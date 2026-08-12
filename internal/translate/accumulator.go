@@ -359,8 +359,8 @@ type callState struct {
 //     lifetime-unique key, so an index reappearing after its call closed is
 //     treated exactly like a brand new one, never as a continuation of a
 //     call the client was already told is finished. Appending into an
-//     already-closed item's Arguments in place — an earlier version of this
-//     file's own behaviour — either corrupts already-final JSON a client
+//     already-closed item's Arguments in place — the alternative this
+//     deliberately avoids — either corrupts already-final JSON a client
 //     already parsed from that call's function_call_arguments.done, or
 //     silently misattributes a genuinely NEW call's own id, name and
 //     arguments onto an unrelated finished item; opening a fresh item
@@ -378,20 +378,20 @@ type callState struct {
 // THE STREAM). Both close EVERY call still open, never a single one
 // selectively, in the reverse of the order they were opened (see closeCall).
 // The mere arrival of a DIFFERENT call's own index is deliberately NOT a
-// closing signal, and must never become one again: an earlier version of
-// this file closed whatever call was open the instant a different index
-// appeared, and under genuinely interleaved parallel-call streaming — the
-// ordinary shape, not a theoretical one — that closed calls that were still
-// receiving fragments. The wire received a premature
-// function_call_arguments.done carrying truncated, syntactically invalid
-// JSON, marked completed, while the fragments kept arriving and were
-// (correctly) routed into the still-live stored item: a client parses
-// broken JSON from the event this file's own CONTRACT says is authoritative
-// while the server's own history holds the correct string, and nothing
-// anywhere reports an error — exactly the invisible client/store divergence
-// this whole file exists to prevent. Measured directly with two calls whose
-// argument fragments were interleaved by index (see accumulator_test.go's
-// interleaved multi-fragment test for the exact before/after sequences).
+// closing signal: treating it as one would close whatever call was open
+// the instant a different index appeared, and under genuinely interleaved
+// parallel-call streaming — the ordinary shape, not a theoretical one —
+// would close calls that were still receiving fragments. The wire would
+// then carry a premature function_call_arguments.done for those calls,
+// marked completed with truncated, syntactically invalid JSON, while their
+// fragments kept arriving anyway and were (correctly) routed into the
+// still-live stored item: a client parsing the event this file's own
+// CONTRACT says is authoritative would get broken JSON while the server's
+// own history held the correct string, with nothing anywhere reporting an
+// error — exactly the invisible client/store divergence this whole file
+// exists to prevent. accumulator_test.go's interleaved multi-fragment test
+// reproduces this directly, with two calls whose argument fragments
+// interleave by index.
 //
 // # EMPTY DELTAS AND CHUNKS THAT FIT NO RULE
 //
@@ -456,8 +456,10 @@ type callState struct {
 //     preceded it. Getting this backwards renders a thinking block ABOVE
 //     text the model wrote before it and fuses two message spans together
 //     with nothing that looks wrong in either single call's own event
-//     sequence — this was fix round 1's Critical, reproduced with
-//     TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen.
+//     sequence, which is exactly why this needs a dedicated regression
+//     test rather than relying on some other case to catch it:
+//     TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen reproduces
+//     it directly.
 //   - A reasoning item was already open: reasoning is routed FIRST. This
 //     mirrors the branch above exactly, for exactly the same reason: it is
 //     that item's OWN continuation, and it must close before content can
@@ -475,14 +477,16 @@ type callState struct {
 //     is actually common for an inline-think deployment — a turn begins
 //     with the model thinking, not with unprompted prose before its first
 //     marker — and because getting the common shape right matters more
-//     than getting the rare one right: fix round 1 got this branch backwards
-//     by treating it as an extension of the message-already-open argument,
-//     which does not apply here, and the measured consequence was the
-//     opposite failure this component exists to prevent — the message's
-//     own done event firing before a single reasoning event, so a client
-//     that finalises a turn on that event renders the answer complete and
-//     the thinking as trailing junk it never shows. See TWO MARKERS IN ONE
-//     BUFFER below for exactly what this branch does and does not preserve.
+//     than getting the rare one right. Treating this branch as an
+//     extension of the message-already-open argument does not work here:
+//     nothing was open, so there is no prior continuation whose ordering
+//     needs protecting, and content-first has no such continuation to
+//     justify it. Doing content-first anyway produces the opposite failure
+//     this component exists to prevent — the message's own done event
+//     firing before a single reasoning event, so a client that finalises a
+//     turn on that event renders the answer complete and the thinking as
+//     trailing junk it never shows. See TWO MARKERS IN ONE BUFFER below for
+//     exactly what this branch does and does not preserve.
 //
 // # TWO MARKERS IN ONE BUFFER
 //

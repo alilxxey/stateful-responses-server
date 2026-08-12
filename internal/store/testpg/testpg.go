@@ -1,11 +1,13 @@
 // Package testpg is the one place in this tree that opens a real database
 // for tests. Every storage and API integration test runs against actual
-// Postgres, never a mock: an earlier version of this service shipped 197
-// green tests with two critical bugs live in production because its history
-// resolver was a mock that agreed with whatever the test expected rather
-// than with what a real recursive query returns. A skip here must show up
-// as a skip in the run's output, because a green run that quietly tested
-// nothing is exactly that same failure under a different name.
+// Postgres, never a mock: a mock history resolver only ever proves it
+// agrees with what a test itself expects, never that it agrees with what a
+// real recursive query actually returns, so a suite built on one can stay
+// fully green while the two disagree on production data the whole time -
+// hundreds of passing tests testify to nothing but the mock's own
+// self-consistency. A skip here must show up as a skip in the run's
+// output, because a green run that quietly tested nothing is exactly that
+// same failure under a different name.
 package testpg
 
 import (

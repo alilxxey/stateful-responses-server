@@ -574,14 +574,14 @@ func TestSyncPathCollapsesTextBeforeAMarkerWhereStreamingWouldNot(t *testing.T) 
 	}
 }
 
-// --- fix round 1: reasoning dialect ---
+// --- reasoning dialect ---
 
 // TestTranslateCompletionCarriesAlternateReasoningSpellingThrough is the
-// direct, single-path pin for the CRITICAL fix: ChatMessage.Reasoning (the
-// alternate dialect spelling, mirroring ChatDelta.Reasoning) must reach the
-// output even when ReasoningContent is empty. An earlier version of this
-// function read only ReasoningContent, silently dropping thinking sent
-// under the other spelling with no error anywhere to notice by.
+// direct, single-path pin for ChatMessage.Reasoning (the alternate dialect
+// spelling, mirroring ChatDelta.Reasoning): it must reach the output even
+// when ReasoningContent is empty. Reading only ReasoningContent would
+// silently drop thinking sent under the other spelling, with no error
+// anywhere to notice by.
 func TestTranslateCompletionCarriesAlternateReasoningSpellingThrough(t *testing.T) {
 	msg := ChatMessage{Content: rawText("The result is 7."), Reasoning: "3 plus 4 equals 7."}
 
@@ -601,9 +601,10 @@ func TestTranslateCompletionCarriesAlternateReasoningSpellingThrough(t *testing.
 }
 
 // TestCrossPathAlternateReasoningSpellingIdenticalToStreaming is the
-// required cross-path proof for the CRITICAL fix: the same completion,
-// expressed under the OTHER reasoning dialect, must still translate
-// identically to how genuine streaming under that same dialect would.
+// cross-path proof for the alternate reasoning spelling: the same
+// completion, expressed under the OTHER reasoning dialect, must still
+// translate identically to how genuine streaming under that same dialect
+// would.
 func TestCrossPathAlternateReasoningSpellingIdenticalToStreaming(t *testing.T) {
 	reasoningText := "Checking the calendar for next Tuesday."
 	answer := "Next Tuesday is the 18th."
@@ -650,7 +651,7 @@ func TestChatMessageReasoningFieldPositionedLastPreservesExistingPrefixBytes(t *
 	}
 }
 
-// --- fix round 1: the divergence claim, corrected and pinned ---
+// --- ModeAuto still scans content for markers even with the field set ---
 
 // TestReasoningAutoModeStillScansContentForMarkersEvenWithFieldPresent pins
 // the fact completion.go's "Where the two paths cannot agree" section now
@@ -669,7 +670,7 @@ func TestReasoningAutoModeStillScansContentForMarkersEvenWithFieldPresent(t *tes
 	}
 }
 
-// --- fix round 1: single-delivery invariant ---
+// --- single-delivery invariant ---
 
 // TestTranslateCompletionCallsIngestExactlyOnce pins the claim the whole
 // design rests on: the accumulator's rules apply "for free" only because
@@ -697,7 +698,7 @@ func TestTranslateCompletionCallsIngestExactlyOnce(t *testing.T) {
 	}
 }
 
-// --- fix round 1: three or more parallel calls ---
+// --- three or more parallel calls ---
 
 // TestTranslateCompletionThreeParallelToolCallsEachKeepOwnIdentity closes a
 // fixture-too-tidy gap: every prior test used exactly two calls, which a
@@ -759,7 +760,7 @@ func TestCrossPathThreeParallelToolCallsIdenticalToStreaming(t *testing.T) {
 	assertResultsIdentical(t, syncRes, CompletionResult{Output: items, Usage: usage, Status: status, Incomplete: incomplete})
 }
 
-// --- fix round 1: null content wire shape ---
+// --- null content wire shape ---
 
 // TestTranslateCompletionNullContentWireShapeProducesNoPhantomMessage
 // decodes the ACTUAL wire bytes a real tool-call completion sends —
@@ -795,7 +796,7 @@ func TestTranslateCompletionNullContentWireShapeProducesNoPhantomMessage(t *test
 	}
 }
 
-// --- fix round 1: tool calls must not override a length finish ---
+// --- tool calls must not override a length finish ---
 
 // TestTranslateCompletionLengthFinishMarksToolCallsIncompleteNotReasoningOrMessage
 // covers the full turn shape: reasoning, message AND tool calls together,
@@ -861,7 +862,7 @@ func TestCrossPathLengthTruncatedToolCallIdenticalToStreaming(t *testing.T) {
 	}
 }
 
-// --- fix round 1: refusal, the declared (not fixed) limitation ---
+// --- refusal, the declared (not fixed) limitation ---
 
 // TestChatMessageHasNoRefusalField mirrors accumulator_test.go's
 // TestChatDeltaHasNoRefusalField exactly, for the THIRD instance of the
@@ -907,7 +908,7 @@ func TestTranslateCompletionRefusalOnlyMessageProducesNoItemsDeclaredLimitation(
 	}
 }
 
-// --- fix round 1: tool call type is not read downstream ---
+// --- tool call type is not read downstream ---
 
 // TestTranslateCompletionNonFunctionToolTypeStillBecomesFunctionCallDeclaredLimitation
 // pins the other declared limitation completion.go's "Tool call indices"

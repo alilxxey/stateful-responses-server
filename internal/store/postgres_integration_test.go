@@ -328,7 +328,7 @@ func TestBlobRoundTripSurvivesCompression(t *testing.T) {
 	}
 }
 
-// --- carried forward from earlier tasks (see progress.md) ---
+// --- idempotent writes, ordering under ties, and cross-tenant isolation ---
 
 func TestAppendItemsIsIdempotentOnReplay(t *testing.T) {
 	db := testpg.Open(t)
