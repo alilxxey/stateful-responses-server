@@ -126,7 +126,12 @@ func TestChainDepthExceededDistinguishesTruncationFromLegitimateStops(t *testing
 		want  bool
 	}{
 		{
-			name:  "shorter than bound with a parent still named is a legitimate stop (tenant boundary or similar)",
+			// Shorter than the bound with a parent still named is not a
+			// case chainDepthExceeded itself needs to flag - that shape is
+			// chainBroken's own job (see the dedicated test below) - so
+			// this only pins that the BOUND specifically is not why this
+			// one stopped short.
+			name:  "shorter than bound with a parent still named is not what the bound explains",
 			chain: []store.ChainEntry{{ID: "resp_head", PreviousResponseID: parent, Depth: 1}},
 			depth: 5,
 			want:  false,
@@ -167,6 +172,80 @@ func TestChainDepthExceededDistinguishesTruncationFromLegitimateStops(t *testing
 		t.Run(c.name, func(t *testing.T) {
 			if got := chainDepthExceeded(c.chain, c.depth); got != c.want {
 				t.Fatalf("chainDepthExceeded(...) = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestChainBrokenDistinguishesUnresolvedParentFromLegitimateStops mirrors
+// TestChainDepthExceededDistinguishesTruncationFromLegitimateStops case for
+// case, pinning chainBroken as chainDepthExceeded's exact complement: the
+// two functions must never both report true for the same chain (chainBroken
+// requires strictly under the bound, chainDepthExceeded requires exactly at
+// it), and a chain shorter than the bound whose last entry still names an
+// unresolved parent - the shape the OLD, pre-fix comment on this file's own
+// chainDepthExceeded test used to call "a legitimate stop" - is exactly the
+// case this function exists to catch instead.
+func TestChainBrokenDistinguishesUnresolvedParentFromLegitimateStops(t *testing.T) {
+	parent := strPtr("resp_parent")
+
+	cases := []struct {
+		name  string
+		chain []store.ChainEntry
+		depth int
+		want  bool
+	}{
+		{
+			name:  "shorter than bound with a parent still named is broken: the parent could not be resolved",
+			chain: []store.ChainEntry{{ID: "resp_head", PreviousResponseID: parent, Depth: 1}},
+			depth: 5,
+			want:  true,
+		},
+		{
+			name:  "shorter than bound, last entry is a true root: not broken",
+			chain: []store.ChainEntry{{ID: "resp_head", PreviousResponseID: nil, Depth: 1}},
+			depth: 5,
+			want:  false,
+		},
+		{
+			name:  "exactly at bound with a parent still named is chainDepthExceeded's own case, not this one",
+			chain: []store.ChainEntry{{ID: "resp_a", Depth: 1}, {ID: "resp_b", PreviousResponseID: parent, Depth: 2}},
+			depth: 2,
+			want:  false,
+		},
+		{
+			name:  "exactly at bound, last entry is a true root: not broken either",
+			chain: []store.ChainEntry{{ID: "resp_a", Depth: 1}, {ID: "resp_root", PreviousResponseID: nil, Depth: 2}},
+			depth: 2,
+			want:  false,
+		},
+		{
+			name:  "empty chain is never broken",
+			chain: nil,
+			depth: 3,
+			want:  false,
+		},
+		{
+			// The same defensive shape chainDepthExceeded's own doc comment
+			// guards against: len(chain) == 0 == maxDepth must not fall
+			// through to indexing a chain with no last entry.
+			name:  "empty chain at a zero bound does not panic",
+			chain: nil,
+			depth: 0,
+			want:  false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := chainBroken(c.chain, c.depth); got != c.want {
+				t.Fatalf("chainBroken(...) = %v, want %v", got, c.want)
+			}
+			// The two functions partition "last entry still names an
+			// unresolved parent" by whether len(chain) reached maxDepth;
+			// they must never agree that BOTH are true for the same input.
+			if chainBroken(c.chain, c.depth) && chainDepthExceeded(c.chain, c.depth) {
+				t.Fatalf("chainBroken and chainDepthExceeded both reported true for the same chain/depth: they must be mutually exclusive")
 			}
 		})
 	}

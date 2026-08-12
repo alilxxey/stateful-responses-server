@@ -24,6 +24,16 @@ where response_id = @response_id
 order by created_at desc
 limit 1;
 
+-- Cascade half of DeleteResponse (internal/store/postgres.go). prefix_blobs
+-- carries no owner_id column (see PrefixStore's own doc comment in
+-- internal/store/store.go), so this statement is safe to run unconditionally
+-- by response_id alone only because DeleteResponse's own transaction has
+-- already matched and removed a real row for this owner before ever
+-- reaching it.
+-- name: DeletePrefixBlobsForResponse :execrows
+delete from prefix_blobs
+where response_id = @response_id;
+
 -- Walks from a response back to its nearest snapshot, so the caller replays
 -- snapshot + deltas in depth-descending order. Recursion stops at kind = 0.
 --

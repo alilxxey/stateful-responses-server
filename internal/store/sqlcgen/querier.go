@@ -47,6 +47,19 @@ type Querier interface {
 	DeleteExpiredConversations(ctx context.Context, arg DeleteExpiredConversationsParams) (int64, error)
 	DeleteFinishedJobs(ctx context.Context, retentionSeconds float64) (int64, error)
 	DeleteItem(ctx context.Context, arg DeleteItemParams) (int64, error)
+	// Cascade half of DeleteResponse (internal/store/postgres.go): items are
+	// reachable by response_id and owner_id alone (ListItemsForResponses,
+	// ListResponseItems, ListInputItems), never through a join back to the
+	// responses row itself, so a response's own delete leaves every one of its
+	// item rows fully reachable forever unless this runs alongside it.
+	DeleteItemsForResponse(ctx context.Context, arg DeleteItemsForResponseParams) (int64, error)
+	// Cascade half of DeleteResponse (internal/store/postgres.go). prefix_blobs
+	// carries no owner_id column (see PrefixStore's own doc comment in
+	// internal/store/store.go), so this statement is safe to run unconditionally
+	// by response_id alone only because DeleteResponse's own transaction has
+	// already matched and removed a real row for this owner before ever
+	// reaching it.
+	DeletePrefixBlobsForResponse(ctx context.Context, responseID string) (int64, error)
 	DeleteResponse(ctx context.Context, arg DeleteResponseParams) (int64, error)
 	// The retention window travels as seconds and becomes an interval only here,
 	// rather than being truncated to whole days in Go: a caller's Duration is

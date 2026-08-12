@@ -126,19 +126,23 @@ func errServiceUnavailable() *apiError {
 	}
 }
 
-// errorFromStore renders a store failure for a client. store.ErrNotFound
-// and errStoreUnavailable are the only cases with a more specific answer
-// than 500, because they are the only ones this layer's own contract
-// distinguishes from an opaque failure: everything else covers a failure
-// the caller can do nothing about by retrying differently, which is
-// exactly what 500 already means. The two never overlap in practice - a
-// request either never reached a database at all, or reached one that
-// answered "not found" - but errStoreUnavailable is checked first
+// errorFromStore renders a store failure for a client. store.ErrNotFound,
+// errStoreUnavailable and errPreviousResponseNotReplayable (history.go) are
+// the only cases with a more specific answer than 500, because they are the
+// only ones this layer's own contract distinguishes from an opaque failure:
+// everything else covers a failure the caller can do nothing about by
+// retrying differently, which is exactly what 500 already means. The three
+// never overlap in practice - a request either never reached a database at
+// all, reached one that answered "not found", or named a real, owned row
+// with the wrong status - but errStoreUnavailable is checked first
 // regardless, so which branch wins is a stated rule rather than an
 // accident of errors.Is's own unwrap order.
 func errorFromStore(err error) *apiError {
 	if errors.Is(err, errStoreUnavailable) {
 		return errServiceUnavailable()
+	}
+	if errors.Is(err, errPreviousResponseNotReplayable) {
+		return errBadRequest("'previous_response_id' refers to a turn that did not complete successfully and cannot be continued.", "previous_response_id")
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return errNotFound()

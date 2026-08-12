@@ -81,6 +81,32 @@ func stampItemIDs(items []translate.Item) {
 	}
 }
 
+// rowID resolves the identifier a stored row's own ID column gets, which is
+// NOT always item.ID(): item_reference and any item type this layer never
+// learned to model at all are the two kinds itemIDStampPrefix already
+// refuses to mint an id for (see its own doc comment - a reference's id
+// names something else, and an unmodelled item has no typed field to mint
+// one into), so item.ID() can legitimately still be empty by the time a
+// batch reaches here. Two such items in one AppendItems batch previously
+// wrote the SAME empty string into this column: every row in one batch
+// shares one created_at, the table's primary key is (id, created_at), and
+// AppendItems' own ON CONFLICT (id, created_at) DO NOTHING - added for
+// retry idempotency, never for this - silently kept only the first and
+// discarded the second, real, distinct item a client actually sent. A fresh
+// id minted here only for the ROW's own column, never written back onto
+// the item's own typed payload, gives every row its own storage key while
+// leaving translate.ToStored's byte-for-byte contract on the payload itself
+// untouched: this is a storage-key detail an unmodelled item's own
+// Item.ID() accessor already refuses to surface back to a client (see that
+// method's own doc comment), so a synthetic value here changes nothing a
+// caller could ever read off the item itself.
+func rowID(item translate.Item) string {
+	if id := item.ID(); id != "" {
+		return id
+	}
+	return ids.Mint(ids.PrefixItem)
+}
+
 // itemRows converts items into the batch store.ItemStore.AppendItems
 // accepts, stamping every row with the same response id, owner id, origin
 // and created-at. persistInput's own input write and finishTurn's own
@@ -96,7 +122,7 @@ func itemRows(responseID, ownerID string, origin store.Origin, items []translate
 			return nil, fmt.Errorf("api: encode item %d: %w", i, err)
 		}
 		rows[i] = store.Item{
-			ID:         item.ID(),
+			ID:         rowID(item),
 			ResponseID: responseID,
 			OwnerID:    ownerID,
 			Origin:     origin,

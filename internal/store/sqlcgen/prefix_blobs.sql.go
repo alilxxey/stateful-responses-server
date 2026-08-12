@@ -10,6 +10,25 @@ import (
 	"time"
 )
 
+const deletePrefixBlobsForResponse = `-- name: DeletePrefixBlobsForResponse :execrows
+delete from prefix_blobs
+where response_id = $1
+`
+
+// Cascade half of DeleteResponse (internal/store/postgres.go). prefix_blobs
+// carries no owner_id column (see PrefixStore's own doc comment in
+// internal/store/store.go), so this statement is safe to run unconditionally
+// by response_id alone only because DeleteResponse's own transaction has
+// already matched and removed a real row for this owner before ever
+// reaching it.
+func (q *Queries) DeletePrefixBlobsForResponse(ctx context.Context, responseID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deletePrefixBlobsForResponse, responseID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getPrefixBlob = `-- name: GetPrefixBlob :one
 select response_id, kind, parent_id, body, raw_len, prompt_hash, created_at
 from prefix_blobs

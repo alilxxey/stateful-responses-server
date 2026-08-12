@@ -76,6 +76,30 @@ func (q *Queries) DeleteItem(ctx context.Context, arg DeleteItemParams) (int64, 
 	return result.RowsAffected(), nil
 }
 
+const deleteItemsForResponse = `-- name: DeleteItemsForResponse :execrows
+delete from items
+where response_id = $1
+  and owner_id = $2
+`
+
+type DeleteItemsForResponseParams struct {
+	ResponseID string
+	OwnerID    string
+}
+
+// Cascade half of DeleteResponse (internal/store/postgres.go): items are
+// reachable by response_id and owner_id alone (ListItemsForResponses,
+// ListResponseItems, ListInputItems), never through a join back to the
+// responses row itself, so a response's own delete leaves every one of its
+// item rows fully reachable forever unless this runs alongside it.
+func (q *Queries) DeleteItemsForResponse(ctx context.Context, arg DeleteItemsForResponseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteItemsForResponse, arg.ResponseID, arg.OwnerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getItem = `-- name: GetItem :one
 select id, response_id, conversation_id, owner_id, origin, seq, type, role, call_id, payload, created_at
 from items

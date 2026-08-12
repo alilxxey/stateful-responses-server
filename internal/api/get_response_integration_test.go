@@ -293,10 +293,14 @@ func TestGetResponseIntegrationMissingAndForeignAnswerByteIdenticalBodies(t *tes
 // end to end, the question history.go's own doc comment poses and defers:
 // retrieval and replay are different questions. A turn whose own outcome
 // was StatusFailed must still answer a GET from its owner with its real
-// status and error - it is not gone, and it is not another tenant's - but
-// naming it as previous_response_id on a new turn must fail exactly like a
-// missing id, since a client never actually received content it could build
-// on.
+// status and error - it is not gone, and it is not another tenant's - and
+// naming it as previous_response_id on a new turn must still be refused,
+// since a client never actually received content it could build on, but
+// with a truthful, distinct 400 naming the field rather than the
+// tenancy-hiding 404 a missing or foreign id gets: this caller already
+// proved it owns the exact id two requests earlier, by successfully
+// retrieving it, so there is no enumeration risk left for the 404 shape to
+// protect.
 func TestGetResponseIntegrationFailedTurnIsReadableButNotReplayable(t *testing.T) {
 	db := testpg.Open(t)
 	upURL := newSingleStepFakeUpstream(t, "integration-retrieval-failure", fakeupstream.Step{
@@ -350,9 +354,47 @@ func TestGetResponseIntegrationFailedTurnIsReadableButNotReplayable(t *testing.T
 
 	followUpBody := fmt.Sprintf(`{"model":"integration-retrieval-failure","store":true,"input":[{"role":"user","content":"go on"}],"previous_response_id":%q}`, failedID)
 	followUpStatus, followUpRaw := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, followUpBody)
-	if followUpStatus != http.StatusNotFound {
+	if followUpStatus != http.StatusBadRequest {
 		t.Fatalf("follow-up create status naming a failed previous_response_id = %d, want %d (body=%s): a client must never build a prompt on a turn it never actually received",
-			followUpStatus, http.StatusNotFound, followUpRaw)
+			followUpStatus, http.StatusBadRequest, followUpRaw)
+	}
+	var followUpErr ErrorEnvelope
+	if err := json.Unmarshal(followUpRaw, &followUpErr); err != nil {
+		t.Fatalf("decode follow-up error body: %v (body=%s)", err, followUpRaw)
+	}
+	if followUpErr.Error.Param == nil || *followUpErr.Error.Param != "previous_response_id" {
+		t.Fatalf("follow-up error.param = %v, want %q: the caller already proved it owns this id, so the error must name the field, not fall back to the missing/foreign 404 shape",
+			followUpErr.Error.Param, "previous_response_id")
+	}
+	if followUpErr.Error.Type != ErrorTypeInvalidRequest {
+		t.Fatalf("follow-up error.type = %q, want %q", followUpErr.Error.Type, ErrorTypeInvalidRequest)
+	}
+}
+
+// TestGetResponseIntegrationMissingPreviousResponseIDStillAnswers404 is the
+// negative control for the test above: a previous_response_id that never
+// resolves to any row at all (never proven owned, unlike the failed-turn
+// case) must keep the ordinary tenancy-hiding 404, not the new 400 - the two
+// follow-up rejections must NOT collapse into one shape now that one of them
+// changed.
+func TestGetResponseIntegrationMissingPreviousResponseIDStillAnswers404(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"go on"}],"previous_response_id":"resp_does_not_exist_at_all"}`, fakeupstream.ModelText)
+	status, raw := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, body)
+	if status != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d (body=%s)", status, http.StatusNotFound, raw)
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if env.Error.Param != nil {
+		t.Fatalf("error.param = %q, want null: a genuinely missing id carries no field-specific signal", *env.Error.Param)
 	}
 }
 
@@ -401,6 +443,171 @@ func TestDeleteResponseIntegrationSecondDeleteAndSubsequentGetBothAnswer404(t *t
 	}
 	if string(getRaw) != string(raw2) {
 		t.Fatalf("GET-after-delete body = %s, second-delete body = %s, want byte-identical: both describe the same gone resource", getRaw, raw2)
+	}
+}
+
+// TestDeleteResponseIntegrationForeignAndMissingAnswerByteIdenticalBodies is
+// deleteResponse's own direct counterpart to
+// TestGetResponseIntegrationMissingAndForeignAnswerByteIdenticalBodies: the
+// shared resolveResponseID/errorFromStore path is not itself in question
+// (the store layer's own indistinguishability is already proven directly in
+// internal/store/postgres_integration_test.go), but nothing before this
+// exercised it end to end for DELETE specifically.
+func TestDeleteResponseIntegrationForeignAndMissingAnswerByteIdenticalBodies(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"hi"}]}`, fakeupstream.ModelText)
+	resp := createResponseHTTP(t, hs.URL, goodBearer, body)
+
+	statusForeign, rawForeign := doHTTP(t, http.MethodDelete, hs.URL+"/v1/responses/"+resp.ID, otherBearer, "")
+	statusMissing, rawMissing := doHTTP(t, http.MethodDelete, hs.URL+"/v1/responses/resp_does_not_exist_at_all", goodBearer, "")
+
+	if statusForeign != http.StatusNotFound {
+		t.Fatalf("foreign-owner DELETE status = %d, want %d", statusForeign, http.StatusNotFound)
+	}
+	if statusMissing != http.StatusNotFound {
+		t.Fatalf("missing-id DELETE status = %d, want %d", statusMissing, http.StatusNotFound)
+	}
+	if string(rawForeign) != string(rawMissing) {
+		t.Fatalf("foreign-owner body = %s, missing-id body = %s, want byte-identical", rawForeign, rawMissing)
+	}
+
+	// The foreign-owner attempt above must have had zero effect: the real
+	// owner can still retrieve the row untouched.
+	getStatus, getRaw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID, goodBearer, "")
+	if getStatus != http.StatusOK {
+		t.Fatalf("GET(own owner, after a foreign delete attempt) status = %d, want 200 (body=%s)", getStatus, getRaw)
+	}
+}
+
+// TestListInputItemsIntegrationTopLevelForeignAndMissingAnswerByteIdenticalBodies
+// is listInputItems' own direct counterpart to the same getResponse proof,
+// for the top-level response_id resolution step (before after is ever
+// considered) rather than the cursor check M2 already covers separately.
+func TestListInputItemsIntegrationTopLevelForeignAndMissingAnswerByteIdenticalBodies(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	resp := createResponseHTTP(t, hs.URL, goodBearer, buildUserInputBody(fakeupstream.ModelText, 1))
+
+	statusForeign, rawForeign := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items", otherBearer, "")
+	statusMissing, rawMissing := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/resp_does_not_exist_at_all/input_items", goodBearer, "")
+
+	if statusForeign != http.StatusNotFound {
+		t.Fatalf("foreign-owner list status = %d, want %d", statusForeign, http.StatusNotFound)
+	}
+	if statusMissing != http.StatusNotFound {
+		t.Fatalf("missing-id list status = %d, want %d", statusMissing, http.StatusNotFound)
+	}
+	if string(rawForeign) != string(rawMissing) {
+		t.Fatalf("foreign-owner body = %s, missing-id body = %s, want byte-identical", rawForeign, rawMissing)
+	}
+}
+
+// TestListInputItemsIntegrationCursorNamingAnotherOwnersRealItemIsNotFound
+// is M2's own gap closed: GetItem's underlying query is owner-scoped, so a
+// cursor naming a REAL item that belongs to a different owner entirely must
+// never resolve at all, the same 404 a cursor naming nothing gets. Already
+// proven directly at the store layer
+// (postgres_integration_test.go's tenancy suite); this is the same claim
+// exercised through listInputItems' own HTTP surface for the first time.
+func TestListInputItemsIntegrationCursorNamingAnotherOwnersRealItemIsNotFound(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	ownedResp := createResponseHTTP(t, hs.URL, goodBearer, buildUserInputBody(fakeupstream.ModelText, 1))
+	foreignResp := createResponseHTTP(t, hs.URL, otherBearer, buildUserInputBody(fakeupstream.ModelText, 1))
+
+	_, foreignRaw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+foreignResp.ID+"/input_items", otherBearer, "")
+	foreignEnv := decodeListEnvelope(t, foreignRaw)
+	var foreignItem translate.Item
+	if err := json.Unmarshal(foreignEnv.Data[0], &foreignItem); err != nil {
+		t.Fatalf("decode foreign item: %v", err)
+	}
+
+	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+ownedResp.ID+"/input_items?after="+foreignItem.Message.ID, goodBearer, "")
+	if status != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d (body=%s): a real item belonging to a different owner must not resolve as a cursor at all", status, http.StatusNotFound, raw)
+	}
+}
+
+// --- C1: deleting a response must not silently truncate a descendant's own history ---
+
+// TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncated
+// reproduces the exact scenario a prior review found: create A (root),
+// create B (previous_response_id=A) with a SnapshotInterval small enough
+// that B's own prefix blob is a genuine DELTA against A's snapshot (the
+// shape a real deployment runs past its first couple of turns, not the
+// degenerate every-turn-snapshots case a zero SnapshotInterval would give),
+// delete A, then create C naming B as previous_response_id. Before this fix,
+// C answered 200 with a prompt silently missing A's own turn entirely - the
+// chain walk could not resolve A's now-deleted row and treated B as if it
+// were the true root, with nothing to tell a caller the rest was gone. This
+// asserts the two things that actually matter: the create call for C must
+// fail (never 200), and the fake upstream must receive ZERO new requests -
+// proving resolveHistory refused BEFORE ever building a prompt on the
+// truncated chain, not that some other layer caught a bad prompt after the
+// fact.
+func TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncated(t *testing.T) {
+	db := testpg.Open(t)
+	fake, upURL := startFakeUpstream(t)
+	// finishTurn's own row write (status, usage) and prefix-blob write both
+	// run in a detached goroutine (schedulePersist) that createResponseHTTP
+	// does not wait for; signalingStore is what lets this test wait for each
+	// turn's own detached write to actually land before depending on it -
+	// both the blobKind check below and the fact that A's row must be fully
+	// durable before B is even created.
+	st := &signalingStore{Postgres: db.Store, done: make(chan struct{}, 8)}
+	s := newReplayTestServer(t, upURL, st)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	bodyA := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"AAAA"}]}`, fakeupstream.ModelText)
+	respA := createResponseHTTP(t, hs.URL, goodBearer, bodyA)
+	st.waitForFinishTurn(t)
+
+	bodyB := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":"BBBB"}]}`,
+		fakeupstream.ModelText, respA.ID)
+	respB := createResponseHTTP(t, hs.URL, goodBearer, bodyB)
+	st.waitForFinishTurn(t)
+
+	// Ground truth for why this is the shape production actually runs, not
+	// a degenerate always-snapshot one: B's own prefix blob must genuinely
+	// be a delta pointing at A, which only happens once a conversation has
+	// moved past its first couple of turns under a realistic
+	// SnapshotInterval.
+	if got := blobKind(t, db, respB.ID); got != store.BlobDelta {
+		t.Fatalf("B's own prefix_blobs.kind = %v, want a delta against A: this test does not reproduce the reviewed scenario otherwise", got)
+	}
+
+	deleteStatus, deleteRaw := doHTTP(t, http.MethodDelete, hs.URL+"/v1/responses/"+respA.ID, goodBearer, "")
+	if deleteStatus != http.StatusOK {
+		t.Fatalf("delete A status = %d, want 200 (body=%s)", deleteStatus, deleteRaw)
+	}
+
+	requestsBeforeC := fake.RequestCount()
+
+	bodyC := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":"CCCC"}]}`,
+		fakeupstream.ModelText, respB.ID)
+	statusC, rawC := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, bodyC)
+
+	if statusC < 400 {
+		t.Fatalf("create C (previous_response_id = B, whose own ancestor A was just deleted) status = %d, want an error status: "+
+			"a turn built on a chain with a deleted ancestor must fail loudly, never answer 200 with a prompt silently missing A's own turn (body=%s)",
+			statusC, rawC)
+	}
+	if got := fake.RequestCount(); got != requestsBeforeC {
+		t.Fatalf("fake upstream received %d new request(s) while creating C, want 0: resolveHistory must refuse before ever building a prompt on the broken chain, not merely fail after one was sent", got-requestsBeforeC)
 	}
 }
 
@@ -721,6 +928,74 @@ func TestListInputItemsIntegrationSharedSeqTieBreakDropsNothingAndRepeatsNothing
 	want := []string{"tie-a", "tie-b"}
 	if got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("combined pages = %v, want exactly %v (each tied row exactly once)", got, want)
+	}
+}
+
+// --- two id-less unmodelled items in one batch must not collide ---
+
+// TestListInputItemsIntegrationTwoIDLessUnmodelledItemsBothSurviveOneBatch
+// pins a write-path guarantee retrieval depends on: two distinct items of a
+// type this service does not model, both sent with no id of their own in
+// the SAME input array, must both survive as their own rows. Every item in
+// one batch shares one created_at, the items table's primary key is
+// (id, created_at), and an id-less unmodelled item's row id used to be the
+// empty string for every such item (item.ID() only ever reads a typed field
+// itemIDStampPrefix never mints one for) - so AppendItems' own
+// ON CONFLICT (id, created_at) DO NOTHING, added for retry idempotency
+// rather than for this, silently kept only the first item and discarded the
+// second, real, distinct one a client actually sent. rowID (persist.go)
+// mints a fresh, distinct row identity for exactly this case; this drives a
+// real create with two such items through real HTTP and lists them back,
+// checking each one's own "type" key, not merely that two rows exist, so a
+// mutant that kept two rows but with one item's content duplicated onto the
+// other would still fail this.
+func TestListInputItemsIntegrationTwoIDLessUnmodelledItemsBothSurviveOneBatch(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[`+
+		`{"type":"exotic_unmodelled_kind_a","payload":"first"},`+
+		`{"type":"exotic_unmodelled_kind_b","payload":"second"}`+
+		`]}`, fakeupstream.ModelText)
+	resp := createResponseHTTP(t, hs.URL, goodBearer, body)
+
+	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items", goodBearer, "")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", status, raw)
+	}
+	env := decodeListEnvelope(t, raw)
+	if len(env.Data) != 2 {
+		t.Fatalf("len(Data) = %d, want 2: both id-less unmodelled items must survive the same batch, not collide and drop the second (body=%s)", len(env.Data), raw)
+	}
+
+	var types, payloads []string
+	for _, itemRaw := range env.Data {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(itemRaw, &fields); err != nil {
+			t.Fatalf("decode item: %v (raw=%s)", err, itemRaw)
+		}
+		var typ, payload string
+		if err := json.Unmarshal(fields["type"], &typ); err != nil {
+			t.Fatalf("decode item type: %v (raw=%s)", err, itemRaw)
+		}
+		if err := json.Unmarshal(fields["payload"], &payload); err != nil {
+			t.Fatalf("decode item payload: %v (raw=%s)", err, itemRaw)
+		}
+		types = append(types, typ)
+		payloads = append(payloads, payload)
+	}
+	sort.Strings(types)
+	sort.Strings(payloads)
+	wantTypes := []string{"exotic_unmodelled_kind_a", "exotic_unmodelled_kind_b"}
+	wantPayloads := []string{"first", "second"}
+	if types[0] != wantTypes[0] || types[1] != wantTypes[1] {
+		t.Fatalf("item types = %v, want %v: both distinct items must survive, not two copies of one", types, wantTypes)
+	}
+	if payloads[0] != wantPayloads[0] || payloads[1] != wantPayloads[1] {
+		t.Fatalf("item payloads = %v, want %v", payloads, wantPayloads)
 	}
 }
 

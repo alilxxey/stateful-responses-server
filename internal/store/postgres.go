@@ -261,10 +261,61 @@ func (p *Postgres) CancelResponse(ctx context.Context, ownerID, id string) error
 	return affected("cancel_response", start, rows, err)
 }
 
+// DeleteResponse removes id's own row together with everything only that row
+// made reachable: its item rows and its prefix blobs. Both used to survive a
+// delete on purpose ("removed by retention rather than by this call" was this
+// method's own contract), on the reasoning that retention already owns
+// cleanup and a deleted response's own audit trail might still be worth
+// keeping - but ListItemsForResponses, ListResponseItems, ListInputItems and
+// WalkPrefixChain all reach items and prefix_blobs by response_id alone,
+// never through a join back to the responses row itself, so leaving either
+// behind does not merely waste space: a later turn naming a SURVIVING
+// descendant of the deleted response as its own previous_response_id still
+// walks straight through the gap, and internal/api's own chainBroken is what
+// turns that gap into a loud, refused request rather than a silent one - but
+// only for the response CHAIN. The items and blobs orphaned by a delete that
+// leaves them behind serve nothing once the chain that would have reached
+// them is refused, and reachable-by-nobody data that outlives the thing that
+// could reach it is exactly what a delete must not leave.
+//
+// All three deletes run in one transaction, and the item/blob deletes never
+// run at all unless the response delete itself actually matched a row for
+// this owner: a caller that names an id it does not own must see zero
+// effect on every table, not items and blobs gone while the (owner-mismatched,
+// therefore untouched) response row survives.
 func (p *Postgres) DeleteResponse(ctx context.Context, ownerID, id string) error {
 	start := time.Now()
-	rows, err := p.q.DeleteResponse(ctx, sqlcgen.DeleteResponseParams{ID: id, OwnerID: ownerID})
+	rows, err := p.deleteResponseCascade(ctx, ownerID, id)
 	return affected("delete_response", start, rows, err)
+}
+
+func (p *Postgres) deleteResponseCascade(ctx context.Context, ownerID, id string) (int64, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("store: delete response: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := sqlcgen.New(tx)
+
+	rows, err := q.DeleteResponse(ctx, sqlcgen.DeleteResponseParams{ID: id, OwnerID: ownerID})
+	if err != nil {
+		return 0, err
+	}
+	if rows == 0 {
+		return 0, nil
+	}
+
+	if _, err := q.DeleteItemsForResponse(ctx, sqlcgen.DeleteItemsForResponseParams{ResponseID: id, OwnerID: ownerID}); err != nil {
+		return 0, fmt.Errorf("store: delete response: delete items: %w", err)
+	}
+	if _, err := q.DeletePrefixBlobsForResponse(ctx, id); err != nil {
+		return 0, fmt.Errorf("store: delete response: delete prefix blobs: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("store: delete response: commit: %w", err)
+	}
+	return rows, nil
 }
 
 // WalkResponseChain follows previous_response_id upward, owner-filtered at

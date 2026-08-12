@@ -113,6 +113,20 @@ func historyReplayable(status string) bool {
 // renders to a client.
 var errStoreUnavailable = errors.New("api: persistence is not available for this request")
 
+// errPreviousResponseNotReplayable marks a previous_response_id that
+// resolves to a REAL row this owner really does own — WalkResponseChain's
+// own owner-filtered anchor hop already returned store.ErrNotFound above if
+// it did not — whose own outcome simply never reached a replayable terminal
+// state (see historyReplayable). It is deliberately its own sentinel rather
+// than another store.ErrNotFound: a caller that names this exact id has, by
+// construction, already proven it owns the row (WalkResponseChain would
+// have refused otherwise), so reusing the tenancy-hiding 404 store.ErrNotFound
+// renders as here would not protect anything - there is nothing left to
+// enumerate - it would only read as inconsistent with whatever GET already
+// told the same caller about the same id a moment earlier. See
+// errorFromStore (failures.go) for how this renders to a client.
+var errPreviousResponseNotReplayable = errors.New("api: previous_response_id names a turn that did not reach a successful terminal state")
+
 // errPrefixUnusable is rebuildFromPrefix's own "fall back to items" signal.
 // It is never returned to a caller outside this file: resolveHistory checks
 // for it with errors.Is and, on a match, retries through rebuildFromItems
@@ -130,6 +144,17 @@ var errPrefixUnusable = errors.New("api: stored prefix chain is not usable")
 // either one must fail the same way whether its prefix cache is warm or
 // cold; see rebuildFromPrefix's and rebuildFromItems' own doc comments.
 var errHistoryBoundExceeded = errors.New("api: history exceeds a configured bound")
+
+// errChainBroken marks a response chain whose own last resolved entry still
+// names a parent (PreviousResponseID != nil) that WalkResponseChain's own
+// recursive join could not resolve to a row at all, for a reason
+// chainDepthExceeded's own bound cannot explain (see chainBroken's own doc
+// comment for exactly which reason). Distinct from errHistoryBoundExceeded
+// on purpose even though both render the same way today (see
+// errorFromStore): a bound-exceeded chain might genuinely have more history
+// behind it that a larger bound would reach, while a broken one never will,
+// no matter how the bound is tuned - the parent row itself is gone.
+var errChainBroken = errors.New("api: response chain references a parent response that no longer exists")
 
 // approxBytesPerToken turns a rendered byte count into a rough token count
 // for HistoryDepth's "tokens" unit. This service has no tokenizer of its
@@ -210,6 +235,34 @@ func chainDepthExceeded(chain []store.ChainEntry, maxDepth int) bool {
 	return chain[len(chain)-1].PreviousResponseID != nil
 }
 
+// chainBroken reports whether chain stopped short of a legitimate root or a
+// tenant boundary for a reason chainDepthExceeded's own bound cannot
+// explain: chain's own last entry still names a parent
+// (PreviousResponseID != nil) even though the walk had not yet reached
+// maxDepth hops, so the bound is not why it stopped. Every response already
+// records its own parent id as a plain column, independent of whether that
+// parent's row still exists — previous_response_id carries no foreign key
+// (see WalkResponseChain's own doc comment) — so this is not a guess about
+// missing history, it is read directly off a column the walk already
+// fetched: the row that id names is gone (its response was deleted, see
+// Postgres.DeleteResponse's own doc comment for why that call now removes
+// every row nothing else could still reach) or was never reachable under
+// this owner at all (a forged or cross-tenant previous_response_id, refused
+// the same way at every hop WalkResponseChain's own owner filter already
+// documents). Silently accepting a chain like this as if it stopped at a
+// true root — the only other shape available once the walk itself stops —
+// would render a later turn's prompt on whatever fragment of the
+// conversation survived, with nothing to tell a caller the rest is gone. An
+// empty chain never counts as broken, the same defensive reason
+// chainDepthExceeded's own doc comment gives: len(chain) == 0 has no last
+// entry to index.
+func chainBroken(chain []store.ChainEntry, maxDepth int) bool {
+	if len(chain) == 0 || len(chain) >= maxDepth {
+		return false
+	}
+	return chain[len(chain)-1].PreviousResponseID != nil
+}
+
 // chainResponseIDs collects chain's own response ids, the shape both
 // CountItemsForResponses and ListItemsForResponses take their owner-scoped
 // row set from.
@@ -274,18 +327,29 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 	// own outcome was successful; building this turn's prompt on one that
 	// was not - failed, still in_progress, queued, or somehow cancelled -
 	// would render generation the client never saw as if it had already
-	// happened. Answering the same way GetResponse already does for a
-	// missing or foreign id (store.ErrNotFound, which errorFromStore maps
-	// to the same 404 as either of those) means a client cannot tell "this
-	// id never existed" apart from "this id exists but never finished
-	// successfully" - not a new distinction for it to react to, the same
-	// tenancy-hiding shape this package already applies elsewhere.
+	// happened. This answers errPreviousResponseNotReplayable rather than
+	// store.ErrNotFound: reaching this line already proves the row exists
+	// and belongs to ownerID, so there is no tenant boundary left to hide -
+	// see that sentinel's own doc comment for why collapsing it into the
+	// same 404 as a missing or foreign id would only read as inconsistent
+	// with what a GET on this exact id already told the same caller.
 	if !historyReplayable(string(chain[0].Status)) {
-		return resolvedHistory{}, fmt.Errorf("%w: previous_response_id %q did not reach a successful terminal state", store.ErrNotFound, *previousID)
+		return resolvedHistory{}, fmt.Errorf("%w: previous_response_id %q has status %q", errPreviousResponseNotReplayable, *previousID, chain[0].Status)
 	}
 	if chainDepthExceeded(chain, s.deps.MaxChainDepth) {
 		return resolvedHistory{}, fmt.Errorf("%w: response chain exceeds the configured max chain depth of %d",
 			errHistoryBoundExceeded, s.deps.MaxChainDepth)
+	}
+	// chainBroken is the complementary case chainDepthExceeded cannot cover:
+	// the chain stopped short of the bound because a hop it named could not
+	// be resolved at all, not because there was nowhere further to look.
+	// Checked before the item-count bound below for the same reason
+	// chainDepthExceeded is: a chain that cannot be trusted to be complete
+	// must never reach either rebuild mode, since both would silently build
+	// a prompt on whatever fragment of it happened to still resolve.
+	if chainBroken(chain, s.deps.MaxChainDepth) {
+		return resolvedHistory{}, fmt.Errorf("%w: response %q names a previous_response_id that no longer resolves",
+			errChainBroken, chain[len(chain)-1].ID)
 	}
 
 	itemCount, err := st.CountItemsForResponses(ctx, ownerID, chainResponseIDs(chain))

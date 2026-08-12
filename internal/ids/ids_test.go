@@ -14,6 +14,7 @@ func TestMintProducesValidIDs(t *testing.T) {
 		PrefixReasoning,
 		PrefixToolCall,
 		PrefixConversation,
+		PrefixItem,
 	}
 
 	for _, prefix := range prefixes {

@@ -187,3 +187,13 @@ delete from items
 where id = @id
   and conversation_id = @conversation_id
   and owner_id = @owner_id;
+
+-- Cascade half of DeleteResponse (internal/store/postgres.go): items are
+-- reachable by response_id and owner_id alone (ListItemsForResponses,
+-- ListResponseItems, ListInputItems), never through a join back to the
+-- responses row itself, so a response's own delete leaves every one of its
+-- item rows fully reachable forever unless this runs alongside it.
+-- name: DeleteItemsForResponse :execrows
+delete from items
+where response_id = @response_id
+  and owner_id = @owner_id;

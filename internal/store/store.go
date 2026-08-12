@@ -332,8 +332,13 @@ type ResponseStore interface {
 	// able to resurrect one.
 	CancelResponse(ctx context.Context, ownerID, id string) error
 
-	// DeleteResponse removes the response. Its items are removed by retention
-	// rather than by this call.
+	// DeleteResponse removes the response together with its own item rows and
+	// prefix blobs: nothing may survive that nothing can reach once the
+	// response itself is gone, since items and prefix blobs are addressed by
+	// response_id alone and never by a join back to this row (see the
+	// implementation's own doc comment for why leaving either behind is a
+	// correctness gap, not merely a cleanup one). Retention still owns the
+	// unrelated question of trimming rows for a response nobody ever deleted.
 	DeleteResponse(ctx context.Context, ownerID, id string) error
 
 	// WalkResponseChain follows previous_response_id upward from id, at most

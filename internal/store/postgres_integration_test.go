@@ -895,3 +895,90 @@ func TestWalkResponseChainTerminatesOnCycleAndTruncatesAtMaxDepth(t *testing.T) 
 		}
 	}
 }
+
+// TestDeleteResponseCascadesToItemsAndPrefixBlobs is the direct, store-level
+// proof behind DeleteResponse's own doc comment: a response's own item rows
+// and prefix blob must both be gone once the response itself is, not merely
+// the responses row. ListResponseItems and GetPrefixBlob are queried
+// straight against Postgres, independent of any higher layer, so this is
+// evidence about what the database actually holds, not about what a caller
+// built on top of it reports.
+func TestDeleteResponseCascadesToItemsAndPrefixBlobs(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := db.Store
+	const owner = "owner-delete-cascade"
+
+	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner})
+	mustAppendItems(t, ctx, s, []store.Item{{
+		ID: ids.Mint(ids.PrefixMessage), ResponseID: resp.ID, OwnerID: owner,
+		Origin: store.OriginInput, Seq: 0, Type: "message", Payload: json.RawMessage(`{"type":"message","role":"user","content":[]}`),
+	}})
+	if err := s.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: resp.ID, Kind: store.BlobSnapshot,
+		Body: []byte("snapshot"), RawLen: 8, PromptHash: []byte("hash-" + resp.ID),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob: %v", err)
+	}
+
+	if err := s.DeleteResponse(ctx, owner, resp.ID); err != nil {
+		t.Fatalf("DeleteResponse: %v", err)
+	}
+
+	if _, err := s.GetResponse(ctx, owner, resp.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetResponse(after delete) = %v, want ErrNotFound", err)
+	}
+	items, err := s.ListResponseItems(ctx, owner, resp.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems(after delete): %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListResponseItems(after delete) = %v, want empty: DeleteResponse must remove its own item rows, not merely the responses row", items)
+	}
+	if _, err := s.GetPrefixBlob(ctx, resp.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetPrefixBlob(after delete) = %v, want ErrNotFound: DeleteResponse must remove its own prefix blob too", err)
+	}
+}
+
+// TestDeleteResponseForeignOwnerLeavesItemsAndPrefixBlobsUntouched is the
+// negative control: a delete that does not even match the response row (the
+// existing tenancy contract, ErrNotFound) must have zero effect on every
+// table, not items and blobs gone while the untouched response row survives
+// - the cascade must be transactional, not three independent statements
+// that happen to usually agree.
+func TestDeleteResponseForeignOwnerLeavesItemsAndPrefixBlobsUntouched(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := db.Store
+	const ownerA, ownerB = "owner-delete-cascade-a", "owner-delete-cascade-b"
+
+	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: ownerA})
+	mustAppendItems(t, ctx, s, []store.Item{{
+		ID: ids.Mint(ids.PrefixMessage), ResponseID: resp.ID, OwnerID: ownerA,
+		Origin: store.OriginInput, Seq: 0, Type: "message", Payload: json.RawMessage(`{"type":"message","role":"user","content":[]}`),
+	}})
+	if err := s.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: resp.ID, Kind: store.BlobSnapshot,
+		Body: []byte("snapshot"), RawLen: 8, PromptHash: []byte("hash-" + resp.ID),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob: %v", err)
+	}
+
+	if err := s.DeleteResponse(ctx, ownerB, resp.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DeleteResponse(foreign owner) = %v, want ErrNotFound", err)
+	}
+
+	if _, err := s.GetResponse(ctx, ownerA, resp.ID); err != nil {
+		t.Fatalf("GetResponse(own owner, after a foreign delete attempt) = %v, want success", err)
+	}
+	items, err := s.ListResponseItems(ctx, ownerA, resp.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("ListResponseItems(after a foreign delete attempt) = %v, want the one untouched item row", items)
+	}
+	if _, err := s.GetPrefixBlob(ctx, resp.ID); err != nil {
+		t.Fatalf("GetPrefixBlob(after a foreign delete attempt) = %v, want success", err)
+	}
+}

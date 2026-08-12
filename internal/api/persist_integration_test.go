@@ -418,12 +418,14 @@ func TestFinishTurnFailedStatusWritesNoPrefixBlobButKeepsTheItemRow(t *testing.T
 // TestResolveHistoryRefusesAFailedPreviousResponseButStillReplaysAnIncompleteOne
 // is the two-outcome proof behind historyReplayable's OTHER call site:
 // a follow-up turn naming a FAILED response as previous_response_id must be
-// refused outright - the client cannot tell that apart from the response
-// never having existed at all, the same tenancy-hiding shape this package
-// already uses elsewhere - while one naming an INCOMPLETE response (a
-// token-budget cutoff, real content the client actually received) must
-// still succeed and actually carry that content into the new turn's own
-// rendered messages, not merely avoid erroring.
+// refused outright, with a truthful 400 naming the field rather than the
+// tenancy-hiding 404 a missing or foreign id gets - the caller already
+// proved it owns this exact id by naming a row WalkResponseChain's own
+// owner filter actually resolved, so there is no enumeration risk left to
+// protect by pretending the id is unknown - while one naming an INCOMPLETE
+// response (a token-budget cutoff, real content the client actually
+// received) must still succeed and actually carry that content into the
+// new turn's own rendered messages, not merely avoid erroring.
 func TestResolveHistoryRefusesAFailedPreviousResponseButStillReplaysAnIncompleteOne(t *testing.T) {
 	db := testpg.Open(t)
 	s := newPersistTestServer(db, 10)
@@ -441,16 +443,11 @@ func TestResolveHistoryRefusesAFailedPreviousResponseButStillReplaysAnIncomplete
 	if apiErr == nil {
 		t.Fatal("openTurn(previous_response_id = a FAILED turn) apiErr = nil, want a real error: a client must never be able to build a prompt on a turn it never actually received")
 	}
-	// The same 404 a missing or foreign previous_response_id already
-	// answers with (errorFromStore's own mapping of store.ErrNotFound): a
-	// client asking to continue a turn it never actually received an
-	// answer from must not be able to tell that apart from one that never
-	// existed at all.
-	if apiErr.status != http.StatusNotFound {
-		t.Fatalf("openTurn(previous_response_id = a FAILED turn) status = %d, want %d", apiErr.status, http.StatusNotFound)
+	if apiErr.status != http.StatusBadRequest {
+		t.Fatalf("openTurn(previous_response_id = a FAILED turn) status = %d, want %d", apiErr.status, http.StatusBadRequest)
 	}
-	if apiErr.code != translate.CodeNotFound {
-		t.Fatalf("openTurn(previous_response_id = a FAILED turn) code = %q, want %q", apiErr.code, translate.CodeNotFound)
+	if apiErr.param != "previous_response_id" {
+		t.Fatalf("openTurn(previous_response_id = a FAILED turn) param = %q, want %q", apiErr.param, "previous_response_id")
 	}
 
 	incompleteOutput := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{

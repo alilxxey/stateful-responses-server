@@ -19,6 +19,14 @@ const (
 	PrefixReasoning          = "rs_"
 	PrefixToolCall           = "call_"
 	PrefixConversation       = "conv_"
+	// PrefixItem mints a STORAGE-ROW identity only, never an item's own
+	// semantic id: it exists for internal/api's rowID (persist.go), the one
+	// caller that needs a distinct primary key for a stored item whose own
+	// typed identity is legitimately empty (an unmodelled item type, or an
+	// item_reference a client sent with no id of its own) - see rowID's own
+	// doc comment for why leaving that column empty let two such items in
+	// one batch collide and silently drop the second.
+	PrefixItem = "item_"
 )
 
 // MaxLen is the hard ceiling. A ULID is 26 characters, so every prefix leaves
