@@ -15,12 +15,18 @@ import (
 // nothing would silently truncate a conversation.
 var ErrPrefixIncomplete = errors.New("store: prefix chain has no snapshot within the walk bound")
 
-// blobKindLabel renders a BlobKind as a stable metric label value.
-func blobKindLabel(k BlobKind) string {
+// blobKindMetric resolves a BlobKind to the obs.BlobKind* constant
+// ObserveBlob's label expects, returning obs's own values rather than an
+// independent literal: the metric-side vocabulary lives once, in
+// internal/obs/phases.go, and this is a selector over it, not a second
+// definition of it. Split out of PutPrefixBlob so it is a pure function a
+// test can pin without a live database, the same way the two-line
+// InsertPrefixBlob call above it cannot be.
+func blobKindMetric(k BlobKind) string {
 	if k == BlobSnapshot {
-		return "snapshot"
+		return obs.BlobKindSnapshot
 	}
-	return "delta"
+	return obs.BlobKindDelta
 }
 
 func prefixBlobFromWalkRow(r sqlcgen.WalkPrefixChainRow) PrefixBlob {
@@ -60,7 +66,7 @@ func (p *Postgres) PutPrefixBlob(ctx context.Context, blob PrefixBlob) error {
 	if err := observe("put_prefix_blob", start, err); err != nil {
 		return err
 	}
-	obs.ObserveBlob(blobKindLabel(blob.Kind), int(blob.RawLen), len(blob.Body))
+	obs.ObserveBlob(blobKindMetric(blob.Kind), int(blob.RawLen), len(blob.Body))
 	return nil
 }
 

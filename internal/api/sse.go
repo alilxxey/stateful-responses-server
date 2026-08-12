@@ -223,12 +223,12 @@ func (e *Emitter) flush() error {
 func terminationReason(eventType string) string {
 	switch eventType {
 	case EventResponseCompleted:
-		return "completed"
+		return obs.TerminationCompleted
 	case EventResponseFailed:
-		return "failed"
+		return obs.TerminationFailed
 	case EventResponseIncomplete:
-		return "incomplete"
+		return obs.TerminationIncomplete
 	default:
-		return "unknown"
+		return obs.TerminationUnknown
 	}
 }

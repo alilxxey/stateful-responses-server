@@ -211,7 +211,7 @@ func run() error {
 		// terminated, which is exactly what the alert on non-terminated streams
 		// is looking for.
 		obs.StreamsUnterminatedTotal.Add(float64(abandoned))
-		obs.StreamTerminationsTotal.WithLabelValues("shutdown_deadline").Add(float64(abandoned))
+		obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationShutdownDeadline).Add(float64(abandoned))
 		log.Error("drain deadline expired with streams still open",
 			slog.Int64("abandoned_streams", abandoned),
 		)

@@ -72,6 +72,10 @@ var (
 		Buckets:   streamBuckets,
 	})
 
+	// StreamTerminationsTotal's "reason" values are the Termination* constants
+	// in phases.go, which is this label's one enumerable source: every caller
+	// that increments this counter uses one of them rather than its own
+	// literal, so phases.go's own comment is the complete list, not this one.
 	StreamTerminationsTotal = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Name:      "stream_terminations_total",

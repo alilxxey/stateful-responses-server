@@ -74,7 +74,7 @@ func (g *StreamGate) Drain(ctx context.Context) int64 {
 func (g *StreamGate) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !g.TryAcquire() {
-			obs.StreamTerminationsTotal.WithLabelValues("rejected_over_limit").Inc()
+			obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationRejectedOverLimit).Inc()
 			writeTooManyStreams(w, "1")
 			return
 		}

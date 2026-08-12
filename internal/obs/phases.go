@@ -39,13 +39,46 @@ const (
 	BlobKindDelta    = "delta"
 )
 
-// Termination reasons for StreamTerminationsTotal's "reason" label, for the
-// three ways a stream can end other than delivering its normal terminating
-// event.
+// Termination reasons for StreamTerminationsTotal's "reason" label. This
+// block is the metric's one enumerable source: every caller that increments
+// StreamTerminationsTotal uses one of these instead of its own literal, so
+// reading this comment answers "what are the possible values of reason"
+// without grepping the tree for every WithLabelValues call.
+//
+// TerminationCompleted, TerminationFailed and TerminationIncomplete report
+// how the stream's own terminating SSE event described the outcome
+// (internal/api's Emitter.Emit, keyed off the three EventResponse* event
+// types). TerminationUnknown is that same mapping's defensive default for an
+// event type outside those three; nothing in this tree ever passes one, so
+// it is unreachable today, but it is named here rather than left as a bare
+// literal next to the switch that returns it, so a caller adding a fourth
+// terminating event type finds this block instead of inventing its own
+// value beside it.
+//
+// TerminationRejectedOverLimit is a stream that never started at all:
+// StreamGate.Middleware turned the request away before granting it a slot,
+// because the concurrent-stream limit was already reached.
+//
+// TerminationShutdownDeadline and TerminationTimeout are easy to conflate
+// but name different events: TerminationShutdownDeadline is the process-wide
+// drain deadline expiring at shutdown with streams still open (every such
+// stream gets this one reason, regardless of what it was individually
+// doing); TerminationTimeout is a single request's own deadline expiring
+// mid-stream, on an otherwise unremarkable running process. One is about the
+// process ending; the other is about one request taking too long.
+//
+// TerminationClientDisconnect, TerminationUpstreamError and
+// TerminationTimeout are not yet called by anything in this tree.
 const (
-	TerminationClientDisconnect = "client_disconnect"
-	TerminationUpstreamError    = "upstream_error"
-	TerminationTimeout          = "timeout"
+	TerminationCompleted         = "completed"
+	TerminationFailed            = "failed"
+	TerminationIncomplete        = "incomplete"
+	TerminationUnknown           = "unknown"
+	TerminationRejectedOverLimit = "rejected_over_limit"
+	TerminationShutdownDeadline  = "shutdown_deadline"
+	TerminationClientDisconnect  = "client_disconnect"
+	TerminationUpstreamError     = "upstream_error"
+	TerminationTimeout           = "timeout"
 )
 
 // ObserveOverhead records d as time spent in phase, split by whether the

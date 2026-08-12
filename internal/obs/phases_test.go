@@ -54,9 +54,19 @@ func TestPhaseConstantsEqualLiterals(t *testing.T) {
 }
 
 // TestTerminationConstantsEqualLiterals is the termination-reason
-// counterpart of TestPhaseConstantsEqualLiterals.
+// counterpart of TestPhaseConstantsEqualLiterals, over the full nine-value
+// vocabulary this package is now the one place to read: the six already
+// wired to a real caller (internal/api's Emitter and StreamGate,
+// cmd/server's shutdown drain) and the three still-unused ones the brief
+// asked for as scaffolding.
 func TestTerminationConstantsEqualLiterals(t *testing.T) {
 	cases := []struct{ got, want string }{
+		{obs.TerminationCompleted, "completed"},
+		{obs.TerminationFailed, "failed"},
+		{obs.TerminationIncomplete, "incomplete"},
+		{obs.TerminationUnknown, "unknown"},
+		{obs.TerminationRejectedOverLimit, "rejected_over_limit"},
+		{obs.TerminationShutdownDeadline, "shutdown_deadline"},
 		{obs.TerminationClientDisconnect, "client_disconnect"},
 		{obs.TerminationUpstreamError, "upstream_error"},
 		{obs.TerminationTimeout, "timeout"},
@@ -69,11 +79,20 @@ func TestTerminationConstantsEqualLiterals(t *testing.T) {
 }
 
 // TestTerminationConstantsAreDistinctStreamTerminationReasons proves the
-// three constants are not just correct strings in isolation but each
-// selects its own, separate series on the real StreamTerminationsTotal
-// counter a handler will eventually increment through them.
+// nine constants are not just correct strings in isolation but each selects
+// its own, separate series on the real StreamTerminationsTotal counter.
 func TestTerminationConstantsAreDistinctStreamTerminationReasons(t *testing.T) {
-	reasons := []string{obs.TerminationClientDisconnect, obs.TerminationUpstreamError, obs.TerminationTimeout}
+	reasons := []string{
+		obs.TerminationCompleted,
+		obs.TerminationFailed,
+		obs.TerminationIncomplete,
+		obs.TerminationUnknown,
+		obs.TerminationRejectedOverLimit,
+		obs.TerminationShutdownDeadline,
+		obs.TerminationClientDisconnect,
+		obs.TerminationUpstreamError,
+		obs.TerminationTimeout,
+	}
 	before := make([]float64, len(reasons))
 	for i, r := range reasons {
 		before[i] = obstest.CounterValue(t, "stream_terminations_total", map[string]string{"reason": r})
