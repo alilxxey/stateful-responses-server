@@ -13,6 +13,7 @@ insert into responses (
     model,
     status,
     background,
+    instructions,
     metadata,
     tools_raw,
     request_raw,
@@ -26,6 +27,7 @@ select
     @model,
     @status,
     @background,
+    sqlc.narg('instructions')::text,
     @metadata,
     sqlc.narg('tools_raw')::bytea,
     sqlc.narg('request_raw')::bytea,
@@ -109,6 +111,7 @@ with recursive chain as (
         head.previous_response_id,
         head.model,
         head.status,
+        head.instructions,
         head.created_at,
         1::int as depth,
         array[head.id]::text[] as visited
@@ -128,6 +131,7 @@ with recursive chain as (
         parent.previous_response_id,
         parent.model,
         parent.status,
+        parent.instructions,
         parent.created_at,
         child.depth + 1,
         child.visited || parent.id
@@ -150,6 +154,7 @@ select
     previous_response_id,
     model,
     status,
+    instructions,
     created_at,
     depth
 from chain

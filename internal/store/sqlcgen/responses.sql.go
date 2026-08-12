@@ -97,7 +97,7 @@ func (q *Queries) FailStaleResponses(ctx context.Context, arg FailStaleResponses
 }
 
 const getResponse = `-- name: GetResponse :one
-select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at
+select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at, instructions
 from responses
 where id = $1
   and owner_id = $2
@@ -129,6 +129,7 @@ func (q *Queries) GetResponse(ctx context.Context, arg GetResponseParams) (Respo
 		&i.RequestRaw,
 		&i.CreatedAt,
 		&i.CompletedAt,
+		&i.Instructions,
 	)
 	return i, err
 }
@@ -142,6 +143,7 @@ insert into responses (
     model,
     status,
     background,
+    instructions,
     metadata,
     tools_raw,
     request_raw,
@@ -155,10 +157,11 @@ select
     $5,
     $6,
     $7,
-    $8,
-    $9::bytea,
+    $8::text,
+    $9,
     $10::bytea,
-    coalesce($11::timestamptz, now())
+    $11::bytea,
+    coalesce($12::timestamptz, now())
 where $3::text is null
    or exists (
        select 1
@@ -166,7 +169,7 @@ where $3::text is null
        where c.id = $3::text
          and c.owner_id = $2
    )
-returning id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at
+returning id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at, instructions
 `
 
 type InsertResponseParams struct {
@@ -177,6 +180,7 @@ type InsertResponseParams struct {
 	Model              string
 	Status             string
 	Background         bool
+	Instructions       *string
 	Metadata           json.RawMessage
 	ToolsRaw           []byte
 	RequestRaw         []byte
@@ -198,6 +202,7 @@ func (q *Queries) InsertResponse(ctx context.Context, arg InsertResponseParams) 
 		arg.Model,
 		arg.Status,
 		arg.Background,
+		arg.Instructions,
 		arg.Metadata,
 		arg.ToolsRaw,
 		arg.RequestRaw,
@@ -220,6 +225,7 @@ func (q *Queries) InsertResponse(ctx context.Context, arg InsertResponseParams) 
 		&i.RequestRaw,
 		&i.CreatedAt,
 		&i.CompletedAt,
+		&i.Instructions,
 	)
 	return i, err
 }
@@ -288,11 +294,12 @@ with recursive chain as (
         head.previous_response_id,
         head.model,
         head.status,
+        head.instructions,
         head.created_at,
         1::int as depth,
         array[head.id]::text[] as visited
     from (
-        select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at
+        select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at, instructions
         from responses r
         where r.id = $1
           and r.owner_id = $2
@@ -307,12 +314,13 @@ with recursive chain as (
         parent.previous_response_id,
         parent.model,
         parent.status,
+        parent.instructions,
         parent.created_at,
         child.depth + 1,
         child.visited || parent.id
     from chain child
     join lateral (
-        select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at
+        select id, owner_id, conversation_id, previous_response_id, model, status, background, usage, error, incomplete_details, metadata, tools_raw, request_raw, created_at, completed_at, instructions
         from responses r2
         where r2.id = child.previous_response_id
           and r2.owner_id = $2
@@ -329,6 +337,7 @@ select
     previous_response_id,
     model,
     status,
+    instructions,
     created_at,
     depth
 from chain
@@ -348,6 +357,7 @@ type WalkResponseChainRow struct {
 	PreviousResponseID *string
 	Model              string
 	Status             string
+	Instructions       *string
 	CreatedAt          time.Time
 	Depth              int32
 }
@@ -381,6 +391,7 @@ func (q *Queries) WalkResponseChain(ctx context.Context, arg WalkResponseChainPa
 			&i.PreviousResponseID,
 			&i.Model,
 			&i.Status,
+			&i.Instructions,
 			&i.CreatedAt,
 			&i.Depth,
 		); err != nil {

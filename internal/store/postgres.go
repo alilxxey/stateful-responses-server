@@ -173,6 +173,7 @@ func responseFromRow(r sqlcgen.Response) Response {
 		Model:              r.Model,
 		Status:             Status(r.Status),
 		Background:         r.Background,
+		Instructions:       r.Instructions,
 		Usage:              r.Usage,
 		Error:              r.Error,
 		IncompleteDetails:  r.IncompleteDetails,
@@ -201,6 +202,7 @@ func insertResponseParams(in NewResponse) sqlcgen.InsertResponseParams {
 		Model:              in.Model,
 		Status:             string(in.Status),
 		Background:         in.Background,
+		Instructions:       in.Instructions,
 		Metadata:           defaultObject(in.Metadata),
 		ToolsRaw:           in.ToolsRaw,
 		RequestRaw:         in.RequestRaw,
@@ -322,6 +324,7 @@ func chainEntriesFromRows(rows []sqlcgen.WalkResponseChainRow, maxDepth int) []C
 			PreviousResponseID: r.PreviousResponseID,
 			Model:              r.Model,
 			Status:             Status(r.Status),
+			Instructions:       r.Instructions,
 			CreatedAt:          r.CreatedAt,
 			Depth:              int(r.Depth),
 		})

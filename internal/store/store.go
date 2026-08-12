@@ -111,14 +111,23 @@ type Response struct {
 	Model              string
 	Status             Status
 	Background         bool
-	Usage              json.RawMessage
-	Error              json.RawMessage
-	IncompleteDetails  json.RawMessage
-	Metadata           json.RawMessage
-	ToolsRaw           []byte
-	RequestRaw         []byte
-	CreatedAt          time.Time
-	CompletedAt        *time.Time
+	// Instructions is the system prompt this turn's own request set, nil
+	// when the caller never set one. It is a column, not audit material
+	// recovered from RequestRaw: a from-items history rebuild has no other
+	// way to learn the leading message a conversation's own root turn
+	// rendered once and never stored again (see AppendMessages' own rule
+	// that Instructions renders on the very first turn only), and this
+	// service's own rule against re-parsing a raw request body for meaning
+	// rules out recovering it any other way.
+	Instructions      *string
+	Usage             json.RawMessage
+	Error             json.RawMessage
+	IncompleteDetails json.RawMessage
+	Metadata          json.RawMessage
+	ToolsRaw          []byte
+	RequestRaw        []byte
+	CreatedAt         time.Time
+	CompletedAt       *time.Time
 }
 
 // NewResponse carries the fields set when a turn is first recorded. The row is
@@ -135,6 +144,7 @@ type NewResponse struct {
 	Model              string
 	Status             Status
 	Background         bool
+	Instructions       *string
 	Metadata           json.RawMessage
 	ToolsRaw           []byte
 	RequestRaw         []byte
@@ -161,8 +171,13 @@ type ChainEntry struct {
 	PreviousResponseID *string
 	Model              string
 	Status             Status
-	CreatedAt          time.Time
-	Depth              int
+	// Instructions mirrors Response.Instructions, carried on every hop so a
+	// caller that only ever walks the chain (never issuing a separate
+	// GetResponse per hop) can still read the root's own system prompt
+	// once it reaches it, rather than needing a second round trip.
+	Instructions *string
+	CreatedAt    time.Time
+	Depth        int
 }
 
 // StaleResponse identifies a turn abandoned by a pod that died mid-stream.

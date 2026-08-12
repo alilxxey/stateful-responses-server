@@ -29,7 +29,7 @@ with claimed as (
     returning response_id, state, locked_by, locked_at, attempts, run_after, created_at
 ),
 resolved as (
-    select r.id, r.owner_id, r.conversation_id, r.previous_response_id, r.model, r.status, r.background, r.usage, r.error, r.incomplete_details, r.metadata, r.tools_raw, r.request_raw, r.created_at, r.completed_at
+    select r.id, r.owner_id, r.conversation_id, r.previous_response_id, r.model, r.status, r.background, r.usage, r.error, r.incomplete_details, r.metadata, r.tools_raw, r.request_raw, r.created_at, r.completed_at, r.instructions
     from responses r
     join claimed on claimed.response_id = r.id
     order by r.created_at desc

@@ -56,4 +56,5 @@ type Response struct {
 	RequestRaw         []byte
 	CreatedAt          time.Time
 	CompletedAt        *time.Time
+	Instructions       *string
 }
