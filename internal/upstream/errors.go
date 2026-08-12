@@ -253,6 +253,19 @@ func detailError(status int, body []byte) error {
 // ErrIncompleteBody) needs its own named reason, or IsRetryable — the same
 // predicate any future caller of this package consults — would answer
 // retryable for the one failure that must never be retried.
+//
+// The two context cases are checked before ErrIncompleteBody on purpose,
+// not only for ErrTruncated's sake: a caller can legitimately produce an
+// error that wraps both — an incomplete body read that failed because its
+// context was canceled or timed out mid-read is exactly that shape. When
+// both are present, reporting canceled/timeout is the more accurate and
+// less alarming read: it names why the read actually stopped (an ordinary
+// client disconnect or a deadline, not the upstream) instead of the
+// generic "body incomplete" bucket, whose own doc comment describes a
+// billing risk that does not apply to a caller that simply walked away.
+// Both orders leave IsRetryable's answer unchanged — canceled, timeout and
+// incomplete_body are all non-retryable — so this ordering is purely about
+// which label a reader sees, not about correctness of the retry decision.
 func ClassifyTransport(err error) *Error {
 	if err == nil {
 		return nil
@@ -262,12 +275,12 @@ func ClassifyTransport(err error) *Error {
 	switch {
 	case errors.Is(err, ErrTruncated):
 		reason = reasonTruncated
-	case errors.Is(err, ErrIncompleteBody):
-		reason = reasonIncompleteBody
 	case errors.Is(err, context.Canceled):
 		reason = reasonCanceled
 	case errors.Is(err, context.DeadlineExceeded):
 		reason = reasonTimeout
+	case errors.Is(err, ErrIncompleteBody):
+		reason = reasonIncompleteBody
 	}
 
 	return &Error{

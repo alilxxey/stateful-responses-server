@@ -40,11 +40,11 @@ func TestNewUpstreamOptionsWiresErrorCallbackToMetric(t *testing.T) {
 // histogramSampleCount reads a single histogram child's own cumulative
 // observation count directly off its wire representation. CollectAndCount
 // (used for the counter test above) counts distinct exposed time series,
-// not observations within one already-created series — it would report
-// the same value before and after a second observation lands on a label
-// combination that already exists, which is exactly the steady-state case
-// this test needs to detect. Read via -count=2 during development: that
-// exact false-negative reproduced against a first CollectAndCount attempt.
+// not observations within one already-created series, so it cannot tell
+// a second observation on a label combination that already exists from no
+// observation at all — exactly the steady-state case a repeated call to
+// OnLatency with the same streaming value produces, and exactly the case
+// this test needs to detect.
 func histogramSampleCount(t *testing.T, o prometheus.Observer) uint64 {
 	t.Helper()
 	metric, ok := o.(prometheus.Metric)

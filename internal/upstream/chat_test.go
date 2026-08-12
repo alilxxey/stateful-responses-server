@@ -441,13 +441,11 @@ func TestCompleteNonStandard2xxIsStillSuccess(t *testing.T) {
 // path, rather than during the HTTP round trip itself. Timeout is set
 // short enough that it cannot survive sleepBackoff's real (unstubbed)
 // 100ms wait after a fast 429, so the second attempt must never start.
-// Both hits (a real network round trip) and reasons (every classified
-// attempt, including one that fails fast on an already-dead context
-// without ever reaching the server) are asserted: a mutation that ignores
-// sleepBackoff's own returned error still shows hits==1, because the
-// spurious extra loop iteration's Do() call fails on the already-expired
-// context before it would dial out, so only the reasons count actually
-// catches it.
+// Both hits (a real network round trip) and reasons are asserted: hits
+// alone would stay 1 even if the sleepBackoff-cancellation exit forgot to
+// meter itself, since that exit never dials — only the second reasons
+// entry proves the cancellation cause itself gets counted, not only the
+// 429 that preceded it.
 func TestCompleteBackoffCancelledDuringHTTPStatusRetry(t *testing.T) {
 	var hits atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -474,8 +472,9 @@ func TestCompleteBackoffCancelledDuringHTTPStatusRetry(t *testing.T) {
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("server received %d requests, want exactly 1: the deadline must expire during the backoff wait before a second attempt starts", got)
 	}
-	if !slices.Equal(reasons, []string{"429"}) {
-		t.Fatalf("OnUpstreamError reasons = %v, want exactly one \"429\": a second, ctx-already-dead attempt would add a \"timeout\" entry without ever reaching the server", reasons)
+	wantReasons := []string{"429", "timeout"}
+	if !slices.Equal(reasons, wantReasons) {
+		t.Fatalf("OnUpstreamError reasons = %v, want %v: the 429 that triggered the wait, then the deadline that cut it short — both are failed attempts worth counting", reasons, wantReasons)
 	}
 }
 
@@ -508,8 +507,9 @@ func TestCompleteBackoffCancelledDuringTransportRetry(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("errors.Is(err, context.DeadlineExceeded) = false, err = %v", err)
 	}
-	if !slices.Equal(reasons, []string{"connection"}) {
-		t.Fatalf("OnUpstreamError reasons = %v, want exactly one \"connection\": the deadline must expire during the backoff wait before a second dial is attempted", reasons)
+	wantReasons := []string{"connection", "timeout"}
+	if !slices.Equal(reasons, wantReasons) {
+		t.Fatalf("OnUpstreamError reasons = %v, want %v: the dial failure that triggered the wait, then the deadline that cut it short — both are failed attempts worth counting", reasons, wantReasons)
 	}
 }
 
@@ -550,15 +550,17 @@ func newTruncatingServer(t *testing.T) *httptest.Server {
 // broke, so resending it risks paying for the same completion twice. There
 // is no server-side hit counter here — the oracle is OnUpstreamError's
 // recorded reasons plus the empty backoff schedule, both of which a second
-// attempt would necessarily grow. Removing chat.go's unconditional early
-// return for this case (falling through to the normal attempt/IsRetryable
-// check instead) makes the reasons assertion fail with four entries
-// instead of one, because that fallback is real: ErrIncompleteBody is
-// classified onto reasonIncompleteBody, which errors.go itself lists as
-// non-retryable, but Complete's own return does not depend on that answer
-// (see Complete's own doc comment on why it carries a second, independent
-// guard here). OnUnknownTransportError must never fire for this sentinel:
-// it is a condition this package names and classifies explicitly, not an
+// attempt would necessarily grow.
+//
+// chat.go's unconditional early return on this path is redundant defense
+// in depth, not a second independently falsifiable guard: ErrIncompleteBody
+// is now classified onto reasonIncompleteBody, which errors.go itself
+// lists as non-retryable, so removing the early return (falling through to
+// the normal attempt/IsRetryable check) leaves this test green — IsRetryable
+// alone already returns immediately on attempt 0. That is the point of
+// carrying both: either one failing on its own still leaves the other
+// standing. OnUnknownTransportError must never fire for this sentinel: it
+// is a condition this package names and classifies explicitly, not an
 // unrecognised one.
 func TestCompleteIncompleteBodyIsNeverRetried(t *testing.T) {
 	server := newTruncatingServer(t)
@@ -601,6 +603,84 @@ func TestCompleteIncompleteBodyIsNeverRetried(t *testing.T) {
 	}
 }
 
+// newStallingBodyServer sends valid headers and a few real body bytes,
+// well under its declared Content-Length, then blocks without writing more
+// or closing the connection until the test tears the server down. Unlike
+// newTruncatingServer (the peer closes, which is a permanent, retry-unsafe
+// signal), this leaves the client's OWN context, not the peer's behaviour,
+// as the reason the read eventually stops — the shape a client that gave
+// up or a request that hit its deadline actually produces.
+func newStallingBodyServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	stall := make(chan struct{})
+	t.Cleanup(func() { close(stall) })
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("ResponseWriter does not support hijacking")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n")
+		buf.WriteString(`{"id":"stalled"`)
+		buf.Flush()
+		<-stall
+	}))
+}
+
+// TestCompleteContextDeadlineDuringBodyReadReportsCancellationNotIncompleteBody
+// is the end-to-end proof that a body read broken by the call's own
+// expiring context must report as the context cause, not as
+// incomplete_body, even though the read failure and the sentinel are still
+// both genuinely present. The stalling server guarantees headers and a
+// partial body arrive well inside the deadline (so Do succeeds and
+// io.ReadAll is what actually blocks), then never sends the rest, so the
+// deadline expires while resp.Body.Read is in progress rather than while
+// waiting for a response at all — the one path that only a broken body
+// read, not an ordinary request timeout, can reach.
+func TestCompleteContextDeadlineDuringBodyReadReportsCancellationNotIncompleteBody(t *testing.T) {
+	server := newStallingBodyServer(t)
+	defer server.Close()
+
+	var reasons []string
+	var unknownErrs []error
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.Timeout = 30 * time.Millisecond
+		o.MaxRetries = 3
+		o.OnUpstreamError = func(reason string) { reasons = append(reasons, reason) }
+		o.OnUnknownTransportError = func(err error) { unknownErrs = append(unknownErrs, err) }
+	})
+
+	_, err := c.Complete(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err == nil {
+		t.Fatal("Complete: got nil error, want the deadline expiring mid-body-read")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(err, context.DeadlineExceeded) = false, err = %v: the context cause must survive the wrap into the error chain", err)
+	}
+	if !errors.Is(err, ErrIncompleteBody) {
+		t.Fatalf("errors.Is(err, ErrIncompleteBody) = false, err = %v: the sentinel must still identify WHAT happened (the body never finished) even though a different reason wins the label", err)
+	}
+	var cerr *Error
+	if !errors.As(err, &cerr) {
+		t.Fatalf("error = %v (%T), want *Error", err, err)
+	}
+	if cerr.Reason() != "timeout" {
+		t.Errorf("Reason() = %q, want %q: a context deadline expiring mid-read is an ordinary timeout, not the \"may already be billed\" bucket", cerr.Reason(), "timeout")
+	}
+	if !slices.Equal(reasons, []string{"timeout"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want [\"timeout\"] fired exactly once", reasons)
+	}
+	if len(unknownErrs) != 0 {
+		t.Fatalf("OnUnknownTransportError fired %d times, want 0: context.DeadlineExceeded is a named transport class", len(unknownErrs))
+	}
+}
+
 // TestCompleteTransportErrorIsRetriedThenExhausted dials a closed local
 // port that stays closed for the whole test, so every attempt fails the
 // same way: a real dial failure, retried through the Do()-error branch's
@@ -640,28 +720,27 @@ func TestCompleteTransportErrorIsRetriedThenExhausted(t *testing.T) {
 	}
 }
 
-// TestCompleteMalformedEndpointFailsWithoutRetry configures a BaseURL that
-// makes newRequest's own http.NewRequestWithContext call fail (a control
-// character makes url.Parse reject it) — a local, static misconfiguration
-// that would fail identically on every attempt, so Complete must return
-// immediately rather than spending its retry budget on it. This exit is a
-// deliberate, documented exception to the rest of Complete's contract
-// (see Complete's own doc comment): the error is left exactly as
-// newRequest returned it, not classified into *Error and not reported
-// through OnUpstreamError, because it never touched the network — there is
-// no HTTP status and no transport failure for this package's
-// classification vocabulary to describe, and inventing one would claim
-// knowledge this package does not have about a failure that is really a
-// local configuration bug. That is a chosen trade-off, not an oversight:
-// pinned here by asserting NOT a *Error and NOT a recorded reason, not
-// merely that some error came back.
+// TestCompleteMalformedEndpointFailsWithoutRetry exercises Complete's
+// defensive fallback for newRequest failing to build the *http.Request at
+// all, bypassing New's own validation (TestNewRejectsMalformedBaseURL, in
+// client_test.go, is what a caller going through the public constructor
+// actually hits) by constructing a *Client directly — legal from a test in
+// the same package, and the only way left to reach this branch, since New
+// now rejects this exact shape before a Client ever exists. What remains
+// worth pinning is that if this branch is ever reached despite that
+// validation, it still behaves as documented: no retry, no classification,
+// no metering, not merely that some error comes back.
 func TestCompleteMalformedEndpointFailsWithoutRetry(t *testing.T) {
 	durations := stubBackoff(t)
 	var reasons []string
-	c := newTestClient(t, "http://example.invalid/v1\x00bad", func(o *Options) {
-		o.MaxRetries = 3
-		o.OnUpstreamError = func(reason string) { reasons = append(reasons, reason) }
-	})
+	c := &Client{
+		httpClient: http.DefaultClient,
+		opts: Options{
+			MaxRetries:      3,
+			OnUpstreamError: func(reason string) { reasons = append(reasons, reason) },
+		},
+		endpoint: "http://example.invalid/v1\x00bad",
+	}
 
 	_, err := c.Complete(context.Background(), ChatOptions{Body: []byte(`{}`)})
 	if err == nil {

@@ -136,16 +136,22 @@ func countUpstreamError(opts Options, cerr *Error) {
 // waiting sleepBackoff's schedule between attempts, with one deliberate
 // exception: a response whose body could not be read to completion (see
 // ErrIncompleteBody) is never retried, because unlike every other failure
-// here the request was already delivered.
+// here the request was already delivered. A call ended by sleepBackoff's
+// own cancellation error (the caller's context ending mid-wait) is
+// classified and reported through OnUpstreamError the same as any other
+// failed attempt, not silently dropped — a call killed during backoff
+// still has a cause worth counting.
 //
 // One exit is neither classified into *Error nor reported through
 // OnUpstreamError: newRequest failing to construct the *http.Request at
 // all. That failure is local — a malformed configured endpoint — and never
 // touches the network, so it carries no HTTP status and no transport
-// failure for this package's classification vocabulary to describe; it is
-// also identical on every attempt (the endpoint does not change between
-// retries), so looping on it would only waste the retry budget, which the
-// immediate return already avoids without needing IsRetryable's answer.
+// failure for this package's classification vocabulary to describe. New
+// already rejects a malformed endpoint at construction, using the same
+// http.NewRequestWithContext call this makes, so this branch should be
+// unreachable through a Client New actually returned; it stays only as a
+// defense against whatever New's own check does not anticipate, not as a
+// path any test can drive through the public constructor.
 func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error) {
 	start := time.Now()
 	defer func() {
@@ -173,7 +179,9 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error)
 				return nil, cerr
 			}
 			if serr := sleepBackoff(callCtx, attempt); serr != nil {
-				return nil, ClassifyTransport(serr)
+				scerr := ClassifyTransport(serr)
+				countUpstreamError(c.opts, scerr)
+				return nil, scerr
 			}
 			continue
 		}
@@ -181,7 +189,13 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error)
 		body, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if readErr != nil {
-			cerr := ClassifyTransport(fmt.Errorf("%w: %v", ErrIncompleteBody, readErr))
+			// Both %w: readErr's own cause (a canceled or expired
+			// context, most often) must stay reachable in the error
+			// chain, or ClassifyTransport's context checks — and any
+			// errors.Is a caller runs against this error later — have
+			// nothing to see. A %v here would format readErr into the
+			// message and then discard it from the chain entirely.
+			cerr := ClassifyTransport(fmt.Errorf("%w: %w", ErrIncompleteBody, readErr))
 			countUpstreamError(c.opts, cerr)
 			// Terminal by construction here too, not only by
 			// classification: ClassifyTransport now names
@@ -204,7 +218,9 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error)
 			return nil, cerr
 		}
 		if serr := sleepBackoff(callCtx, attempt); serr != nil {
-			return nil, ClassifyTransport(serr)
+			scerr := ClassifyTransport(serr)
+			countUpstreamError(c.opts, scerr)
+			return nil, scerr
 		}
 	}
 }

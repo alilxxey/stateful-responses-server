@@ -11,7 +11,9 @@
 package upstream
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -99,6 +101,19 @@ func New(opts Options) (*Client, error) {
 		opts.ConnectTimeout = 5 * time.Second
 	}
 
+	endpoint := strings.TrimRight(opts.BaseURL, "/") + "/chat/completions"
+	// The same construction newRequest makes on every call, run once here
+	// instead of discovering it is broken on the first real request: a
+	// malformed BaseURL is a constant, deployment-wide misconfiguration,
+	// not a transient failure, so every single request would fail the
+	// identical way forever, silently, with nothing to alert on (this
+	// package's own counters only fire from a call that was attempted at
+	// all). A startup failure is impossible to miss; a per-request one
+	// that never varies is easy to.
+	if _, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, nil); err != nil {
+		return nil, fmt.Errorf("upstream: invalid endpoint: %w", err)
+	}
+
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -118,7 +133,7 @@ func New(opts Options) (*Client, error) {
 		// per-request context carries the deadline instead.
 		httpClient: &http.Client{Transport: transport},
 		opts:       opts,
-		endpoint:   strings.TrimRight(opts.BaseURL, "/") + "/chat/completions",
+		endpoint:   endpoint,
 	}, nil
 }
 

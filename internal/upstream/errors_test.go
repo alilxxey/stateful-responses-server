@@ -237,6 +237,48 @@ func TestClassifyTransportNil(t *testing.T) {
 	}
 }
 
+// TestClassifyTransportContextCauseOutranksIncompleteBody pins the one
+// ordering question ClassifyTransport's switch has to get right: an error
+// that wraps BOTH ErrIncompleteBody and a context cause — the shape a
+// canceled or timed-out non-streaming body read actually produces — must
+// report the context reason, not incomplete_body. Both directions are
+// checked so a swap back to context-after-sentinel fails this test
+// regardless of which context case a real cancellation happens to produce.
+// errors.Is(got, ErrIncompleteBody) is asserted true throughout: the
+// sentinel still correctly identifies WHAT happened (the body is
+// incomplete) even when Reason() reports the more specific WHY.
+func TestClassifyTransportContextCauseOutranksIncompleteBody(t *testing.T) {
+	cases := []struct {
+		name       string
+		cause      error
+		wantReason string
+	}{
+		{"canceled_outranks_incomplete_body", context.Canceled, "canceled"},
+		{"deadline_exceeded_outranks_incomplete_body", context.DeadlineExceeded, "timeout"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := fmt.Errorf("%w: %w", ErrIncompleteBody, c.cause)
+
+			got := ClassifyTransport(err)
+
+			if got.Reason() != c.wantReason {
+				t.Fatalf("Reason() = %q, want %q: the context cause must outrank ErrIncompleteBody in ClassifyTransport's switch", got.Reason(), c.wantReason)
+			}
+			if !errors.Is(got, ErrIncompleteBody) {
+				t.Fatalf("errors.Is(got, ErrIncompleteBody) = false, want true: the sentinel must still be reachable through Unwrap even when a different reason wins the label")
+			}
+			if !errors.Is(got, c.cause) {
+				t.Fatalf("errors.Is(got, %v) = false, want true: the context cause must survive the wrap into the error chain", c.cause)
+			}
+			if IsRetryable(got) {
+				t.Fatalf("IsRetryable() = true, want false: both orderings are non-retryable, this test only pins which label wins")
+			}
+		})
+	}
+}
+
 // TestIsRetryable exercises IsRetryable's own dispatch: raw errors that
 // were never run through Classify or ClassifyTransport first (the common
 // case for a caller that just got an error back from an HTTP round trip),
