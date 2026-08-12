@@ -401,6 +401,53 @@ const (
 	wantEventFunctionCallArgumentsDone  = "response.function_call_arguments.done"
 )
 
+// LITERAL-VS-SYMBOL AUDIT: independent literals, NOT references to
+// types_items.go's own ItemStatusCompleted/ItemStatusIncomplete constants.
+// This is the one pair fix round 1 found missing from this section: a
+// symbol-referencing version of TestGoldenLengthTruncated's status check
+// was measured directly — setting ItemStatusIncomplete = "truncated" fails
+// only assertGolden, and a single -update run then turns the whole module
+// green while the wire reports "status":"truncated" on a cap-truncated
+// turn. ItemStatusCompleted, ItemStatusInProgress and reasoning's own
+// "summary":[] shape are already pinned elsewhere by accumulator_test.go's
+// own independent JSON literals; "incomplete" had no such guard anywhere in
+// the module until this fixture started depending on it.
+const (
+	wantItemStatusCompleted  = "completed"
+	wantItemStatusIncomplete = "incomplete"
+)
+
+// LITERAL-VS-SYMBOL AUDIT: independent literals, NOT references to
+// types_response.go's own FinishStop/FinishToolCalls/FinishLength
+// constants. FinishReason() itself never reads any of these three: Ingest
+// copies the upstream chunk's own finish_reason string verbatim, so a
+// symbol-referencing comparison here would in fact still catch a mutation
+// to any one of them (the fixture's own JSON literal, unaffected by the
+// mutation, would disagree with the newly-mutated constant). It is typed as
+// a literal anyway rather than relying on that safety argument surviving
+// unchanged forever — the same discipline this section applies uniformly
+// rather than case by case.
+const (
+	wantFinishStop      = "stop"
+	wantFinishToolCalls = "tool_calls"
+	wantFinishLength    = "length"
+)
+
+// LITERAL-VS-SYMBOL AUDIT: independent literals, NOT references to
+// types_response.go's own StatusIncomplete/IncompleteReasonMaxOutputTokens
+// constants, which are exactly the two values StatusFromFinishReason
+// returns. Measured directly: with the symbol-referencing version,
+// mutating IncompleteReasonMaxOutputTokens to "max_tokens" left this
+// file's own golden suite green with no -update needed at all —
+// StatusFromFinishReason produces no wire event of its own, so there is no
+// byte-level backstop the way wantItemStatusIncomplete above at least has
+// one; only a pre-existing, unrelated sibling test
+// (TestIncompleteDetailsCarriesMaxOutputTokensReason) happened to catch it.
+const (
+	wantStatusIncomplete                = "incomplete"
+	wantIncompleteReasonMaxOutputTokens = "max_output_tokens"
+)
+
 // assertStrictNesting checks events' own TYPE sequence against want exactly:
 // item opens, its part opens, zero or more deltas (and, for a text/summary
 // stream, its own close event) attach, the part closes, the item closes —
@@ -694,20 +741,28 @@ func TestGoldenTextReasoning(t *testing.T) {
 		wantEventOutputItemDone,
 	})
 
-	if got := acc.FinishReason(); got != FinishStop {
-		t.Errorf("FinishReason() = %q, want %q", got, FinishStop)
+	if got := acc.FinishReason(); got != wantFinishStop {
+		t.Errorf("FinishReason() = %q, want %q", got, wantFinishStop)
 	}
 
 	// 117 is the brief's own verbatim value, typed here independently of
 	// the fixture's own usage chunk rather than re-derived from it, so a
 	// mutation to the fixture's usage line and a mutation to whatever reads
-	// it cannot silently agree with each other.
+	// it cannot silently agree with each other. TotalTokens is deliberately
+	// NOT prompt+completion (58+149=207, not 205): every other usage-bearing
+	// fixture in this module happened to satisfy total==sum, which made
+	// UsageFromChat's pass-through of the upstream's own total indistinguishable
+	// from a computed fallback — measured directly, replacing the pass-through
+	// with the computed sum left the whole module green. An upstream that
+	// reports a total which is not the sum is the real case this field's
+	// pass-through contract exists for: this Accumulator must report exactly
+	// what the upstream said, not recompute it.
 	wantUsage := Usage{
 		InputTokens:         58,
 		InputTokensDetails:  InputTokensDetails{CachedTokens: 12},
 		OutputTokens:        149,
 		OutputTokensDetails: OutputTokensDetails{ReasoningTokens: 117},
-		TotalTokens:         207,
+		TotalTokens:         205,
 	}
 	if got := acc.Usage(); got == nil || *got != wantUsage {
 		t.Errorf("Usage() = %+v, want %+v", got, wantUsage)
@@ -724,8 +779,8 @@ func TestGoldenTextReasoning(t *testing.T) {
 	if got := items[0].Reasoning.Summary[0].Text; got != wantReasoning {
 		t.Errorf("reasoning item summary text = %q, want %q (must mirror Content, per THE TWO REASONING FAMILIES)", got, wantReasoning)
 	}
-	if items[0].Reasoning.Status != ItemStatusCompleted {
-		t.Errorf("reasoning item status = %q, want %q", items[0].Reasoning.Status, ItemStatusCompleted)
+	if items[0].Reasoning.Status != wantItemStatusCompleted {
+		t.Errorf("reasoning item status = %q, want %q", items[0].Reasoning.Status, wantItemStatusCompleted)
 	}
 	if got := items[1].Message.Content[0].Text; got != "The invariant holds." {
 		t.Errorf("message item text = %q, want %q", got, "The invariant holds.")
@@ -763,13 +818,21 @@ func TestGoldenToolSingle(t *testing.T) {
 		wantEventOutputItemDone,
 	})
 
-	if got := acc.FinishReason(); got != FinishToolCalls {
-		t.Errorf("FinishReason() = %q, want %q", got, FinishToolCalls)
+	if got := acc.FinishReason(); got != wantFinishToolCalls {
+		t.Errorf("FinishReason() = %q, want %q", got, wantFinishToolCalls)
 	}
 	if got := acc.Usage(); got != nil {
 		t.Errorf("Usage() = %+v, want nil: this fixture sends no usage chunk", got)
 	}
 
+	// LITERAL-VS-SYMBOL AUDIT: safe, but for a different reason than the
+	// want* blocks above — this is an ABSENCE check, not an equality check.
+	// Referencing EventContentPartAdded/EventContentPartDone directly here
+	// is strictly STRONGER than a literal would be: whatever string either
+	// constant is mutated to, this loop still flags a function_call item
+	// gaining a content-part event under that new name, whereas a literal
+	// frozen at today's spelling would go blind to a renamed constant still
+	// emitting the same (renamed) event kind.
 	for i, e := range events {
 		if e.Type == EventContentPartAdded || e.Type == EventContentPartDone {
 			t.Errorf("event %d: unexpected %q on a function_call item (no content-part layer)", i, e.Type)
@@ -790,9 +853,9 @@ func TestGoldenToolSingle(t *testing.T) {
 		t.Fatalf("Items() = %+v, want exactly one function_call item", items)
 	}
 	fc := items[0].FunctionCall
-	if fc.CallID != "call_9f3e1c" || fc.Name != "read_file" || fc.Arguments != wantArgs || fc.Status != ItemStatusCompleted {
+	if fc.CallID != "call_9f3e1c" || fc.Name != "read_file" || fc.Arguments != wantArgs || fc.Status != wantItemStatusCompleted {
 		t.Errorf("function_call item = %+v, want call_id %q, name %q, arguments %q, status %q",
-			fc, "call_9f3e1c", "read_file", wantArgs, ItemStatusCompleted)
+			fc, "call_9f3e1c", "read_file", wantArgs, wantItemStatusCompleted)
 	}
 
 	assertIdentifierPrefixes(t, items)
@@ -836,8 +899,8 @@ func TestGoldenToolParallel(t *testing.T) {
 		wantEventOutputItemDone,
 	})
 
-	if got := acc.FinishReason(); got != FinishToolCalls {
-		t.Errorf("FinishReason() = %q, want %q", got, FinishToolCalls)
+	if got := acc.FinishReason(); got != wantFinishToolCalls {
+		t.Errorf("FinishReason() = %q, want %q", got, wantFinishToolCalls)
 	}
 	if got := acc.Usage(); got != nil {
 		t.Errorf("Usage() = %+v, want nil: this fixture sends no usage chunk", got)
@@ -878,11 +941,11 @@ func TestGoldenToolParallel(t *testing.T) {
 	if len(items) != 2 || items[0].FunctionCall == nil || items[1].FunctionCall == nil {
 		t.Fatalf("Items() = %+v, want two function_call items", items)
 	}
-	if got := items[0].FunctionCall; got.CallID != "call_list_dir" || got.Name != "list_dir" || got.Arguments != wantArgsA || got.Status != ItemStatusCompleted {
-		t.Errorf("item 0 = %+v, want call_id %q, name %q, arguments %q, status %q", got, "call_list_dir", "list_dir", wantArgsA, ItemStatusCompleted)
+	if got := items[0].FunctionCall; got.CallID != "call_list_dir" || got.Name != "list_dir" || got.Arguments != wantArgsA || got.Status != wantItemStatusCompleted {
+		t.Errorf("item 0 = %+v, want call_id %q, name %q, arguments %q, status %q", got, "call_list_dir", "list_dir", wantArgsA, wantItemStatusCompleted)
 	}
-	if got := items[1].FunctionCall; got.CallID != "call_read_readme" || got.Name != "read_file" || got.Arguments != wantArgsB || got.Status != ItemStatusCompleted {
-		t.Errorf("item 1 = %+v, want call_id %q, name %q, arguments %q, status %q", got, "call_read_readme", "read_file", wantArgsB, ItemStatusCompleted)
+	if got := items[1].FunctionCall; got.CallID != "call_read_readme" || got.Name != "read_file" || got.Arguments != wantArgsB || got.Status != wantItemStatusCompleted {
+		t.Errorf("item 1 = %+v, want call_id %q, name %q, arguments %q, status %q", got, "call_read_readme", "read_file", wantArgsB, wantItemStatusCompleted)
 	}
 
 	assertIdentifierPrefixes(t, items)
@@ -922,16 +985,16 @@ func TestGoldenLengthTruncated(t *testing.T) {
 		wantEventOutputItemDone,
 	})
 
-	if got := acc.FinishReason(); got != FinishLength {
-		t.Errorf("FinishReason() = %q, want %q", got, FinishLength)
+	if got := acc.FinishReason(); got != wantFinishLength {
+		t.Errorf("FinishReason() = %q, want %q", got, wantFinishLength)
 	}
 
 	status, incomplete := StatusFromFinishReason(acc.FinishReason())
-	if status != StatusIncomplete {
-		t.Errorf("StatusFromFinishReason(%q) status = %q, want %q", acc.FinishReason(), status, StatusIncomplete)
+	if status != wantStatusIncomplete {
+		t.Errorf("StatusFromFinishReason(%q) status = %q, want %q", acc.FinishReason(), status, wantStatusIncomplete)
 	}
-	if incomplete == nil || incomplete.Reason != IncompleteReasonMaxOutputTokens {
-		t.Errorf("StatusFromFinishReason(%q) incomplete = %+v, want Reason %q", acc.FinishReason(), incomplete, IncompleteReasonMaxOutputTokens)
+	if incomplete == nil || incomplete.Reason != wantIncompleteReasonMaxOutputTokens {
+		t.Errorf("StatusFromFinishReason(%q) incomplete = %+v, want Reason %q", acc.FinishReason(), incomplete, wantIncompleteReasonMaxOutputTokens)
 	}
 
 	wantUsage := Usage{
@@ -959,8 +1022,8 @@ func TestGoldenLengthTruncated(t *testing.T) {
 	if got := items[0].Reasoning.Content[0].Text; got != wantText {
 		t.Errorf("reasoning text = %q, want %q", got, wantText)
 	}
-	if items[0].Reasoning.Status != ItemStatusIncomplete {
-		t.Errorf("reasoning status = %q, want %q (the model hit its output cap mid-item)", items[0].Reasoning.Status, ItemStatusIncomplete)
+	if items[0].Reasoning.Status != wantItemStatusIncomplete {
+		t.Errorf("reasoning status = %q, want %q (the model hit its output cap mid-item)", items[0].Reasoning.Status, wantItemStatusIncomplete)
 	}
 
 	assertIdentifierPrefixes(t, items)
@@ -1009,8 +1072,8 @@ func TestGoldenCutMidstream(t *testing.T) {
 	if got := items[0].Message.Content[0].Text; got != wantText {
 		t.Errorf("message text = %q, want %q (the partial text must survive, not be dropped)", got, wantText)
 	}
-	if items[0].Message.Status != ItemStatusCompleted {
-		t.Errorf("message status = %q, want %q (a bare disconnect with no finish reason is not treated as truncation)", items[0].Message.Status, ItemStatusCompleted)
+	if items[0].Message.Status != wantItemStatusCompleted {
+		t.Errorf("message status = %q, want %q (a bare disconnect with no finish reason is not treated as truncation)", items[0].Message.Status, wantItemStatusCompleted)
 	}
 
 	assertIdentifierPrefixes(t, items)
