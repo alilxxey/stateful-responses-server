@@ -600,12 +600,12 @@ func TestAssembleResponseReasoningWithOnlySummaryOmitsReasoningEntirely(t *testi
 
 // --- AssembleResponse: response id ceiling enforcement (IMPORTANT 5) ---
 
-// TestResponseIDMaxLenMatchesIDsPackage pins responseIDMaxLen against
+// TestIdentifierMaxLenMatchesIDsPackage pins identifierMaxLen against
 // ids.MaxLen, the same technique accumulator_test.go's own
 // TestToolCallIDMaxLenMatchesIDsPackage already uses for toolCallIDMaxLen.
-func TestResponseIDMaxLenMatchesIDsPackage(t *testing.T) {
-	if responseIDMaxLen != ids.MaxLen {
-		t.Errorf("responseIDMaxLen = %d, ids.MaxLen = %d, want equal", responseIDMaxLen, ids.MaxLen)
+func TestIdentifierMaxLenMatchesIDsPackage(t *testing.T) {
+	if identifierMaxLen != ids.MaxLen {
+		t.Errorf("identifierMaxLen = %d, ids.MaxLen = %d, want equal", identifierMaxLen, ids.MaxLen)
 	}
 }
 
@@ -621,11 +621,11 @@ func TestAssembleResponseBoundsOversizedIdentifier(t *testing.T) {
 
 	resp := AssembleResponse(AssembleOptions{ID: oversized})
 
-	if len(resp.ID) > responseIDMaxLen {
-		t.Fatalf("ID length = %d, want <= %d (the oversized identifier passed through unbounded)", len(resp.ID), responseIDMaxLen)
+	if len(resp.ID) > identifierMaxLen {
+		t.Fatalf("ID length = %d, want <= %d (the oversized identifier passed through unbounded)", len(resp.ID), identifierMaxLen)
 	}
-	if resp.ID != oversized[:responseIDMaxLen] {
-		t.Fatalf("ID = %q, want the first %d characters of the oversized input (deterministic truncation)", resp.ID, responseIDMaxLen)
+	if resp.ID != oversized[:identifierMaxLen] {
+		t.Fatalf("ID = %q, want the first %d characters of the oversized input (deterministic truncation)", resp.ID, identifierMaxLen)
 	}
 
 	got, err := json.Marshal(resp)
@@ -637,8 +637,8 @@ func TestAssembleResponseBoundsOversizedIdentifier(t *testing.T) {
 	if err := json.Unmarshal(decoded["id"], &idOnWire); err != nil {
 		t.Fatalf("id: unexpected error: %v", err)
 	}
-	if len(idOnWire) > responseIDMaxLen {
-		t.Fatalf("marshalled id length = %d, want <= %d", len(idOnWire), responseIDMaxLen)
+	if len(idOnWire) > identifierMaxLen {
+		t.Fatalf("marshalled id length = %d, want <= %d", len(idOnWire), identifierMaxLen)
 	}
 }
 
@@ -646,9 +646,9 @@ func TestAssembleResponseBoundsOversizedIdentifier(t *testing.T) {
 // must pass through unchanged - the ceiling is a MAXIMUM, not a fixed
 // length to pad or reshape every id to.
 func TestAssembleResponseIDWithinCeilingPassesThroughUnchanged(t *testing.T) {
-	exact := "r" + strings.Repeat("x", responseIDMaxLen-1)
-	if len(exact) != responseIDMaxLen {
-		t.Fatalf("fixture setup: len(exact) = %d, want %d", len(exact), responseIDMaxLen)
+	exact := "r" + strings.Repeat("x", identifierMaxLen-1)
+	if len(exact) != identifierMaxLen {
+		t.Fatalf("fixture setup: len(exact) = %d, want %d", len(exact), identifierMaxLen)
 	}
 
 	for name, id := range map[string]string{"short": "resp_abc", "exactly at ceiling": exact} {
@@ -664,9 +664,9 @@ func TestAssembleResponseIDWithinCeilingPassesThroughUnchanged(t *testing.T) {
 // The SAME oversized (already invalid) id, given to Skeleton and
 // AssembleResponse for what must remain ONE turn's one identity, must still
 // bound to the SAME value on both - the property truncation was chosen for
-// over a freshly minted replacement (see boundResponseID's own doc comment).
+// over a freshly minted replacement (see boundIdentifier's own doc comment).
 func TestBoundResponseIDDeterministicAcrossSkeletonAndAssembleResponse(t *testing.T) {
-	oversized := strings.Repeat("y", responseIDMaxLen+50)
+	oversized := strings.Repeat("y", identifierMaxLen+50)
 	opts := AssembleOptions{ID: oversized}
 
 	skeletonID := Skeleton(opts).ID
@@ -675,8 +675,117 @@ func TestBoundResponseIDDeterministicAcrossSkeletonAndAssembleResponse(t *testin
 	if skeletonID != assembledID {
 		t.Fatalf("Skeleton ID = %q, AssembleResponse ID = %q, want identical for the same oversized input", skeletonID, assembledID)
 	}
-	if len(skeletonID) > responseIDMaxLen {
-		t.Fatalf("bounded ID length = %d, want <= %d", len(skeletonID), responseIDMaxLen)
+	if len(skeletonID) > identifierMaxLen {
+		t.Fatalf("bounded ID length = %d, want <= %d", len(skeletonID), identifierMaxLen)
+	}
+}
+
+// PreviousResponseID is CLIENT CONTROLLED (it names a value straight off
+// the client's own request field, threaded through by the caller), and
+// ConversationID is externally resolved - both are the same class of
+// unbounded-identifier risk as the response's own ID, on fields an
+// attacker or a buggy client controls directly rather than this service's
+// own minting path.
+func TestAssembleResponsePreviousResponseIDIsBounded(t *testing.T) {
+	oversized := "resp_" + strings.Repeat("z", 449-len("resp_"))
+	if len(oversized) != 449 {
+		t.Fatalf("fixture setup: len(oversized) = %d, want 449", len(oversized))
+	}
+
+	resp := AssembleResponse(AssembleOptions{PreviousResponseID: &oversized})
+
+	if resp.PreviousResponseID == nil {
+		t.Fatal("PreviousResponseID is nil, want a bounded value")
+	}
+	if len(*resp.PreviousResponseID) > identifierMaxLen {
+		t.Fatalf("PreviousResponseID length = %d, want <= %d", len(*resp.PreviousResponseID), identifierMaxLen)
+	}
+	if *resp.PreviousResponseID != oversized[:identifierMaxLen] {
+		t.Fatalf("PreviousResponseID = %q, want the first %d characters (deterministic truncation)", *resp.PreviousResponseID, identifierMaxLen)
+	}
+}
+
+// A nil PreviousResponseID (the client never set previous_response_id) must
+// stay nil, not become a pointer to the empty string or panic.
+func TestAssembleResponsePreviousResponseIDNilStaysNil(t *testing.T) {
+	resp := AssembleResponse(AssembleOptions{PreviousResponseID: nil})
+	if resp.PreviousResponseID != nil {
+		t.Fatalf("PreviousResponseID = %v, want nil", resp.PreviousResponseID)
+	}
+}
+
+// A PreviousResponseID within the ceiling is returned via the SAME pointer,
+// not a defensive copy: this field is out of scope for the aliasing fix
+// (it comes from AssembleOptions, not Request - see echoRequest's own doc
+// comment on "Independence from Request after this function returns").
+func TestAssembleResponsePreviousResponseIDWithinCeilingSharesPointer(t *testing.T) {
+	id := "resp_short"
+	resp := AssembleResponse(AssembleOptions{PreviousResponseID: &id})
+	if resp.PreviousResponseID != &id {
+		t.Fatalf("PreviousResponseID pointer = %p, want the exact same pointer %p (no truncation needed)", resp.PreviousResponseID, &id)
+	}
+}
+
+func TestAssembleResponseConversationIDIsBounded(t *testing.T) {
+	oversized := "conv_" + strings.Repeat("z", 449-len("conv_"))
+	if len(oversized) != 449 {
+		t.Fatalf("fixture setup: len(oversized) = %d, want 449", len(oversized))
+	}
+
+	resp := AssembleResponse(AssembleOptions{ConversationID: oversized})
+
+	if resp.Conversation == nil {
+		t.Fatal("Conversation is nil, want a bounded ConversationRef")
+	}
+	if len(resp.Conversation.ID) > identifierMaxLen {
+		t.Fatalf("Conversation.ID length = %d, want <= %d", len(resp.Conversation.ID), identifierMaxLen)
+	}
+	if resp.Conversation.ID != oversized[:identifierMaxLen] {
+		t.Fatalf("Conversation.ID = %q, want the first %d characters (deterministic truncation)", resp.Conversation.ID, identifierMaxLen)
+	}
+}
+
+// All THREE identifier-shaped fields at once, in one Response, all bounded -
+// the shape the review named directly: "the response identifier is bounded,
+// but the previous-response identifier ... and the conversation identifier
+// both pass through ... unbounded."
+func TestAssembleResponseAllThreeIdentifiersBoundedTogether(t *testing.T) {
+	oversizedID := strings.Repeat("a", 449)
+	oversizedPrev := strings.Repeat("b", 449)
+	oversizedConv := strings.Repeat("c", 449)
+
+	resp := AssembleResponse(AssembleOptions{
+		ID:                 oversizedID,
+		PreviousResponseID: &oversizedPrev,
+		ConversationID:     oversizedConv,
+	})
+
+	if len(resp.ID) > identifierMaxLen {
+		t.Errorf("ID length = %d, want <= %d", len(resp.ID), identifierMaxLen)
+	}
+	if resp.PreviousResponseID == nil || len(*resp.PreviousResponseID) > identifierMaxLen {
+		t.Errorf("PreviousResponseID length = %v, want <= %d", resp.PreviousResponseID, identifierMaxLen)
+	}
+	if resp.Conversation == nil || len(resp.Conversation.ID) > identifierMaxLen {
+		t.Errorf("Conversation.ID length = %v, want <= %d", resp.Conversation, identifierMaxLen)
+	}
+
+	got, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	var wire struct {
+		ID                 string `json:"id"`
+		PreviousResponseID string `json:"previous_response_id"`
+		Conversation       struct {
+			ID string `json:"id"`
+		} `json:"conversation"`
+	}
+	if err := json.Unmarshal(got, &wire); err != nil {
+		t.Fatalf("Unmarshal: unexpected error: %v", err)
+	}
+	if len(wire.ID) > identifierMaxLen || len(wire.PreviousResponseID) > identifierMaxLen || len(wire.Conversation.ID) > identifierMaxLen {
+		t.Fatalf("marshalled response carries an identifier over %d characters: %s", identifierMaxLen, got)
 	}
 }
 
@@ -700,6 +809,129 @@ func TestAssembleResponseMetadataNotAliasedWithRequest(t *testing.T) {
 
 	if string(resp.Metadata) != before {
 		t.Fatalf("resp.Metadata changed after mutating Request.Metadata's backing bytes: got %s, want unchanged %s", resp.Metadata, before)
+	}
+}
+
+// --- AssembleResponse: every echoed Request field is independent of Request
+// after assembly (IMPORTANT 1, round 2) ---
+
+// The doc comment on echoRequest ("Independence from Request after this
+// function returns") claims Instructions, MaxOutputTokens, Reasoning.Effort,
+// Temperature, TopP, ToolChoice, User and Metadata are all copied away from
+// Request, not aliased. This test is that claim's pin: it builds a request
+// with every one of those fields set, assembles a response, THEN mutates
+// each field on the ORIGINAL request object in place - dereferencing every
+// *T pointer and reassigning through it, and overwriting ToolChoice's
+// backing bytes - the exact "ordinary in-place reassignment through a
+// pointer it still holds" scenario the doc comment describes, and asserts
+// every corresponding field on the already-built response is UNCHANGED. A
+// mutation that reverts even ONE field back to a bare pointer/slice
+// assignment makes exactly that field change under the caller's later
+// mutation, and only that field - covering all eight in one fixture is what
+// makes a partial regression on any single field visible rather than
+// coincidentally passing because a different field was tested instead.
+func TestAssembleResponseEchoedFieldsAreIndependentOfRequestAfterAssembly(t *testing.T) {
+	instructions := "original instructions"
+	maxOutputTokens := 100
+	effort := "high"
+	temperature := 0.5
+	topP := 0.5
+	user := "original-user"
+	toolChoice := []byte(`{"type":"auto"}`)
+
+	request := &ResponseRequest{
+		Instructions:    &instructions,
+		MaxOutputTokens: &maxOutputTokens,
+		Reasoning:       &ReasoningConfig{Effort: &effort},
+		Temperature:     &temperature,
+		TopP:            &topP,
+		User:            &user,
+		ToolChoice:      toolChoice,
+	}
+
+	resp := AssembleResponse(AssembleOptions{Request: request, InstructionsApplied: true})
+
+	wantInstructions := "original instructions"
+	wantMaxOutputTokens := 100
+	wantEffort := "high"
+	wantTemperature := 0.5
+	wantTopP := 0.5
+	wantUser := "original-user"
+	wantToolChoice := `{"type":"auto"}`
+
+	// Mutate every field on the ORIGINAL request in place, after assembly.
+	instructions = "changed instructions"
+	maxOutputTokens = 999
+	effort = "changed effort"
+	temperature = 9.9
+	topP = 9.9
+	user = "changed-user"
+	copy(toolChoice, []byte(`{"type":"none"}`))
+
+	if resp.Instructions == nil || *resp.Instructions != wantInstructions {
+		t.Errorf("Instructions = %v, want %q (must not follow the request's later mutation)", resp.Instructions, wantInstructions)
+	}
+	if resp.MaxOutputTokens == nil || *resp.MaxOutputTokens != wantMaxOutputTokens {
+		t.Errorf("MaxOutputTokens = %v, want %d", resp.MaxOutputTokens, wantMaxOutputTokens)
+	}
+	if resp.Reasoning == nil || resp.Reasoning.Effort == nil || *resp.Reasoning.Effort != wantEffort {
+		t.Errorf("Reasoning.Effort = %v, want %q", resp.Reasoning, wantEffort)
+	}
+	if resp.Temperature == nil || *resp.Temperature != wantTemperature {
+		t.Errorf("Temperature = %v, want %v", resp.Temperature, wantTemperature)
+	}
+	if resp.TopP == nil || *resp.TopP != wantTopP {
+		t.Errorf("TopP = %v, want %v", resp.TopP, wantTopP)
+	}
+	if resp.User == nil || *resp.User != wantUser {
+		t.Errorf("User = %v, want %q", resp.User, wantUser)
+	}
+	if string(resp.ToolChoice) != wantToolChoice {
+		t.Errorf("ToolChoice = %s, want %s", resp.ToolChoice, wantToolChoice)
+	}
+}
+
+// The pointer-identity half of the same claim, checked directly rather than
+// only by value: every *T field echoRequest copies off Request must be a
+// DIFFERENT pointer than the request's own, even before any mutation - a
+// value-only check (the test above) cannot tell "independent copy that
+// happens to still read the same value" apart from "same pointer that just
+// was not mutated yet," so this asserts pointer inequality explicitly.
+func TestAssembleResponseEchoedPointerFieldsAreNotTheSamePointerAsRequest(t *testing.T) {
+	instructions := "x"
+	maxOutputTokens := 1
+	effort := "high"
+	temperature := 0.1
+	topP := 0.1
+	user := "u"
+
+	request := &ResponseRequest{
+		Instructions:    &instructions,
+		MaxOutputTokens: &maxOutputTokens,
+		Reasoning:       &ReasoningConfig{Effort: &effort},
+		Temperature:     &temperature,
+		TopP:            &topP,
+		User:            &user,
+	}
+
+	resp := AssembleResponse(AssembleOptions{Request: request, InstructionsApplied: true})
+
+	checks := []struct {
+		name    string
+		reqPtr  any
+		respPtr any
+	}{
+		{"Instructions", request.Instructions, resp.Instructions},
+		{"MaxOutputTokens", request.MaxOutputTokens, resp.MaxOutputTokens},
+		{"Reasoning.Effort", request.Reasoning.Effort, resp.Reasoning.Effort},
+		{"Temperature", request.Temperature, resp.Temperature},
+		{"TopP", request.TopP, resp.TopP},
+		{"User", request.User, resp.User},
+	}
+	for _, c := range checks {
+		if c.reqPtr == c.respPtr {
+			t.Errorf("%s: response shares the exact same pointer as the request, want a fresh copy", c.name)
+		}
 	}
 }
 

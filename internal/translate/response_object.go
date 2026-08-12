@@ -26,17 +26,27 @@ const objectTypeResponse = "response"
 // doc comment which bucket - genuinely applied, or bookkeeping with no
 // applied/not-applied question to get wrong - it falls into, and why.
 
-// responseIDMaxLen mirrors ids.MaxLen locally, the same no-sibling-import
+// identifierMaxLen mirrors ids.MaxLen locally, the same no-sibling-import
 // technique accumulator.go's own toolCallIDMaxLen already uses (see that
 // file's reasoningItemPrefix comment): this package has no dependency on
 // internal/ids, so the ceiling is a copied literal, pinned against the real
-// constant by TestResponseIDMaxLenMatchesIDsPackage rather than trusted by
-// inspection.
-const responseIDMaxLen = 64
+// constant by TestIdentifierMaxLenMatchesIDsPackage rather than trusted by
+// inspection. It bounds every identifier-shaped field this object carries,
+// not only its own id: see boundIdentifier's own doc comment for which
+// fields and why.
+const identifierMaxLen = 64
 
-// boundResponseID enforces the wire id ceiling on a response id that arrived
-// through AssembleOptions, rather than trusting the caller blindly. The
-// measured production defect this ceiling exists to prevent - a 449
+// boundIdentifier enforces the wire id ceiling on ONE identifier that
+// arrived through AssembleOptions, rather than trusting the caller blindly.
+// echoRequest applies it to all THREE identifier-shaped fields this object
+// carries: the response's own ID, PreviousResponseID (CLIENT CONTROLLED —
+// it names a value straight off the client's own request field, unlike ID,
+// which this service mints itself) and the id embedded in Conversation.
+// Bounding only the response's own ID and leaving the other two unbounded
+// would be the identical defect on the two fields an attacker or a buggy
+// client, rather than this service's own minting path, controls directly.
+//
+// The measured production defect this ceiling exists to prevent - a 449
 // character identifier that a real client's 64 character limit, and later
 // its 408 character one, both failed on - reached production through a
 // SECOND minting path that never went through ids.Mint's own enforcement
@@ -44,6 +54,31 @@ const responseIDMaxLen = 64
 // This function is the backstop for exactly that: the last pure boundary
 // before an id reaches a client, checking rather than assuming the ceiling
 // already holds.
+//
+// Two conditions govern this backstop, and both matter for what NOT to
+// conclude from its existence:
+//
+//   - This is a LAST-RESORT backstop, not a licence to mint, accept or store
+//     an identifier over the ceiling anywhere upstream of this function.
+//     Every id this service itself mints already respects it by construction
+//     (ids.Mint enforces ids.MaxLen by panicking, not by truncating); this
+//     function exists only for the identifiers this object merely REPORTS
+//     rather than mints - a response id that reached here through some other
+//     path than ids.Mint, or a previous_response_id / conversation id
+//     supplied by the client or resolved by an external layer this package
+//     does not control.
+//   - A truncated identifier on the wire is NOT the same string this
+//     service's store holds (if the original was a real, valid id from
+//     ids.Mint that merely got corrupted in transit) or the same string the
+//     client originally sent (if it was oversized from the start). A client
+//     that takes a truncated PreviousResponseID or conversation id off this
+//     response and uses it in a LATER request will get a lookup miss, not
+//     the resource it named - this function trades a guaranteed, silent
+//     mismatch for a bounded, wire-safe string, over the alternative of
+//     shipping something a real client's own length limit rejects outright.
+//     It does not make the oversized input usable again; it only stops this
+//     object from being the second place (after the client's own crash) an
+//     oversized identifier does damage.
 //
 // It truncates rather than substitutes a freshly minted replacement, unlike
 // accumulator.go's boundedCallID for an oversized upstream call id. The two
@@ -58,12 +93,52 @@ const responseIDMaxLen = 64
 // invalid) input would make Skeleton and the terminal AssembleResponse
 // result disagree on the response's own id - a second, worse defect on top
 // of the first. Truncation is deterministic: the same oversized input always
-// produces the same bounded output, so both calls still agree.
-func boundResponseID(id string) string {
-	if len(id) > responseIDMaxLen {
-		return id[:responseIDMaxLen]
+// produces the same bounded output, so both calls still agree - the one
+// property this backstop actually needs, and strictly better than the
+// previous, unbounded status quo even though it cannot make a corrupted or
+// hostile identifier correct again.
+func boundIdentifier(id string) string {
+	if len(id) > identifierMaxLen {
+		return id[:identifierMaxLen]
 	}
 	return id
+}
+
+// boundIdentifierPtr applies boundIdentifier to a *string identifier field
+// (PreviousResponseID), preserving the nil/non-nil distinction: a nil
+// pointer (the client never set previous_response_id) stays nil, never
+// becomes a pointer to the empty string. When the pointed-to value is
+// already within the ceiling, the ORIGINAL pointer is returned unchanged
+// (not a defensive copy - PreviousResponseID comes from AssembleOptions,
+// not Request, and is outside the aliasing fix echoRequest's own doc
+// comment documents for Request-sourced fields); a fresh pointer is
+// allocated only when truncation actually happens, since the bounded value
+// is necessarily a different string than the one *p held.
+func boundIdentifierPtr(p *string) *string {
+	if p == nil || len(*p) <= identifierMaxLen {
+		return p
+	}
+	bounded := boundIdentifier(*p)
+	return &bounded
+}
+
+// clonePtr returns a fresh pointer to a copy of *p, or nil if p is nil.
+// echoRequest uses this for every *T field it copies off Request
+// (Instructions, MaxOutputTokens, Reasoning.Effort, Temperature, TopP,
+// User): a plain `resp.X = req.X` pointer copy leaves the two fields
+// pointing at the SAME memory, so a caller that later does `*req.X =
+// newValue` - an ordinary in-place reassignment through a pointer it still
+// holds, not an exotic misuse - would retroactively change a Response this
+// function already returned, with nothing on either side to notice. This is
+// the general mechanism; ToolChoice needs the byte-slice equivalent instead
+// (json.RawMessage is not a *T this generic covers), handled inline in
+// echoRequest.
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // AssembleOptions carries everything AssembleResponse and Skeleton need to
@@ -82,7 +157,10 @@ func boundResponseID(id string) string {
 // with no dependency on internal/ids to mint it, mirroring
 // AccumulatorOptions.MintID's own injected-rather-than-called design
 // (accumulator.go) for the identical reason: keeping a crypto/rand-backed
-// minting authority out of a pure, deterministic translator.
+// minting authority out of a pure, deterministic translator. echoRequest
+// still enforces the ceiling defensively on ID, and on the two other
+// identifier-shaped fields below (PreviousResponseID and the id embedded in
+// Conversation) - see boundIdentifier's own doc comment.
 type AssembleOptions struct {
 	ID        string
 	CreatedAt time.Time
@@ -219,12 +297,29 @@ type AssembleOptions struct {
 //     that struct's own doc comment for why the caller's resolved values,
 //     not the client's raw ask, belong here.
 //
-// ParallelToolCalls defaults to true when the client never set it:
-// Request.ParallelToolCalls is nil in that case, and true is both what the
-// upstream request implicitly uses (request.go never sends the key at all
-// when the pointer is nil, and the upstream's own documented default is
-// true) and the value Response's own doc comment requires be a concrete
-// boolean rather than an omitted key.
+// ParallelToolCalls defaults to true when the client never set it. This
+// default is INVENTED, not copied or derived: Request.ParallelToolCalls is
+// nil in that case, request.go's own BuildChatRequest sends no key upstream
+// at all when the pointer is nil (pinned by request_test.go's
+// TestBuildChatRequestUnsetTemperatureTopPParallelToolCallsUserOmitAllFour),
+// and Response.ParallelToolCalls is a plain bool with no omitempty tag
+// (types_response.go's own doc comment, pinned by
+// TestResponseNeverOmitsClientDereferencedFields), so this function must
+// choose SOME concrete boolean with no signal from the request to read it
+// off. An earlier version of this comment justified true by claiming "the
+// upstream's own documented default is true" - a claim about a specific
+// backend's undocumented runtime behaviour that this package cannot verify
+// and has no way to keep in step with, exactly the shape that already
+// rotted twice elsewhere in this codebase (accumulator.go's own
+// ParallelToolCalls accepted-risk claim, and completion.go's corrected
+// deployment-mode claim - see each file's own history). It is corrected
+// here rather than repeated: true is stated as this service's OWN wire
+// -contract default for the unset case, an accepted, undecided choice, not
+// a verified fact about what any particular backend actually did with
+// generation - the same category accumulator.go's TOOL CALLS section
+// already established a precedent for treating a claim that is "an absence
+// of evidence about every upstream this service might ever talk to" (see
+// that section's own CROSS-FILE JUSTIFICATIONS closing paragraph).
 //
 // ToolsRaw and Metadata are defaulted to non-nil HERE, on the Go value, not
 // only at the wire (Response.MarshalJSON repairs both regardless): the same
@@ -233,16 +328,32 @@ type AssembleOptions struct {
 // this file to guarantee it for two collections and not the other two a
 // caller might read before anything marshals the object.
 //
-// Reasoning, Text and Metadata are never simply pointer/slice-aliased onto
-// the request's own value: Reasoning and Text are freshly built (they carry
-// only the subset actually applied, per the bucket list above, which already
-// rules out aliasing the whole request field), and Metadata is defensively
-// copied so a caller that later mutates Request.Metadata's backing bytes in
-// place cannot retroactively change a Response this function already
-// returned.
+// # Independence from Request after this function returns
+//
+// Every value this function reads off Request is independent of it once
+// echoRequest returns: Reasoning and Text are freshly built (they carry only
+// the subset actually applied, per the bucket list above, which already
+// rules out aliasing the whole request field); Instructions, MaxOutputTokens,
+// Reasoning.Effort, Temperature, TopP and User are each copied through
+// clonePtr rather than a bare pointer assignment; ToolChoice and Metadata are
+// both byte-copied. A caller that mutates *req.Temperature, or overwrites
+// req.ToolChoice's backing bytes in place, after calling AssembleResponse or
+// Skeleton, cannot retroactively change a Response this function already
+// returned - pinned directly by
+// TestAssembleResponseEchoedFieldsAreIndependentOfRequestAfterAssembly,
+// which does exactly that mutation for every field named in this paragraph.
+//
+// This independence is NOT extended to ToolsRaw or PreviousResponseID: both
+// come from AssembleOptions itself, not Request (see that struct's own doc
+// comment on why), and this file has never claimed either is copied away
+// from its source - ToolsRaw is assigned straight from opts.ToolsRaw exactly
+// as request.go's own BuildOptions.ToolsRaw is (see that file's Tools:
+// opts.ToolsRaw), and PreviousResponseID is boundIdentifierPtr's own
+// pointer, returned unchanged (still aliased with opts.PreviousResponseID)
+// whenever no truncation was needed - see that function's own doc comment.
 func echoRequest(opts AssembleOptions) *Response {
 	resp := &Response{
-		ID:                boundResponseID(opts.ID),
+		ID:                boundIdentifier(opts.ID),
 		Object:            objectTypeResponse,
 		CreatedAt:         unixSeconds(opts.CreatedAt),
 		Model:             opts.Model,
@@ -253,29 +364,31 @@ func echoRequest(opts AssembleOptions) *Response {
 	}
 
 	if opts.ConversationID != "" {
-		resp.Conversation = &ConversationRef{ID: opts.ConversationID}
+		resp.Conversation = &ConversationRef{ID: boundIdentifier(opts.ConversationID)}
 	}
-	resp.PreviousResponseID = opts.PreviousResponseID
+	resp.PreviousResponseID = boundIdentifierPtr(opts.PreviousResponseID)
 
 	if req := opts.Request; req != nil {
 		if opts.InstructionsApplied {
-			resp.Instructions = req.Instructions
+			resp.Instructions = clonePtr(req.Instructions)
 		}
-		resp.MaxOutputTokens = req.MaxOutputTokens
+		resp.MaxOutputTokens = clonePtr(req.MaxOutputTokens)
 		if req.Reasoning != nil && req.Reasoning.Effort != nil {
-			resp.Reasoning = &ReasoningConfig{Effort: req.Reasoning.Effort}
+			resp.Reasoning = &ReasoningConfig{Effort: clonePtr(req.Reasoning.Effort)}
 		}
-		resp.Temperature = req.Temperature
-		resp.TopP = req.TopP
+		resp.Temperature = clonePtr(req.Temperature)
+		resp.TopP = clonePtr(req.TopP)
 		if format, ok := textFormat(req.Text); ok {
 			resp.Text = json.RawMessage(`{"format":` + string(format) + `}`)
 		}
-		resp.ToolChoice = req.ToolChoice
+		if len(req.ToolChoice) > 0 {
+			resp.ToolChoice = append(json.RawMessage(nil), req.ToolChoice...)
+		}
 		// Truncation is never assigned: this service implements no
 		// truncation strategy, so Response.Truncation stays at its zero
 		// value (nil, omitted by its own omitempty tag) regardless of what
 		// req.Truncation carries - see this function's own doc comment.
-		resp.User = req.User
+		resp.User = clonePtr(req.User)
 		if len(req.Metadata) > 0 {
 			resp.Metadata = append(json.RawMessage(nil), req.Metadata...)
 		}
