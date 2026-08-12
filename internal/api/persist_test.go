@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -447,17 +448,32 @@ func TestPersistInputDegradedStartReturnsTruthfulErrorNotPanic(t *testing.T) {
 // finishTurn's own early return covers both dimensions of "did nothing":
 // no store call at all (PanicStore), and no obs.PhasePersist observation
 // either — the same "skip the timer entirely on a genuine no-op fast path"
-// discipline resolveHistory's own nil-previousID case already established,
-// checked here by an exact histogram-count delta rather than merely "did
-// not panic". The query names streaming explicitly, matching tr.Req.Stream
-// below: obs.OverheadSeconds is a package-wide series shared with every
-// other test in this file, several of which legitimately do observe
-// phase=persist under the other streaming value, so an unqualified query
-// would be ambiguous by the time this test happens to run.
+// discipline resolveHistory's own nil-previousID case already established.
+// obstest.HistogramCount reads 0 for a family or label combination that has
+// never been observed at all, so a bare before-equals-after delta would
+// still pass — vacuously — against a metric name this file got wrong or
+// that was renamed out from under it. The positive control below rules
+// that out: it drives one real, store:true finishTurn call through
+// noopStore first and requires THIS SAME query to move by exactly +1,
+// before the negative assertion (store:false leaves it unchanged) is
+// allowed to mean anything.
 func TestFinishTurnStoreFalseTouchesNoStoreAndRecordsNoPersistPhase(t *testing.T) {
-	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
-	before := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
+	label := map[string]string{"phase": obs.PhasePersist, "streaming": "false"}
 
+	control := New(Deps{Store: storeHandleFor(noopStore{})})
+	controlBefore := obstest.HistogramCount(t, "overhead_seconds", label)
+	control.finishTurn(context.Background(), &turn{
+		ID: "resp_control", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req:      &createRequest{Store: true, Stream: false},
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}, &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}, nil, nil)
+	controlAfter := obstest.HistogramCount(t, "overhead_seconds", label)
+	if controlAfter != controlBefore+1 {
+		t.Fatalf("control: overhead_seconds{phase=persist,streaming=false} count = %d, want %d (baseline %d): this metric name/label combination must be real before the negative assertion below can mean anything",
+			controlAfter, controlBefore+1, controlBefore)
+	}
+
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
 	tr := &turn{
 		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
 		Req:      &createRequest{Store: false, Stream: false},
@@ -466,21 +482,125 @@ func TestFinishTurnStoreFalseTouchesNoStoreAndRecordsNoPersistPhase(t *testing.T
 	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
 	s.finishTurn(context.Background(), tr, resp, nil, nil)
 
-	after := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
-	if after != before {
-		t.Fatalf("overhead_seconds{phase=persist,streaming=false} count = %d, want unchanged %d: store:false must skip the phase timer entirely", after, before)
+	after := obstest.HistogramCount(t, "overhead_seconds", label)
+	if after != controlAfter {
+		t.Fatalf("overhead_seconds{phase=persist,streaming=false} count = %d, want unchanged %d: store:false must skip the phase timer entirely", after, controlAfter)
+	}
+}
+
+// recordingFinishStore lets a test drive finishTurn's real sequence while
+// choosing exactly one step to fail (AppendItems, standing in for the
+// output-item write) and observing which of the later steps still ran.
+// Every other method panics via the embedded testpg.PanicStore, so a call
+// this test does not anticipate fails loudly rather than passing by
+// accident.
+type recordingFinishStore struct {
+	testpg.PanicStore
+	appendItemsErr error
+
+	usageCalled  bool
+	statusCalled bool
+	prefixCalled bool
+}
+
+func (r *recordingFinishStore) AppendItems(_ context.Context, _ []store.Item) error {
+	return r.appendItemsErr
+}
+
+func (r *recordingFinishStore) SetResponseUsage(_ context.Context, _, _ string, _ json.RawMessage) error {
+	r.usageCalled = true
+	return nil
+}
+
+func (r *recordingFinishStore) SetResponseStatus(_ context.Context, _, _ string, _ store.StatusUpdate) error {
+	r.statusCalled = true
+	return nil
+}
+
+func (r *recordingFinishStore) PutPrefixBlob(_ context.Context, _ store.PrefixBlob) error {
+	r.prefixCalled = true
+	return nil
+}
+
+// TestFinishTurnContinuesPastFailedOutputItemAppendButSkipsTerminalStatus
+// pins the two halves of one design decision together, because a mutant
+// that only breaks one of them can still look correct on the other: a
+// failed content write must not stop the OTHER best-effort steps from
+// getting their own chance (usage and the prefix blob still run), but it
+// MUST stop the terminal status write, since stamping "completed" over
+// content that never made it into storage is exactly what would erase the
+// in_progress marker that is this system's only signal of a partial turn.
+// A mutant that returns immediately after the failed append (this file's
+// own doc comment on finishTurn already claims it does not) would fail
+// this on the first two assertions; a mutant that stamps the status
+// regardless of contentWritten would fail it on the third.
+func TestFinishTurnContinuesPastFailedOutputItemAppendButSkipsTerminalStatus(t *testing.T) {
+	rs := &recordingFinishStore{appendItemsErr: errors.New("boom: append items failed")}
+	s := New(Deps{Store: storeHandleFor(rs)})
+
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req:      &createRequest{Store: true, Stream: false},
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	outputItem := pxMsg(translate.ChatRoleAssistant, "hello back")
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+
+	s.finishTurn(context.Background(), tr, resp, []translate.Item{outputItem}, nil)
+
+	if !rs.usageCalled {
+		t.Fatal("SetResponseUsage was never called: finishTurn must continue past a failed output-item append")
+	}
+	if !rs.prefixCalled {
+		t.Fatal("PutPrefixBlob was never called: finishTurn must continue past a failed output-item append")
+	}
+	if rs.statusCalled {
+		t.Fatal("SetResponseStatus was called despite a failed output-item append: the in_progress marker must survive for the reaper to find")
+	}
+}
+
+// TestFinishTurnWritesTerminalStatusWhenContentWriteSucceeds is the
+// positive control for the test above: the same recordingFinishStore, with
+// AppendItems left to succeed, must still reach SetResponseStatus — proving
+// the previous test's own assertion that status is skipped is conditional
+// on the failure, not a standing behaviour a mutant that always skips the
+// status write could hide behind.
+func TestFinishTurnWritesTerminalStatusWhenContentWriteSucceeds(t *testing.T) {
+	rs := &recordingFinishStore{}
+	s := New(Deps{Store: storeHandleFor(rs)})
+
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req:      &createRequest{Store: true, Stream: false},
+		Messages: []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: jsonStr("hi")}},
+	}
+	outputItem := pxMsg(translate.ChatRoleAssistant, "hello back")
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+
+	s.finishTurn(context.Background(), tr, resp, []translate.Item{outputItem}, nil)
+
+	if !rs.statusCalled {
+		t.Fatal("SetResponseStatus was never called despite a successful output-item append")
 	}
 }
 
 // TestFinishTurnDegradedStartLogsAndReturnsWithoutPanicking proves finishTurn
 // honours "logged, not propagated, not fatal" for a store that vanished (or
 // never existed) by the time the detached goroutine reaches it: no panic,
-// and a real warning actually reaches the logger rather than the failure
-// being swallowed in silence.
+// a real warning actually reaches the logger rather than the failure being
+// swallowed in silence, and the obs.PhasePersist timer never started at
+// all — it begins only once the store is confirmed reachable, specifically
+// so an outage cannot contribute a flood of near-zero samples that pull the
+// phase's own latency percentiles down exactly when they should be
+// climbing. TestFinishTurnStoreFalseTouchesNoStoreAndRecordsNoPersistPhase
+// already proves this exact series responds to a real observation, so the
+// before/after delta here is not read against a metric name nothing has
+// ever exercised.
 func TestFinishTurnDegradedStartLogsAndReturnsWithoutPanicking(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
 	s := New(Deps{Logger: logger})
+	before := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
 
 	tr := &turn{
 		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
@@ -493,6 +613,10 @@ func TestFinishTurnDegradedStartLogsAndReturnsWithoutPanicking(t *testing.T) {
 
 	if !strings.Contains(buf.String(), "resp_1") {
 		t.Fatalf("log output = %q, want it to name the response id that could not be persisted", buf.String())
+	}
+	after := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhasePersist, "streaming": "false"})
+	if after != before {
+		t.Fatalf("overhead_seconds{phase=persist,streaming=false} count = %d, want unchanged %d: the timer must not start before the store-availability check", after, before)
 	}
 }
 
@@ -698,6 +822,7 @@ func TestSavePrefixFollowUpTurnWithinIntervalWritesADeltaOfOnlyTheSuffix(t *test
 		Messages: []translate.ChatMessage{sysMsg, userMsg},
 		History: resolvedHistory{
 			Messages:         []translate.ChatMessage{sysMsg},
+			FromPrefix:       true, // PrefixChainLen/ReusedBytes are only ever non-zero when this is true; see resolvedHistory's own doc comment
 			ParentResponseID: &parent,
 			PrefixChainLen:   1,
 			ReusedBytes:      7,
@@ -746,7 +871,10 @@ func TestSavePrefixFollowUpTurnWithinIntervalWritesADeltaOfOnlyTheSuffix(t *test
 // file's own PrefixChainLen < SnapshotInterval comparison must get right:
 // one hop short of the interval is still a delta, and landing exactly on it
 // resets to a fresh snapshot rather than letting the delta chain grow
-// without bound.
+// without bound. Every case here is a genuine prefix-path history
+// (FromPrefix true): see TestSavePrefixItemsFallbackAlwaysWritesASnapshotEvenWithAParent
+// below for the other state resolveHistory can produce, and why it must
+// never take this function's delta branch regardless of PrefixChainLen.
 func TestSavePrefixSnapshotIntervalBoundary(t *testing.T) {
 	parent := "resp_parent_2"
 	base := translate.ChatMessage{Role: translate.ChatRoleUser, Content: jsonStr("base")}
@@ -770,6 +898,7 @@ func TestSavePrefixSnapshotIntervalBoundary(t *testing.T) {
 				Messages: []translate.ChatMessage{base},
 				History: resolvedHistory{
 					Messages:         []translate.ChatMessage{base},
+					FromPrefix:       true,
 					ParentResponseID: &parent,
 					PrefixChainLen:   c.prefixChainLen,
 				},
@@ -779,6 +908,54 @@ func TestSavePrefixSnapshotIntervalBoundary(t *testing.T) {
 			}
 			if rs.captured.Kind != c.wantKind {
 				t.Fatalf("PrefixChainLen=%d: Kind = %v, want %v", c.prefixChainLen, rs.captured.Kind, c.wantKind)
+			}
+		})
+	}
+}
+
+// TestSavePrefixItemsFallbackAlwaysWritesASnapshotEvenWithAParent proves the
+// real cache-miss shape resolveHistory can actually produce: FromPrefix
+// false, PrefixChainLen 0 (resolvedHistory.PrefixChainLen's own doc comment
+// states it "stays 0 whenever FromPrefix is false"), while
+// ParentResponseID is still set, because this IS a genuine follow-up turn —
+// its own history just had to fall back to items. Before requiring
+// t.History.FromPrefix in the delta condition, a state exactly this shape
+// satisfied "PrefixChainLen < SnapshotInterval" for any positive interval
+// and wrote a delta against a parent chain already known to be unusable:
+// this asserts a snapshot instead, for every SnapshotInterval a caller
+// might configure, which is what lets the conversation's prefix cache
+// recover on the very next turn rather than staying broken forever. Neither
+// TestSavePrefixFollowUpTurnWithinIntervalWritesADeltaOfOnlyTheSuffix nor
+// TestSavePrefixSnapshotIntervalBoundary can stand in for this: both set
+// PrefixChainLen > 0 together with FromPrefix true, a state this function
+// never actually sees on the fallback path.
+func TestSavePrefixItemsFallbackAlwaysWritesASnapshotEvenWithAParent(t *testing.T) {
+	parent := "resp_parent_fallback"
+	base := translate.ChatMessage{Role: translate.ChatRoleUser, Content: jsonStr("base")}
+	assistant := []translate.ChatMessage{{Role: translate.ChatRoleAssistant, Content: jsonStr("a")}}
+
+	for _, snapshotInterval := range []int{1, 5, 100} {
+		t.Run(fmt.Sprintf("SnapshotInterval=%d", snapshotInterval), func(t *testing.T) {
+			rs := &recordingPrefixStore{}
+			s := New(Deps{Store: storeHandleFor(rs), SnapshotInterval: snapshotInterval})
+			tr := &turn{
+				ID:       "resp_fallback_child",
+				Messages: []translate.ChatMessage{base},
+				History: resolvedHistory{
+					FromPrefix:       false,
+					ParentResponseID: &parent,
+					PrefixChainLen:   0,
+				},
+			}
+			if err := s.savePrefix(context.Background(), tr, assistant); err != nil {
+				t.Fatalf("savePrefix err = %v, want nil", err)
+			}
+			if rs.captured.Kind != store.BlobSnapshot {
+				t.Fatalf("SnapshotInterval=%d: Kind = %v, want BlobSnapshot: an items-fallback turn must never write a delta",
+					snapshotInterval, rs.captured.Kind)
+			}
+			if rs.captured.ParentID != nil {
+				t.Fatalf("ParentID = %v, want nil on a snapshot", rs.captured.ParentID)
 			}
 		})
 	}
@@ -804,6 +981,7 @@ func TestSavePrefixObservesPrefixReuseWithTotalAsDenominator(t *testing.T) {
 		Messages: []translate.ChatMessage{sysMsg, userMsg},
 		History: resolvedHistory{
 			Messages:         []translate.ChatMessage{sysMsg},
+			FromPrefix:       true, // PrefixChainLen/ReusedBytes are only ever non-zero when this is true; see resolvedHistory's own doc comment
 			ParentResponseID: &parent,
 			PrefixChainLen:   1,
 			ReusedBytes:      42, // a fixed, arbitrary value distinct from the real rendered size below

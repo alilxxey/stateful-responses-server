@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -359,5 +360,134 @@ func TestFinishTurnPersistsFailureStatusAndError(t *testing.T) {
 	}
 	if errObj.Code != translate.CodeServerError || errObj.Message != "upstream exploded" {
 		t.Fatalf("error = %+v, want {Code:%q Message:%q}", errObj, translate.CodeServerError, "upstream exploded")
+	}
+}
+
+// --- a partial turn stays detectable, and a broken prefix cache recovers ---
+
+// failingOutputAppendStore wraps a real store.Store and fails exactly the
+// AppendItems call finishTurn makes for a turn's own output — the ordinary
+// consequence of a pod dying, a connection dropping, or a partition lock
+// contending, in the narrow window between the upstream call returning and
+// that one write landing. Every other call, including persistInput's own
+// earlier AppendItems for the turn's input, passes straight through to the
+// real store, so this simulates exactly one failed write on an otherwise
+// healthy turn rather than a store that is down entirely.
+type failingOutputAppendStore struct {
+	store.Store
+}
+
+func (f failingOutputAppendStore) AppendItems(ctx context.Context, items []store.Item) error {
+	if len(items) > 0 && items[0].Origin == store.OriginOutput {
+		return errors.New("simulated: output item append failed")
+	}
+	return f.Store.AppendItems(ctx, items)
+}
+
+// TestFinishTurnLeavesRowInProgressForTheReaperWhenOutputWriteFails is the
+// direct evidence for this system's own partial-turn detection guarantee:
+// a turn whose output-item write fails must stay in_progress with no
+// completed_at, exactly as openTurn left it, and — proven by actually
+// calling FailStaleResponses rather than only inspecting the stored status
+// string — must be found and retired by the same reaper that already
+// exists for a pod that died mid-turn. Before the fix, this same failure
+// left the row completed, with real usage and a real completed_at, and
+// FailStaleResponses would never have looked at it again.
+func TestFinishTurnLeavesRowInProgressForTheReaperWhenOutputWriteFails(t *testing.T) {
+	db := testpg.Open(t)
+	wrapped := failingOutputAppendStore{Store: db.Store}
+	s := New(Deps{
+		Store: storeHandleFor(wrapped), MaxChainDepth: 50, MaxHistoryItems: 1000,
+		PrefixWalkDepth: 50, MaxRequestBytes: testMaxRequestBytes, SnapshotInterval: 10,
+	})
+	const owner = "owner-persist-reaper-recovery"
+
+	tr := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"hi"}`)
+	outputItem := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		Role: translate.ChatRoleAssistant, Content: []translate.ContentPart{translate.NewOutputText("hello back")},
+	}}
+	assistantMessages := translate.RenderMessages([]translate.HistoryItem{{Item: outputItem}}, translate.RenderOptions{})
+	resp := &translate.Response{
+		Status: translate.StatusCompleted,
+		Usage:  translate.UsageFromChat(&translate.ChatUsage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2}),
+	}
+	s.finishTurn(context.Background(), tr, resp, []translate.Item{outputItem}, assistantMessages)
+
+	got, err := db.Store.GetResponse(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("GetResponse: %v", err)
+	}
+	if got.Status != store.StatusInProgress {
+		t.Fatalf("Status = %q, want %q: a failed output-item append must leave the row exactly where openTurn left it, not completed", got.Status, store.StatusInProgress)
+	}
+	if got.CompletedAt != nil {
+		t.Fatalf("CompletedAt = %v, want nil", *got.CompletedAt)
+	}
+
+	stale, err := db.Store.FailStaleResponses(context.Background(), 0, json.RawMessage(`{"reason":"stale"}`))
+	if err != nil {
+		t.Fatalf("FailStaleResponses: %v", err)
+	}
+	found := false
+	for _, sr := range stale {
+		if sr.ID == tr.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("FailStaleResponses did not report %q among %d stale responses: the row is not actually reapable", tr.ID, len(stale))
+	}
+
+	after, err := db.Store.GetResponse(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("GetResponse (after reap): %v", err)
+	}
+	if after.Status != store.StatusFailed {
+		t.Fatalf("Status after reap = %q, want %q", after.Status, store.StatusFailed)
+	}
+}
+
+// TestConversationRecoversPrefixCacheOnTheTurnAfterAnItemsFallback is the
+// direct evidence that requiring t.History.FromPrefix in savePrefix's own
+// delta condition actually heals a broken cache rather than merely not
+// making it worse: tr1 never gets a prefix blob at all (the same "one
+// failed write" shape the reaper test above produces through a genuine
+// failure, forced here directly so the fallback is unconditional), tr2 is
+// therefore served from items and — because it is no longer eligible for
+// the delta branch — writes a fresh snapshot of its own, and tr3, opened
+// against tr2, must be served from the prefix fast path again: one turn of
+// degradation, not a permanent one.
+func TestConversationRecoversPrefixCacheOnTheTurnAfterAnItemsFallback(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-cache-recovery"
+
+	tr1 := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"one"}`)
+	now := time.Now().UTC()
+	if err := db.Store.SetResponseStatus(context.Background(), owner, tr1.ID, store.StatusUpdate{
+		Status: store.StatusCompleted, CompletedAt: &now,
+	}); err != nil {
+		t.Fatalf("SetResponseStatus(tr1): %v", err)
+	}
+
+	tr2 := mustOpenTurn(t, s, owner, "b", fmt.Sprintf(`{"model":"m","input":"two","previous_response_id":%q}`, tr1.ID))
+	if tr2.History.FromPrefix {
+		t.Fatal("tr2.History.FromPrefix = true, want false: no prefix blob was ever written for tr1")
+	}
+	mustFinishTurn(t, s, tr2, "two-answer")
+	blob2, err := db.Store.GetPrefixBlob(context.Background(), tr2.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(tr2): %v", err)
+	}
+	if blob2.Kind != store.BlobSnapshot {
+		t.Fatalf("tr2 blob kind = %v, want a fresh snapshot: an items-fallback turn must never write a delta against tr1's own unusable chain", blob2.Kind)
+	}
+
+	tr3 := mustOpenTurn(t, s, owner, "b", fmt.Sprintf(`{"model":"m","input":"three","previous_response_id":%q}`, tr2.ID))
+	if !tr3.History.FromPrefix {
+		t.Fatal("tr3.History.FromPrefix = false, want true: the conversation must recover its prefix cache on the very next turn after tr2's own fresh snapshot")
+	}
+	if tr3.History.PrefixChainLen != 1 {
+		t.Fatalf("tr3.History.PrefixChainLen = %d, want 1 (tr2's own fresh snapshot, walked alone)", tr3.History.PrefixChainLen)
 	}
 }

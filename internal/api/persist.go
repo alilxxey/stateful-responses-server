@@ -122,12 +122,20 @@ func itemRows(responseID, ownerID string, origin store.Origin, items []translate
 // describes for that path holds here down to the last statement, not
 // merely for the request as a whole.
 //
-// Instructions is handed to the renderer unconditionally, whatever the
-// caller's own request set: translate.AppendMessages already knows to
-// drop a leading instructions message once history.Messages is non-empty,
-// since a follow-up turn's own instructions already live inside the
-// parent prefix it builds on — repeating that decision here would only be
-// a second copy of a rule this file does not own.
+// Whether Instructions renders at all is decided once, here, by
+// historyEmpty below — not left to translate.AppendMessages' own internal
+// strip-if-non-empty rule to decide alone. AppendMessages would reach the
+// identical answer on its own (a follow-up turn's own instructions already
+// live inside the parent prefix it builds on, so it strips a resend), but
+// this file also has to answer a second question AppendMessages has no
+// return value for at all: whether AssembleOptions.InstructionsApplied,
+// the wire signal for what the client saw applied, should be true (see
+// that field's own doc comment — computing "was the prefix empty" is
+// explicitly this caller's job, not translate's). Deciding historyEmpty
+// once and using it for both — gating what opts.Instructions carries into
+// the render AND setting InstructionsApplied — means the two can never
+// silently disagree with each other the way two independently written
+// copies of "len(history.Messages) == 0" could.
 func (s *Server) openTurn(ctx context.Context, ownerID, bearer string, req *createRequest) (*turn, *apiError) {
 	id := ids.Mint(ids.PrefixResponse)
 	createdAt := time.Now().UTC()
@@ -144,20 +152,24 @@ func (s *Server) openTurn(ctx context.Context, ownerID, bearer string, req *crea
 		historyItems[i] = translate.HistoryItem{ResponseID: id, Origin: int16(store.OriginInput), Seq: int32(i), Item: item}
 	}
 
+	// historyEmpty is exactly the fact AppendMessages would otherwise
+	// compute internally to decide whether to strip Instructions; see this
+	// function's own doc comment for why deciding it once, here, and
+	// reusing it for both opts.Instructions and instructionsApplied is
+	// what keeps the two from being able to drift apart.
+	historyEmpty := len(history.Messages) == 0
+
 	opts := translate.RenderOptions{
-		Instructions:    req.Req.Instructions,
 		OnUnknownRole:   obs.CountUnknownRole,
 		OnUnknownItem:   obs.CountUnknownItemType,
 		OnUnknownCallID: obs.CountUnknownCallID,
 	}
+	if historyEmpty {
+		opts.Instructions = req.Req.Instructions
+	}
 	messages := translate.AppendMessages(history.Messages, historyItems, opts)
 
-	// Mirrors the exact condition AppendMessages just applied above: it
-	// strips Instructions the moment history.Messages is non-empty, so this
-	// agrees with what was actually rendered rather than merely with what
-	// the client asked for — see AssembleOptions.InstructionsApplied's own
-	// doc comment for why the two can otherwise differ.
-	instructionsApplied := req.Req.Instructions != nil && len(history.Messages) == 0
+	instructionsApplied := historyEmpty && req.Req.Instructions != nil
 
 	t := &turn{
 		ID:        id,
@@ -241,6 +253,21 @@ func (s *Server) persistInput(ctx context.Context, t *turn) error {
 // step's failure as fatal would only stop the steps after it from getting
 // their own chance to succeed.
 //
+// One step is the deliberate exception to "best-effort": the terminal
+// status write. openTurn stamped this row in_progress, with no
+// completed_at, specifically so a pod that dies mid-turn leaves a reapable
+// record instead of nothing — that marker is the ONLY signal this system
+// has that a turn's own content is not whole. Writing a terminal status
+// over it regardless of whether the output items actually made it into
+// storage would erase that signal and leave a gutted turn — real usage,
+// real status, real completed_at, an assistant message with no question
+// in front of it once replayed — permanently indistinguishable from a
+// healthy one. So when the output-item write fails, this skips the status
+// write and leaves the row in_progress for FailStaleResponses to retire;
+// every other step (usage, the prefix blob) still runs exactly as before,
+// since none of them makes a partial write look whole the way stamping
+// "completed" over one does.
+//
 // t.Req.Stream, not anything read back out of ctx, is what times
 // obs.PhasePersist's own streaming label: ctx still resolves a value
 // lookup against the request's own per-request state (detaching
@@ -248,14 +275,15 @@ func (s *Server) persistInput(ctx context.Context, t *turn) error {
 // comment), but that state is sealed by the time a call running this late
 // reaches it, and a plain field already carried on t is what keeps this
 // function from ever needing to touch a marker or a snapshot on it,
-// sealed or not.
+// sealed or not. The timer itself starts only once the store is confirmed
+// reachable, not before: starting it around the s.store() check too would
+// let a store outage contribute a flood of near-instant observations that
+// pull the phase's own latency percentiles down exactly when they should
+// be climbing.
 func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Response, outputItems []translate.Item, assistantMessages []translate.ChatMessage) {
 	if !t.Req.Store {
 		return
 	}
-
-	timer := obs.StartPhase(obs.PhasePersist, t.Req.Stream)
-	defer timer.Stop()
 
 	st, err := s.store()
 	if err != nil {
@@ -263,14 +291,26 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 		return
 	}
 
+	timer := obs.StartPhase(obs.PhasePersist, t.Req.Stream)
+	defer timer.Stop()
+
 	completedAt := time.Now().UTC()
 
+	// contentWritten tracks whether outputItems, the turn's own content,
+	// actually made it into storage. len(outputItems) == 0 leaves it true:
+	// a turn with nothing to write has nothing that could have failed to
+	// write, so a genuinely content-free terminal outcome (an upstream
+	// failure before any output existed at all) still reaches its real
+	// terminal status below.
+	contentWritten := true
 	if len(outputItems) > 0 {
 		rows, err := itemRows(t.ID, t.OwnerID, store.OriginOutput, outputItems, completedAt)
 		if err != nil {
 			s.log.Error("finish turn: encode output items", slog.String("response_id", t.ID), slog.Any("error", err))
+			contentWritten = false
 		} else if err := st.AppendItems(ctx, rows); err != nil {
 			s.log.Error("finish turn: append output items", slog.String("response_id", t.ID), slog.Any("error", err))
+			contentWritten = false
 		}
 	}
 
@@ -280,23 +320,28 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 		s.log.Error("finish turn: set usage", slog.String("response_id", t.ID), slog.Any("error", err))
 	}
 
-	upd := store.StatusUpdate{Status: store.Status(resp.Status), CompletedAt: &completedAt}
-	if resp.Error != nil {
-		if raw, err := json.Marshal(resp.Error); err != nil {
-			s.log.Error("finish turn: marshal error", slog.String("response_id", t.ID), slog.Any("error", err))
-		} else {
-			upd.Error = raw
+	if !contentWritten {
+		s.log.Error("finish turn: content write failed, leaving status in_progress for the reaper",
+			slog.String("response_id", t.ID))
+	} else {
+		upd := store.StatusUpdate{Status: store.Status(resp.Status), CompletedAt: &completedAt}
+		if resp.Error != nil {
+			if raw, err := json.Marshal(resp.Error); err != nil {
+				s.log.Error("finish turn: marshal error", slog.String("response_id", t.ID), slog.Any("error", err))
+			} else {
+				upd.Error = raw
+			}
 		}
-	}
-	if resp.IncompleteDetails != nil {
-		if raw, err := json.Marshal(resp.IncompleteDetails); err != nil {
-			s.log.Error("finish turn: marshal incomplete details", slog.String("response_id", t.ID), slog.Any("error", err))
-		} else {
-			upd.IncompleteDetails = raw
+		if resp.IncompleteDetails != nil {
+			if raw, err := json.Marshal(resp.IncompleteDetails); err != nil {
+				s.log.Error("finish turn: marshal incomplete details", slog.String("response_id", t.ID), slog.Any("error", err))
+			} else {
+				upd.IncompleteDetails = raw
+			}
 		}
-	}
-	if err := st.SetResponseStatus(ctx, t.OwnerID, t.ID, upd); err != nil {
-		s.log.Error("finish turn: set status", slog.String("response_id", t.ID), slog.Any("error", err))
+		if err := st.SetResponseStatus(ctx, t.OwnerID, t.ID, upd); err != nil {
+			s.log.Error("finish turn: set status", slog.String("response_id", t.ID), slog.Any("error", err))
+		}
 	}
 
 	if err := s.savePrefix(ctx, t, assistantMessages); err != nil {
@@ -314,10 +359,19 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 // is a delta carrying only the suffix beyond t.History.Messages — what
 // this turn actually added on top of what it started from — so disk usage
 // stays linear rather than quadratic in a conversation's length. A root
-// turn (no ParentResponseID) or one that has drifted deps.SnapshotInterval
-// turns from its own nearest snapshot instead gets a full snapshot,
-// bounding how many hops a later prefix walk needs to reassemble it
-// rather than letting a chain of deltas grow without limit.
+// turn (no ParentResponseID), one that has drifted deps.SnapshotInterval
+// turns from its own nearest snapshot, or — critically — one whose own
+// history came from the items fallback rather than the prefix fast path
+// instead gets a full snapshot. That last case is not an optimisation, it
+// is what makes the cache recover at all: resolvedHistory.PrefixChainLen
+// stays 0 whenever FromPrefix is false (its own doc comment states this),
+// so a turn served from items always satisfies "PrefixChainLen <
+// SnapshotInterval" and would otherwise write ANOTHER delta on top of a
+// parent chain already known to be unusable — a delta nothing can ever
+// walk, served by a history rebuild that then also has no chain to reach.
+// Requiring FromPrefix here is what turns "one blob write fails" into "one
+// extra snapshot next turn" instead of "this conversation never has a
+// usable prefix cache again".
 func (s *Server) savePrefix(ctx context.Context, t *turn, assistantMessages []translate.ChatMessage) error {
 	st, err := s.store()
 	if err != nil {
@@ -337,7 +391,7 @@ func (s *Server) savePrefix(ctx context.Context, t *turn, assistantMessages []tr
 	fullLen := len(raw)
 
 	kind, parent := store.BlobSnapshot, (*string)(nil)
-	if t.History.ParentResponseID != nil && t.History.PrefixChainLen < s.deps.SnapshotInterval {
+	if t.History.FromPrefix && t.History.ParentResponseID != nil && t.History.PrefixChainLen < s.deps.SnapshotInterval {
 		kind, parent = store.BlobDelta, t.History.ParentResponseID
 		raw, err = translate.MarshalMessages(stored[len(t.History.Messages):])
 		if err != nil {
