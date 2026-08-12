@@ -10,6 +10,62 @@ import (
 // itself, it is not derived from anything on AssembleOptions.
 const objectTypeResponse = "response"
 
+// # What this file may echo
+//
+// This is the object that reports the service's OWN behaviour back to the
+// client, so it is held to one rule: a field copied from the request may be
+// echoed only if the service actually honours it, and a field this service
+// drops, ignores or only partially applies must not be reported as applied.
+// Getting this backwards tells the client a falsehood it has no way to
+// detect - the exact shape whether the field is a sampling parameter never
+// forwarded upstream, an instructions block the history renderer silently
+// strips after turn one, a truncation strategy this service has never
+// implemented, or a reasoning summary verbosity this service never varies.
+// Four fields below exist only because a fix round found this rule broken
+// for each of them; every remaining echoed field states in echoRequest's own
+// doc comment which bucket - genuinely applied, or bookkeeping with no
+// applied/not-applied question to get wrong - it falls into, and why.
+
+// responseIDMaxLen mirrors ids.MaxLen locally, the same no-sibling-import
+// technique accumulator.go's own toolCallIDMaxLen already uses (see that
+// file's reasoningItemPrefix comment): this package has no dependency on
+// internal/ids, so the ceiling is a copied literal, pinned against the real
+// constant by TestResponseIDMaxLenMatchesIDsPackage rather than trusted by
+// inspection.
+const responseIDMaxLen = 64
+
+// boundResponseID enforces the wire id ceiling on a response id that arrived
+// through AssembleOptions, rather than trusting the caller blindly. The
+// measured production defect this ceiling exists to prevent - a 449
+// character identifier that a real client's 64 character limit, and later
+// its 408 character one, both failed on - reached production through a
+// SECOND minting path that never went through ids.Mint's own enforcement
+// (see internal/ids's package doc comment: "One implementation on purpose").
+// This function is the backstop for exactly that: the last pure boundary
+// before an id reaches a client, checking rather than assuming the ceiling
+// already holds.
+//
+// It truncates rather than substitutes a freshly minted replacement, unlike
+// accumulator.go's boundedCallID for an oversized upstream call id. The two
+// situations differ in a way that makes the same mechanism wrong here:
+// boundedCallID mints ONCE, at a call's own open, and the Accumulator caches
+// that mint in callState for every later event of the SAME call, so one
+// mint is authoritative for that call's whole life. A response id has no
+// such shared cache - AssembleOptions.ID is handed fresh to Skeleton and to
+// AssembleResponse as two SEPARATE calls into this pure package, for what
+// must remain ONE response's one identity throughout a stream. If this
+// function minted a fresh replacement per call, an oversized (already
+// invalid) input would make Skeleton and the terminal AssembleResponse
+// result disagree on the response's own id - a second, worse defect on top
+// of the first. Truncation is deterministic: the same oversized input always
+// produces the same bounded output, so both calls still agree.
+func boundResponseID(id string) string {
+	if len(id) > responseIDMaxLen {
+		return id[:responseIDMaxLen]
+	}
+	return id
+}
+
 // AssembleOptions carries everything AssembleResponse and Skeleton need to
 // build one Response object.
 //
@@ -33,12 +89,30 @@ type AssembleOptions struct {
 	Model     string
 
 	// Request is the client's original create-a-response body. See
-	// AssembleResponse's own doc comment for exactly which of its fields are
+	// echoRequest's own doc comment for exactly which of its fields are
 	// echoed onto the built object and why; ToolsRaw, Store, Background,
-	// ConversationID and PreviousResponseID below are the one bucket
-	// deliberately NOT read off Request even though Request itself carries a
-	// same-named or same-shaped field for each.
+	// ConversationID, PreviousResponseID and InstructionsApplied below are
+	// the one bucket deliberately NOT read (or not read unconditionally) off
+	// Request even though Request itself carries a same-named or
+	// same-shaped field for each.
 	Request *ResponseRequest
+
+	// InstructionsApplied reports whether Request.Instructions was actually
+	// part of the prompt this turn's generation saw. Instructions render as
+	// the leading system message only on a turn whose stored prefix is
+	// empty (render.go's AppendMessages: "once prefix is non-empty
+	// AppendMessages strips Instructions before rendering, whatever opts
+	// carries"), so a client that changes its instructions on turn two of an
+	// existing conversation has them silently dropped by the renderer while
+	// the raw field is still sitting on Request. Echoing Request.Instructions
+	// unconditionally would report an instructions block the model never
+	// saw, with nothing on the wire to tell the client so - the same
+	// undetectable-lie shape the four sampling parameters had before
+	// request.go was fixed to forward them. This package cannot compute
+	// "was the prefix empty" itself (it never sees the stored prefix; that
+	// lives in a layer this package does not import), so the caller resolves
+	// it, the same as Store/Background/ConversationID below.
+	InstructionsApplied bool
 
 	// ToolsRaw is the LIVE tool set the caller decided for this turn, not
 	// necessarily Request.ToolsRaw verbatim - the same split
@@ -95,38 +169,51 @@ type AssembleOptions struct {
 //
 // # What is echoed, bucketed by why
 //
+// Every bucket below follows the rule stated above objectTypeResponse: echo
+// only what is actually applied, or what carries no applied/not-applied
+// question at all.
+//
 //   - Genuinely applied, forwarded to the upstream chat.completions call by
-//     BuildChatRequest (request.go): Instructions (spent already by the time
-//     this runs, by whatever rendered history - kept here only for the
-//     client's own record, mirroring render.go's own note that instructions
-//     belong to turn one, not a re-render), MaxOutputTokens, the whole
-//     Reasoning object (its Effort field is what request.go actually
-//     forwards; Summary has no chat.completions analogue and is echoed as
-//     the client's own declared choice, the same as Truncation below),
-//     ToolChoice, Text (its "format" sub-key specifically reaches the
-//     upstream via request.go's textFormat) and Temperature, TopP,
-//     ParallelToolCalls, User. The last four are the one gap this function
-//     must get right: they were parsed off the client's request from day
-//     one but were NOT forwarded to the upstream call until request.go's
-//     BuildChatRequest was fixed to carry them through - see that file's own
-//     doc comment on this exact group, and
-//     request_test.go's TestBuildChatRequestCopiesTemperatureTopPParallelToolCallsAndUserThrough,
+//     BuildChatRequest (request.go): MaxOutputTokens, Reasoning.Effort
+//     (Summary is NOT echoed - see below), ToolChoice, Text's "format"
+//     sub-key ONLY (every sibling key, e.g. verbosity, is NOT echoed - see
+//     below), and Temperature, TopP, ParallelToolCalls, User. The last four
+//     were parsed off the client's request from day one but were NOT
+//     forwarded to the upstream call until request.go's BuildChatRequest was
+//     fixed to carry them through - see that file's own doc comment on this
+//     exact group, and request_test.go's
+//     TestBuildChatRequestCopiesTemperatureTopPParallelToolCallsAndUserThrough,
 //     TestBuildChatRequestZeroTemperatureFalseParallelToolCallsAndEmptyUserSurvive
 //     and TestBuildChatRequestZeroTopPSurvives, which pin that fact for this
 //     file to rest on (per CROSS-FILE JUSTIFICATIONS, accumulator.go).
 //     Before that fix landed, echoing these four here would have told a
 //     client its temperature was honoured while generation silently used the
 //     server default - an undetectable lie, worse than omitting the field.
-//     Now that they are genuinely forwarded, omitting them would itself be
-//     the lie: a client that set them would see its own request reflected
-//     as though it had never set anything.
-//   - Responses-API bookkeeping with no chat.completions meaning of its own:
-//     PreviousResponseID, Conversation and Metadata describe how THIS
+//   - Instructions is applied conditionally, not unconditionally: it is
+//     echoed only when opts.InstructionsApplied is true - see that field's
+//     own doc comment on AssembleOptions for exactly why Request.Instructions
+//     alone is not enough to decide this.
+//   - NOT echoed, because this service does not apply them: Reasoning.Summary
+//     (the Accumulator mirrors full reasoning text into both the summary and
+//     text event families unconditionally - accumulator.go's THE TWO
+//     REASONING FAMILIES section - so a client's chosen verbosity is never
+//     actually varied by anything this service does, regardless of what
+//     value it asks for) and every sibling of Text's "format" key (verbosity
+//     and any other key travels no further than this object today - only
+//     "format" reaches request.go's textFormat and the upstream
+//     response_format). Truncation is dropped entirely, for a sharper
+//     reason than either of those two: request.go's own BuildChatRequest doc
+//     comment already lists it among the fields with "no chat.completions
+//     meaning," because this service implements NO truncation strategy at
+//     all - unlike a sampling parameter, where the question is whether the
+//     MODEL honoured a value this service forwarded, truncation is this
+//     SERVICE's own behaviour to perform or not, and it does not, so
+//     reporting the client's requested strategy back would claim a behaviour
+//     that no layer, anywhere, ever carries out.
+//   - Responses-API bookkeeping with no applied/not-applied question to get
+//     wrong: PreviousResponseID, Conversation and Metadata describe how THIS
 //     service threads and stores a turn, not anything asserted about
-//     generation, so there is no "was it applied" question to get wrong by
-//     echoing them. Truncation is the same: an API-managed context strategy
-//     the client asked for, not a sampling parameter whose truth generation
-//     could contradict.
+//     generation or about this service's own processing.
 //   - Deliberately NOT read off Request at all: ToolsRaw, Store and
 //     Background come from their own AssembleOptions fields instead - see
 //     that struct's own doc comment for why the caller's resolved values,
@@ -138,9 +225,24 @@ type AssembleOptions struct {
 // when the pointer is nil, and the upstream's own documented default is
 // true) and the value Response's own doc comment requires be a concrete
 // boolean rather than an omitted key.
+//
+// ToolsRaw and Metadata are defaulted to non-nil HERE, on the Go value, not
+// only at the wire (Response.MarshalJSON repairs both regardless): the same
+// argument AssembleResponse's own doc comment makes for Output and Usage
+// applies identically to these two, and there is no principled reason for
+// this file to guarantee it for two collections and not the other two a
+// caller might read before anything marshals the object.
+//
+// Reasoning, Text and Metadata are never simply pointer/slice-aliased onto
+// the request's own value: Reasoning and Text are freshly built (they carry
+// only the subset actually applied, per the bucket list above, which already
+// rules out aliasing the whole request field), and Metadata is defensively
+// copied so a caller that later mutates Request.Metadata's backing bytes in
+// place cannot retroactively change a Response this function already
+// returned.
 func echoRequest(opts AssembleOptions) *Response {
 	resp := &Response{
-		ID:                opts.ID,
+		ID:                boundResponseID(opts.ID),
 		Object:            objectTypeResponse,
 		CreatedAt:         unixSeconds(opts.CreatedAt),
 		Model:             opts.Model,
@@ -156,19 +258,37 @@ func echoRequest(opts AssembleOptions) *Response {
 	resp.PreviousResponseID = opts.PreviousResponseID
 
 	if req := opts.Request; req != nil {
-		resp.Instructions = req.Instructions
+		if opts.InstructionsApplied {
+			resp.Instructions = req.Instructions
+		}
 		resp.MaxOutputTokens = req.MaxOutputTokens
-		resp.Reasoning = req.Reasoning
+		if req.Reasoning != nil && req.Reasoning.Effort != nil {
+			resp.Reasoning = &ReasoningConfig{Effort: req.Reasoning.Effort}
+		}
 		resp.Temperature = req.Temperature
 		resp.TopP = req.TopP
-		resp.Text = req.Text
+		if format, ok := textFormat(req.Text); ok {
+			resp.Text = json.RawMessage(`{"format":` + string(format) + `}`)
+		}
 		resp.ToolChoice = req.ToolChoice
-		resp.Truncation = req.Truncation
+		// Truncation is never assigned: this service implements no
+		// truncation strategy, so Response.Truncation stays at its zero
+		// value (nil, omitted by its own omitempty tag) regardless of what
+		// req.Truncation carries - see this function's own doc comment.
 		resp.User = req.User
-		resp.Metadata = req.Metadata
+		if len(req.Metadata) > 0 {
+			resp.Metadata = append(json.RawMessage(nil), req.Metadata...)
+		}
 		if req.ParallelToolCalls != nil {
 			resp.ParallelToolCalls = *req.ParallelToolCalls
 		}
+	}
+
+	if len(resp.ToolsRaw) == 0 {
+		resp.ToolsRaw = json.RawMessage("[]")
+	}
+	if len(resp.Metadata) == 0 {
+		resp.Metadata = json.RawMessage("{}")
 	}
 
 	return resp

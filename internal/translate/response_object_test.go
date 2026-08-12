@@ -3,8 +3,11 @@ package translate
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/ids"
 )
 
 // decodeResponseFields unmarshals a Response's marshalled bytes into a raw
@@ -68,18 +71,19 @@ func TestAssembleResponseFullFieldEchoExactPayload(t *testing.T) {
 	}
 
 	opts := AssembleOptions{
-		ID:                 "resp_test123",
-		CreatedAt:          created,
-		Model:              "resolved-model",
-		Request:            request,
-		ToolsRaw:           json.RawMessage(`[{"type":"function","function":{"name":"live-tool"}}]`),
-		Store:              false,
-		Background:         true,
-		ConversationID:     "conv_resolved",
-		PreviousResponseID: ptr("resp_prev_resolved"),
-		Output:             []Item{outputItem},
-		Usage:              usage,
-		Status:             StatusCompleted,
+		ID:                  "resp_test123",
+		CreatedAt:           created,
+		Model:               "resolved-model",
+		Request:             request,
+		InstructionsApplied: true, // turn one: instructions genuinely reached the prompt - see AssembleOptions' own doc comment
+		ToolsRaw:            json.RawMessage(`[{"type":"function","function":{"name":"live-tool"}}]`),
+		Store:               false,
+		Background:          true,
+		ConversationID:      "conv_resolved",
+		PreviousResponseID:  ptr("resp_prev_resolved"),
+		Output:              []Item{outputItem},
+		Usage:               usage,
+		Status:              StatusCompleted,
 	}
 
 	resp := AssembleResponse(opts)
@@ -89,16 +93,23 @@ func TestAssembleResponseFullFieldEchoExactPayload(t *testing.T) {
 		t.Fatalf("Marshal: unexpected error: %v", err)
 	}
 
+	// reasoning carries only "effort" (summary is dropped: the accumulator
+	// never varies its output by verbosity, see fix round 1's IMPORTANT 4),
+	// text carries only "format" (verbosity is dropped: only format reaches
+	// the upstream, see IMPORTANT 3), and truncation is absent entirely
+	// (this service implements none, see CRITICAL 2) - all three diverge
+	// from the request fixture above on purpose, proving the echo is
+	// filtered, not a blind copy.
 	want := fmt.Sprintf(`{"id":"resp_test123","object":"response","created_at":%d,"status":"completed",`+
 		`"background":true,"error":null,"incomplete_details":null,"instructions":"be concise",`+
 		`"max_output_tokens":500,"model":"resolved-model",`+
 		`"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}],`+
 		`"parallel_tool_calls":false,"previous_response_id":"resp_prev_resolved","conversation":{"id":"conv_resolved"},`+
-		`"reasoning":{"effort":"high","summary":"detailed"},"store":false,"temperature":0.65,`+
-		`"text":{"format":{"type":"text"},"verbosity":"low"},`+
+		`"reasoning":{"effort":"high"},"store":false,"temperature":0.65,`+
+		`"text":{"format":{"type":"text"}},`+
 		`"tool_choice":{"type":"function","function":{"name":"z"}},`+
 		`"tools":[{"type":"function","function":{"name":"live-tool"}}],`+
-		`"top_p":0.42,"truncation":"auto",`+
+		`"top_p":0.42,`+
 		`"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":2},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":1},"total_tokens":15},`+
 		`"user":"user-42","metadata":{"trace":"abc"}}`, created.Unix())
 
@@ -141,6 +152,16 @@ func TestAssembleResponseZeroValueOptionsProducesNonNilCollectionsAndUsage(t *te
 	if resp.CreatedAt != 0 {
 		t.Errorf("CreatedAt = %d, want 0 for a zero CreatedAt", resp.CreatedAt)
 	}
+	// ToolsRaw and Metadata get the identical Go-value non-nil guarantee
+	// Output and Usage already do above - echoRequest's own doc comment
+	// argues there is no principled reason to guarantee it for two
+	// collections and not the other two.
+	if resp.ToolsRaw == nil {
+		t.Error("ToolsRaw is nil, want a non-nil [] at the Go level")
+	}
+	if resp.Metadata == nil {
+		t.Error("Metadata is nil, want a non-nil {} at the Go level")
+	}
 
 	got, err := json.Marshal(resp)
 	if err != nil {
@@ -166,8 +187,13 @@ func TestAssembleResponseZeroValueOptionsProducesNonNilCollectionsAndUsage(t *te
 		t.Fatalf("metadata = %s, want a JSON object", decoded["metadata"])
 	}
 
+	// All FIVE of Usage's own numeric fields, not a subset: input_tokens,
+	// output_tokens and total_tokens at the top level, plus both nested
+	// detail objects' own single number each.
 	var usageProbe struct {
 		InputTokens        *int `json:"input_tokens"`
+		OutputTokens       *int `json:"output_tokens"`
+		TotalTokens        *int `json:"total_tokens"`
 		InputTokensDetails *struct {
 			CachedTokens *int `json:"cached_tokens"`
 		} `json:"input_tokens_details"`
@@ -180,6 +206,12 @@ func TestAssembleResponseZeroValueOptionsProducesNonNilCollectionsAndUsage(t *te
 	}
 	if usageProbe.InputTokens == nil || *usageProbe.InputTokens != 0 {
 		t.Fatalf("usage.input_tokens missing or non-zero: %s", decoded["usage"])
+	}
+	if usageProbe.OutputTokens == nil || *usageProbe.OutputTokens != 0 {
+		t.Fatalf("usage.output_tokens missing or non-zero: %s", decoded["usage"])
+	}
+	if usageProbe.TotalTokens == nil || *usageProbe.TotalTokens != 0 {
+		t.Fatalf("usage.total_tokens missing or non-zero: %s", decoded["usage"])
 	}
 	if usageProbe.InputTokensDetails == nil || usageProbe.InputTokensDetails.CachedTokens == nil {
 		t.Fatalf("usage.input_tokens_details.cached_tokens missing: %s", decoded["usage"])
@@ -434,6 +466,304 @@ func TestAssembleResponsePreviousResponseIDComesFromOptsNotRequest(t *testing.T)
 	}
 }
 
+// --- AssembleResponse: Instructions only when actually applied (CRITICAL 1) ---
+
+// Instructions are echoed only when InstructionsApplied is true: the case
+// render.go's own AppendMessages doc comment describes as turn one, prefix
+// empty. On any later turn the history renderer strips them silently, so
+// echoing Request.Instructions unconditionally would report a system prompt
+// the model never actually saw.
+func TestAssembleResponseInstructionsOnlyEchoedWhenApplied(t *testing.T) {
+	request := &ResponseRequest{Instructions: ptr("demand JSON only")}
+
+	applied := AssembleResponse(AssembleOptions{Request: request, InstructionsApplied: true})
+	if applied.Instructions == nil || *applied.Instructions != "demand JSON only" {
+		t.Fatalf("InstructionsApplied=true: Instructions = %v, want \"demand JSON only\"", applied.Instructions)
+	}
+
+	notApplied := AssembleResponse(AssembleOptions{Request: request, InstructionsApplied: false})
+	if notApplied.Instructions != nil {
+		t.Fatalf("InstructionsApplied=false: Instructions = %v, want nil (request had them, but the prefix was non-empty)", notApplied.Instructions)
+	}
+
+	got, err := json.Marshal(notApplied)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "instructions") {
+		t.Fatalf("marshalled response carries an instructions key despite InstructionsApplied=false: %s", got)
+	}
+}
+
+// --- AssembleResponse: Truncation is never echoed (CRITICAL 2) ---
+
+// This service implements no truncation strategy at all, so the client's
+// requested one must never appear on the response - unlike a sampling
+// parameter, there is no "did the model honour it" question here: nothing,
+// anywhere, ever performs this behaviour.
+func TestAssembleResponseTruncationNeverEchoed(t *testing.T) {
+	request := &ResponseRequest{Truncation: ptr("auto")}
+	resp := AssembleResponse(AssembleOptions{Request: request})
+
+	if resp.Truncation != nil {
+		t.Fatalf("Truncation = %v, want nil (this service implements no truncation)", resp.Truncation)
+	}
+
+	got, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "truncation") {
+		t.Fatalf("marshalled response carries a truncation key: %s", got)
+	}
+}
+
+// --- AssembleResponse: Text echoes only "format" (IMPORTANT 3) ---
+
+// Before: the whole text object round-tripped, including verbosity - a
+// sibling of format that never reaches the upstream at all (request.go's
+// textFormat only ever lifts the "format" key). After: only format is
+// echoed, byte for byte, key order and all.
+func TestAssembleResponseTextEchoesOnlyFormatNotSiblingFields(t *testing.T) {
+	format := `{"type":"json_schema","json_schema":{"name":"z","strict":true}}`
+	request := &ResponseRequest{Text: json.RawMessage(`{"format":` + format + `,"verbosity":"high","some_other_key":123}`)}
+
+	resp := AssembleResponse(AssembleOptions{Request: request})
+
+	want := `{"format":` + format + `}`
+	if string(resp.Text) != want {
+		t.Fatalf("Text = %s, want %s (verbosity and some_other_key dropped)", resp.Text, want)
+	}
+}
+
+// A text field with no format key at all applies NOTHING upstream (the same
+// contract request.go's own textFormat already documents for BuildChatRequest:
+// "A missing, empty or non-object text field reports false"), so Text must
+// be omitted entirely rather than echoed as an empty or partial object.
+func TestAssembleResponseTextWithoutFormatOmitsTextEntirely(t *testing.T) {
+	request := &ResponseRequest{Text: json.RawMessage(`{"verbosity":"low"}`)}
+	resp := AssembleResponse(AssembleOptions{Request: request})
+
+	if resp.Text != nil {
+		t.Fatalf("Text = %s, want nil (no format key sent)", resp.Text)
+	}
+
+	got, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), `"text"`) {
+		t.Fatalf("marshalled response carries a text key with no format sent: %s", got)
+	}
+}
+
+// --- AssembleResponse: Reasoning echoes only Effort, never Summary (IMPORTANT 4) ---
+
+// Before: the whole Reasoning object round-tripped, including summary -
+// a verbosity setting the Accumulator never actually varies by (it mirrors
+// full reasoning text into both event families unconditionally, regardless
+// of what summary asked for). After: only effort is echoed.
+func TestAssembleResponseReasoningEchoesOnlyEffortNotSummary(t *testing.T) {
+	request := &ResponseRequest{Reasoning: &ReasoningConfig{Effort: ptr("high"), Summary: ptr("detailed")}}
+	resp := AssembleResponse(AssembleOptions{Request: request})
+
+	if resp.Reasoning == nil {
+		t.Fatal("Reasoning is nil, want {Effort: high}")
+	}
+	if resp.Reasoning.Effort == nil || *resp.Reasoning.Effort != "high" {
+		t.Fatalf("Reasoning.Effort = %v, want high", resp.Reasoning.Effort)
+	}
+	if resp.Reasoning.Summary != nil {
+		t.Fatalf("Reasoning.Summary = %v, want nil (never applied, must not be echoed)", resp.Reasoning.Summary)
+	}
+
+	got, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "summary") {
+		t.Fatalf("marshalled response carries a reasoning.summary key: %s", got)
+	}
+}
+
+// A client that set ONLY summary, with no effort, has asked for nothing
+// this service actually applies: Reasoning must be omitted entirely, not
+// present with an empty or partial object.
+func TestAssembleResponseReasoningWithOnlySummaryOmitsReasoningEntirely(t *testing.T) {
+	request := &ResponseRequest{Reasoning: &ReasoningConfig{Summary: ptr("concise")}}
+	resp := AssembleResponse(AssembleOptions{Request: request})
+
+	if resp.Reasoning != nil {
+		t.Fatalf("Reasoning = %+v, want nil (only summary was set, and it is never applied)", resp.Reasoning)
+	}
+}
+
+// --- AssembleResponse: response id ceiling enforcement (IMPORTANT 5) ---
+
+// TestResponseIDMaxLenMatchesIDsPackage pins responseIDMaxLen against
+// ids.MaxLen, the same technique accumulator_test.go's own
+// TestToolCallIDMaxLenMatchesIDsPackage already uses for toolCallIDMaxLen.
+func TestResponseIDMaxLenMatchesIDsPackage(t *testing.T) {
+	if responseIDMaxLen != ids.MaxLen {
+		t.Errorf("responseIDMaxLen = %d, ids.MaxLen = %d, want equal", responseIDMaxLen, ids.MaxLen)
+	}
+}
+
+// The measured production defect: a 449 character identifier, well past
+// both the 64 character ceiling and the 408 character point a real client
+// broke on, reaching a client unbounded. AssembleResponse must not let that
+// happen again inside the object whose own job is to be safe.
+func TestAssembleResponseBoundsOversizedIdentifier(t *testing.T) {
+	oversized := "resp_" + strings.Repeat("x", 449-len("resp_"))
+	if len(oversized) != 449 {
+		t.Fatalf("fixture setup: len(oversized) = %d, want 449", len(oversized))
+	}
+
+	resp := AssembleResponse(AssembleOptions{ID: oversized})
+
+	if len(resp.ID) > responseIDMaxLen {
+		t.Fatalf("ID length = %d, want <= %d (the oversized identifier passed through unbounded)", len(resp.ID), responseIDMaxLen)
+	}
+	if resp.ID != oversized[:responseIDMaxLen] {
+		t.Fatalf("ID = %q, want the first %d characters of the oversized input (deterministic truncation)", resp.ID, responseIDMaxLen)
+	}
+
+	got, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	decoded := decodeResponseFields(t, got)
+	var idOnWire string
+	if err := json.Unmarshal(decoded["id"], &idOnWire); err != nil {
+		t.Fatalf("id: unexpected error: %v", err)
+	}
+	if len(idOnWire) > responseIDMaxLen {
+		t.Fatalf("marshalled id length = %d, want <= %d", len(idOnWire), responseIDMaxLen)
+	}
+}
+
+// An id already within the ceiling, including one landing exactly on it,
+// must pass through unchanged - the ceiling is a MAXIMUM, not a fixed
+// length to pad or reshape every id to.
+func TestAssembleResponseIDWithinCeilingPassesThroughUnchanged(t *testing.T) {
+	exact := "r" + strings.Repeat("x", responseIDMaxLen-1)
+	if len(exact) != responseIDMaxLen {
+		t.Fatalf("fixture setup: len(exact) = %d, want %d", len(exact), responseIDMaxLen)
+	}
+
+	for name, id := range map[string]string{"short": "resp_abc", "exactly at ceiling": exact} {
+		t.Run(name, func(t *testing.T) {
+			resp := AssembleResponse(AssembleOptions{ID: id})
+			if resp.ID != id {
+				t.Fatalf("ID = %q, want the input verbatim (%q), unchanged", resp.ID, id)
+			}
+		})
+	}
+}
+
+// The SAME oversized (already invalid) id, given to Skeleton and
+// AssembleResponse for what must remain ONE turn's one identity, must still
+// bound to the SAME value on both - the property truncation was chosen for
+// over a freshly minted replacement (see boundResponseID's own doc comment).
+func TestBoundResponseIDDeterministicAcrossSkeletonAndAssembleResponse(t *testing.T) {
+	oversized := strings.Repeat("y", responseIDMaxLen+50)
+	opts := AssembleOptions{ID: oversized}
+
+	skeletonID := Skeleton(opts).ID
+	assembledID := AssembleResponse(opts).ID
+
+	if skeletonID != assembledID {
+		t.Fatalf("Skeleton ID = %q, AssembleResponse ID = %q, want identical for the same oversized input", skeletonID, assembledID)
+	}
+	if len(skeletonID) > responseIDMaxLen {
+		t.Fatalf("bounded ID length = %d, want <= %d", len(skeletonID), responseIDMaxLen)
+	}
+}
+
+// --- AssembleResponse: Metadata is not aliased with the request (minor) ---
+
+// A later in-place mutation of Request.Metadata's own backing bytes must
+// not retroactively change a Response this function already returned -
+// unlike Reasoning and Text, which are freshly built rather than aliased as
+// part of fixing IMPORTANT 3/4, Metadata is copied through verbatim and
+// needed its own explicit defensive copy.
+func TestAssembleResponseMetadataNotAliasedWithRequest(t *testing.T) {
+	raw := []byte(`{"trace":"original"}`)
+	request := &ResponseRequest{Metadata: raw}
+
+	resp := AssembleResponse(AssembleOptions{Request: request})
+	before := string(resp.Metadata)
+
+	// Mutate the backing array in place, simulating a caller that reuses or
+	// later rewrites the same byte slice it handed to AssembleOptions.
+	copy(raw, []byte(`{"trace":"mutated"}`))
+
+	if string(resp.Metadata) != before {
+		t.Fatalf("resp.Metadata changed after mutating Request.Metadata's backing bytes: got %s, want unchanged %s", resp.Metadata, before)
+	}
+}
+
+// --- Skeleton / AssembleResponse agreement on every echoed field (IMPORTANT 6) ---
+
+// Skeleton and AssembleResponse share echoRequest, but nothing previously
+// proved the two functions do not each apply a DIFFERENT override on top of
+// it. This compares every marshalled key except the five outcome fields
+// (which are documented to differ) between Skeleton(opts) and
+// AssembleResponse(opts) built from the SAME rich options, so a bug that
+// flips a default or nulls a field in only one of the two functions cannot
+// hide: it would show up as a disagreement on some OTHER key.
+func TestSkeletonAndAssembleResponseAgreeOnEveryEchoedField(t *testing.T) {
+	opts := AssembleOptions{
+		ID:                  "resp_agree_1",
+		CreatedAt:           time.Date(2026, 8, 11, 9, 0, 0, 0, time.UTC),
+		Model:               "m",
+		Request:             &ResponseRequest{Instructions: ptr("x"), Temperature: ptr(0.5), ParallelToolCalls: ptr(true)},
+		InstructionsApplied: true,
+		ToolsRaw:            json.RawMessage(`[{"type":"function","function":{"name":"t"}}]`),
+		Store:               true,
+		Background:          true,
+		ConversationID:      "conv_1",
+		PreviousResponseID:  ptr("resp_prev"),
+		Output:              []Item{{Type: ItemTypeMessage, Message: &MessageItem{Type: ItemTypeMessage, Role: ChatRoleAssistant, Content: []ContentPart{NewOutputText("hi")}}}},
+		Usage:               &Usage{InputTokens: 5},
+		Status:              StatusCompleted,
+	}
+
+	skeletonJSON := mustMarshalToMap(t, Skeleton(opts))
+	assembledJSON := mustMarshalToMap(t, AssembleResponse(opts))
+
+	outcomeKeys := map[string]bool{"status": true, "output": true, "usage": true, "error": true, "incomplete_details": true}
+	for key, wantRaw := range assembledJSON {
+		if outcomeKeys[key] {
+			continue
+		}
+		gotRaw, ok := skeletonJSON[key]
+		if !ok {
+			t.Fatalf("skeleton is missing key %q that AssembleResponse carries", key)
+		}
+		if string(gotRaw) != string(wantRaw) {
+			t.Fatalf("skeleton and assembled disagree on %q: skeleton=%s assembled=%s", key, gotRaw, wantRaw)
+		}
+	}
+	for key := range skeletonJSON {
+		if outcomeKeys[key] {
+			continue
+		}
+		if _, ok := assembledJSON[key]; !ok {
+			t.Fatalf("skeleton carries key %q that AssembleResponse does not", key)
+		}
+	}
+}
+
+func mustMarshalToMap(t *testing.T, resp *Response) map[string]json.RawMessage {
+	t.Helper()
+	got, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	return decodeResponseFields(t, got)
+}
+
 // --- Skeleton ---
 
 // Skeleton forces the five outcome fields to their genuinely-unknown-yet
@@ -573,50 +903,78 @@ func TestTerminalEventTypeTable(t *testing.T) {
 	}
 }
 
-func TestTerminalEventCarriesResponseSnapshotPayload(t *testing.T) {
-	resp := &Response{ID: "resp_1", Object: objectTypeResponse, Status: StatusCompleted, Model: "m", Output: []Item{}}
-	event := TerminalEvent(resp)
+// TestTerminalEventPayloadStatusAgreesWithEventTypeForEveryTerminalStatus
+// covers all three real terminal statuses (not only the completed case a
+// mutation could hide behind by leaving the failed one under-checked) and,
+// for each, decodes the ACTUAL payload's own response.status and cross
+// -checks it against the event's own type - not merely that event.Type
+// looks right in isolation. A mutation that builds the correct Type from
+// the response passed in but then swaps in a DIFFERENT (or fresh, empty)
+// Response for the payload would leave Type correct while the payload lies
+// about what response it describes; pointer identity plus a decoded
+// cross-check both catch that, where checking Type alone does not.
+//
+// The payload is marshalled directly (json.Marshal(payload), the exact
+// value a real emitter marshals - see ResponseSnapshotPayload's own doc
+// comment: "the payload for response.created, response.in_progress and all
+// three terminating events") rather than through an invented wrapper
+// struct: an ad-hoc wrapper's own field name becomes an extra, made-up JSON
+// key that never exists on the real wire frame, which is what tests
+// something this file's caller does not actually produce.
+func TestTerminalEventPayloadStatusAgreesWithEventTypeForEveryTerminalStatus(t *testing.T) {
+	tests := []struct {
+		status   string
+		wantType string
+	}{
+		{StatusCompleted, EventResponseCompleted},
+		{StatusIncomplete, EventResponseIncomplete},
+		{StatusFailed, EventResponseFailed},
+	}
 
-	if event.Type != EventResponseCompleted {
-		t.Errorf("Type = %q, want %q", event.Type, EventResponseCompleted)
-	}
-	payload, ok := event.Payload.(ResponseSnapshotPayload)
-	if !ok {
-		t.Fatalf("Payload = %#v (%T), want ResponseSnapshotPayload", event.Payload, event.Payload)
-	}
-	if payload.Response != resp {
-		t.Fatalf("payload carries a different *Response than the one passed in")
-	}
+	for _, tt := range tests {
+		t.Run(tt.status, func(t *testing.T) {
+			resp := &Response{ID: "resp_1", Object: objectTypeResponse, Status: tt.status, Model: "m", Output: []Item{}}
+			event := TerminalEvent(resp)
 
-	got, err := json.Marshal(struct {
-		Type    string `json:"type"`
-		Payload ResponseSnapshotPayload
-	}{event.Type, payload})
-	if err != nil {
-		t.Fatalf("Marshal: unexpected error: %v", err)
-	}
-	var probe struct {
-		Type    string `json:"type"`
-		Payload struct {
-			Response struct {
-				ID     string `json:"id"`
-				Status string `json:"status"`
-			} `json:"response"`
-		} `json:"Payload"`
-	}
-	if err := json.Unmarshal(got, &probe); err != nil {
-		t.Fatalf("Unmarshal: unexpected error: %v", err)
-	}
-	if probe.Payload.Response.ID != "resp_1" || probe.Payload.Response.Status != "completed" {
-		t.Fatalf("decoded event = %+v, want id resp_1 / status completed", probe)
-	}
-}
+			if event.Type != tt.wantType {
+				t.Fatalf("Type = %q, want %q", event.Type, tt.wantType)
+			}
+			payload, ok := event.Payload.(ResponseSnapshotPayload)
+			if !ok {
+				t.Fatalf("Payload = %#v (%T), want ResponseSnapshotPayload", event.Payload, event.Payload)
+			}
+			if payload.Response != resp {
+				t.Fatalf("payload carries a different *Response than the one passed in")
+			}
 
-// TerminalEvent for a failed response, following the same status ->
-// terminator table.
-func TestTerminalEventFailedStatusUsesResponseFailed(t *testing.T) {
-	resp := &Response{ID: "resp_2", Object: objectTypeResponse, Status: StatusFailed, Model: "m", Output: []Item{}}
-	if got := TerminalEvent(resp).Type; got != EventResponseFailed {
-		t.Fatalf("Type = %q, want %q", got, EventResponseFailed)
+			got, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatalf("Marshal: unexpected error: %v", err)
+			}
+			var decoded struct {
+				Response struct {
+					ID     string `json:"id"`
+					Status string `json:"status"`
+				} `json:"response"`
+			}
+			if err := json.Unmarshal(got, &decoded); err != nil {
+				t.Fatalf("Unmarshal: unexpected error: %v", err)
+			}
+			if decoded.Response.ID != "resp_1" {
+				t.Fatalf("decoded payload id = %q, want resp_1", decoded.Response.ID)
+			}
+			if decoded.Response.Status != tt.status {
+				t.Fatalf("decoded payload status = %q, want %q (must match the response the type was derived from)", decoded.Response.Status, tt.status)
+			}
+			// The event's own type, independently mapped from the DECODED
+			// wire status, must still agree with TerminalEventType(tt.status)
+			// - this is the "type disagrees with the status inside its own
+			// payload" shape stated explicitly, not left to be inferred from
+			// the two checks above happening to both pass.
+			if TerminalEventType(decoded.Response.Status) != event.Type {
+				t.Fatalf("event.Type = %q disagrees with TerminalEventType(payload's own status %q) = %q",
+					event.Type, decoded.Response.Status, TerminalEventType(decoded.Response.Status))
+			}
+		})
 	}
 }
