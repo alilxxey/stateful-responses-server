@@ -68,7 +68,12 @@ upstream:
   connectTimeoutSeconds: 5
   maxRetries: 2
   maxIdleConnsPerHost: 128
-  # auto | reasoning_content | inline_think
+  # auto | reasoning_content | inline_think | inline_think_preseeded
+  # inline_think_preseeded is only correct for a backend whose chat template
+  # pre-seeds the opening think marker on EVERY response; pick it explicitly,
+  # never as a substitute for auto, and never for a backend where thinking is
+  # toggled per request (that shape has no marker at all on a plain answer,
+  # so this mode would read the whole answer as thinking).
   reasoningMode: auto
 
 auth:
@@ -106,6 +111,22 @@ store:
   retentionDays: 30
   prefixSnapshotInterval: 8
   compression: zstd
+  # How far previous_response_id is followed rebuilding one conversation's
+  # history, so a branch or a cycle costs a bounded number of queries rather
+  # than an unbounded walk.
+  maxChainDepth: 256
+  # How many items a from-items history rebuild is allowed to collect, so a
+  # very long conversation costs a bounded number of rows rather than
+  # however many the whole chain actually has.
+  maxHistoryItems: 4096
+  # How many hops the prefix-chain walk follows looking for the nearest
+  # snapshot before giving up on the fast path and falling back to a
+  # from-items rebuild. 0 derives this from prefixSnapshotInterval above
+  # (interval + 2, one hop past the worst case) every time the server
+  # starts, so raising prefixSnapshotInterval alone keeps this in step with
+  # it; set a positive number here only to pin the walk depth independently
+  # of that interval.
+  prefixWalkDepth: 0
 
 jobs:
   enabled: true

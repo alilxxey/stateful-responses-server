@@ -214,6 +214,12 @@ run before the regular Secret of the release is applied.
   value: {{ .Values.store.prefixSnapshotInterval | quote }}
 - name: SRS_STORE_COMPRESSION
   value: {{ .Values.store.compression | quote }}
+- name: SRS_STORE_MAX_CHAIN_DEPTH
+  value: {{ .Values.store.maxChainDepth | quote }}
+- name: SRS_STORE_MAX_HISTORY_ITEMS
+  value: {{ .Values.store.maxHistoryItems | quote }}
+- name: SRS_STORE_PREFIX_WALK_DEPTH
+  value: {{ .Values.store.prefixWalkDepth | quote }}
 - name: SRS_JOBS_ENABLED
   value: {{ .Values.jobs.enabled | quote }}
 - name: SRS_JOBS_WORKERS
