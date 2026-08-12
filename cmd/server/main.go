@@ -109,16 +109,7 @@ func run() error {
 		}
 	}()
 
-	upstreamClient, err := upstream.New(upstream.Options{
-		BaseURL:             cfg.Upstream.BaseURL,
-		APIKeyMode:          upstream.APIKeyMode(cfg.Upstream.APIKeyMode),
-		APIKey:              cfg.Upstream.APIKey,
-		Timeout:             cfg.Upstream.Timeout,
-		ConnectTimeout:      cfg.Upstream.ConnectTimeout,
-		MaxRetries:          cfg.Upstream.MaxRetries,
-		MaxIdleConnsPerHost: cfg.Upstream.MaxIdleConnsPerHost,
-		ReasoningMode:       upstream.ReasoningMode(cfg.Upstream.ReasoningMode),
-	})
+	upstreamClient, err := upstream.New(newUpstreamOptions(cfg.Upstream, log))
 	if err != nil {
 		return fmt.Errorf("upstream: %w", err)
 	}

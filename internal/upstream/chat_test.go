@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,12 +175,19 @@ func TestCompleteStaticKeyOverridesCallerBearer(t *testing.T) {
 // recorded schedule is exactly the two waits a two-retry sequence takes
 // (100ms then 200ms), captured without spending any real time on them.
 func TestCompleteRetriesTwo429sThenSucceeds(t *testing.T) {
+	reqBody := []byte(`{"model":"test-model","n":1,"messages":[{"role":"user","content":"retry me"}]}`)
 	wantRespBody := []byte(`{"id":"chatcmpl-final","choices":[]}`)
 	rateLimitBody := []byte(`{"error":{"message":"slow down","type":"rate_limit_error"}}`)
 
 	var hits atomic.Int64
+	var mu sync.Mutex
+	var gotReqBodies [][]byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := hits.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotReqBodies = append(gotReqBodies, b)
+		mu.Unlock()
 		if n <= 2 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			w.Write(rateLimitBody)
@@ -199,7 +207,7 @@ func TestCompleteRetriesTwo429sThenSucceeds(t *testing.T) {
 		o.OnUnknownTransportError = func(error) { unknownCount++ }
 	})
 
-	got, err := c.Complete(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	got, err := c.Complete(context.Background(), ChatOptions{Body: reqBody})
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -208,6 +216,17 @@ func TestCompleteRetriesTwo429sThenSucceeds(t *testing.T) {
 	}
 	if got := hits.Load(); got != 3 {
 		t.Fatalf("server received %d requests, want exactly 3 (two failed attempts plus the success)", got)
+	}
+	mu.Lock()
+	gotBodiesCopy := append([][]byte(nil), gotReqBodies...)
+	mu.Unlock()
+	if len(gotBodiesCopy) != 3 {
+		t.Fatalf("captured %d request bodies, want 3", len(gotBodiesCopy))
+	}
+	for i, b := range gotBodiesCopy {
+		if !bytes.Equal(b, reqBody) {
+			t.Fatalf("attempt %d request body = %q, want %q: a retry must resend the exact same bytes, not an empty or truncated body", i, b, reqBody)
+		}
 	}
 	wantReasons := []string{"429", "429"}
 	if !slices.Equal(reasons, wantReasons) {
@@ -390,6 +409,32 @@ func TestCompleteStatus300IsClassifiedNotSucceeded(t *testing.T) {
 	}
 }
 
+// TestCompleteNonStandard2xxIsStillSuccess pins the success range's other
+// side: every other success test in this file uses exactly 200, so a
+// mutation narrowing the range to that one literal status would survive
+// them all. 201 exercises a real, meaningfully different 2xx a
+// chat.completions-shaped upstream could plausibly send (a proxy or
+// gateway echoing its own "created" semantics) rather than an arbitrary
+// number chosen only to sit inside the range.
+func TestCompleteNonStandard2xxIsStillSuccess(t *testing.T) {
+	wantBody := []byte(`{"id":"chatcmpl-201","choices":[]}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		w.Write(wantBody)
+	}))
+	defer server.Close()
+
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) { o.MaxRetries = 0 })
+
+	got, err := c.Complete(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Complete: %v, want status 201 accepted as success", err)
+	}
+	if !bytes.Equal(got, wantBody) {
+		t.Fatalf("response body = %q, want %q", got, wantBody)
+	}
+}
+
 // TestCompleteBackoffCancelledDuringHTTPStatusRetry covers the branch none
 // of the other retry tests reach: the overall call deadline expiring
 // WHILE sleepBackoff is waiting between attempts, on the HTTP-status retry
@@ -479,11 +524,18 @@ func newTruncatingServer(t *testing.T) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hj, ok := w.(http.Hijacker)
 		if !ok {
-			t.Fatal("ResponseWriter does not support hijacking")
+			// t.Fatal is not legal from this goroutine (the HTTP server
+			// runs the handler on its own goroutine, not the test's), so
+			// this reports and returns rather than failing the test
+			// directly; the client-side read then fails on its own,
+			// which the test's own assertions catch.
+			t.Error("ResponseWriter does not support hijacking")
+			return
 		}
 		conn, buf, err := hj.Hijack()
 		if err != nil {
-			t.Fatalf("hijack: %v", err)
+			t.Errorf("hijack: %v", err)
+			return
 		}
 		defer conn.Close()
 		buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n")
@@ -495,15 +547,19 @@ func newTruncatingServer(t *testing.T) *httptest.Server {
 // TestCompleteIncompleteBodyIsNeverRetried is the proof for the one case
 // where retrying is actively wrong: the request was delivered and the
 // upstream may already have produced the full generation before the read
-// broke, so resending it risks paying for the same completion twice. The
-// assertion that matters is the request count staying at 1 despite a
-// MaxRetries budget that would otherwise allow three more attempts —
-// removing chat.go's unconditional early return for this case (falling
-// through to the normal attempt/IsRetryable check instead) makes this
-// specific assertion fail, because ClassifyTransport does not recognise
-// ErrIncompleteBody and so defaults it to the retryable "connection"
-// class; that removal was verified via go test -overlay against a scratch
-// copy, never the tracked file.
+// broke, so resending it risks paying for the same completion twice. There
+// is no server-side hit counter here — the oracle is OnUpstreamError's
+// recorded reasons plus the empty backoff schedule, both of which a second
+// attempt would necessarily grow. Removing chat.go's unconditional early
+// return for this case (falling through to the normal attempt/IsRetryable
+// check instead) makes the reasons assertion fail with four entries
+// instead of one, because that fallback is real: ErrIncompleteBody is
+// classified onto reasonIncompleteBody, which errors.go itself lists as
+// non-retryable, but Complete's own return does not depend on that answer
+// (see Complete's own doc comment on why it carries a second, independent
+// guard here). OnUnknownTransportError must never fire for this sentinel:
+// it is a condition this package names and classifies explicitly, not an
+// unrecognised one.
 func TestCompleteIncompleteBodyIsNeverRetried(t *testing.T) {
 	server := newTruncatingServer(t)
 	defer server.Close()
@@ -524,14 +580,21 @@ func TestCompleteIncompleteBodyIsNeverRetried(t *testing.T) {
 	if !errors.Is(err, ErrIncompleteBody) {
 		t.Fatalf("errors.Is(err, ErrIncompleteBody) = false, err = %v", err)
 	}
-	if !slices.Equal(reasons, []string{"connection"}) {
-		t.Fatalf("OnUpstreamError reasons = %v, want [\"connection\"] fired exactly once: a retried attempt would report a second entry", reasons)
+	var cerr *Error
+	if !errors.As(err, &cerr) {
+		t.Fatalf("error = %v (%T), want *Error", err, err)
 	}
-	if len(unknownErrs) != 1 {
-		t.Fatalf("OnUnknownTransportError fired %d times, want 1: ClassifyTransport does not name ErrIncompleteBody, so it still falls into the same fail-open default the callback watches", len(unknownErrs))
+	if cerr.Reason() != "incomplete_body" {
+		t.Errorf("Reason() = %q, want %q: ErrIncompleteBody must have its own named reason, not the fail-open default", cerr.Reason(), "incomplete_body")
 	}
-	if !errors.Is(unknownErrs[0], ErrIncompleteBody) {
-		t.Fatalf("OnUnknownTransportError error = %v, want it to wrap ErrIncompleteBody", unknownErrs[0])
+	if IsRetryable(err) {
+		t.Error("IsRetryable(err) = true, want false: the package's own public predicate must agree with Complete's own terminal treatment, or any other caller consulting it (a streaming path, a handler, a middleware) retries exactly what this sentinel forbids")
+	}
+	if !slices.Equal(reasons, []string{"incomplete_body"}) {
+		t.Fatalf("OnUpstreamError reasons = %v, want [\"incomplete_body\"] fired exactly once: a retried attempt would report a second entry", reasons)
+	}
+	if len(unknownErrs) != 0 {
+		t.Fatalf("OnUnknownTransportError fired %d times, want 0: ErrIncompleteBody is a condition this package classifies explicitly, not an unrecognised transport shape", len(unknownErrs))
 	}
 	if len(*durations) != 0 {
 		t.Fatalf("sleepBackoff schedule = %v, want none: a terminal failure must never wait to retry", *durations)
@@ -581,15 +644,38 @@ func TestCompleteTransportErrorIsRetriedThenExhausted(t *testing.T) {
 // makes newRequest's own http.NewRequestWithContext call fail (a control
 // character makes url.Parse reject it) — a local, static misconfiguration
 // that would fail identically on every attempt, so Complete must return
-// immediately rather than spending its retry budget on it.
+// immediately rather than spending its retry budget on it. This exit is a
+// deliberate, documented exception to the rest of Complete's contract
+// (see Complete's own doc comment): the error is left exactly as
+// newRequest returned it, not classified into *Error and not reported
+// through OnUpstreamError, because it never touched the network — there is
+// no HTTP status and no transport failure for this package's
+// classification vocabulary to describe, and inventing one would claim
+// knowledge this package does not have about a failure that is really a
+// local configuration bug. That is a chosen trade-off, not an oversight:
+// pinned here by asserting NOT a *Error and NOT a recorded reason, not
+// merely that some error came back.
 func TestCompleteMalformedEndpointFailsWithoutRetry(t *testing.T) {
+	durations := stubBackoff(t)
+	var reasons []string
 	c := newTestClient(t, "http://example.invalid/v1\x00bad", func(o *Options) {
 		o.MaxRetries = 3
+		o.OnUpstreamError = func(reason string) { reasons = append(reasons, reason) }
 	})
 
 	_, err := c.Complete(context.Background(), ChatOptions{Body: []byte(`{}`)})
 	if err == nil {
 		t.Fatal("Complete: got nil error, want a request-construction failure")
+	}
+	var cerr *Error
+	if errors.As(err, &cerr) {
+		t.Fatalf("error = %v (%T), want a raw error, not *Error: a local construction failure is deliberately not classified", err, err)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("OnUpstreamError reasons = %v, want none: a local construction failure is deliberately not metered", reasons)
+	}
+	if len(*durations) != 0 {
+		t.Fatalf("sleepBackoff schedule = %v, want none: a deterministic, always-identical failure must never be retried", *durations)
 	}
 }
 
@@ -803,12 +889,15 @@ func TestBackoffDurationSchedule(t *testing.T) {
 	}
 }
 
-// TestSleepBackoffRecordsScheduleWithoutRealWaiting is the hazard-6-safe
-// version of "sleepBackoff waits the right amount": it never measures how
-// long the test itself took as its correctness signal, it records the
-// exact durations sleepBackoff asked timeAfter for and compares those, then
+// TestSleepBackoffRecordsScheduleWithoutRealWaiting asserts
+// "sleepBackoff waits the right amount" without ever measuring how long
+// the test itself took as the correctness signal: it records the exact
+// durations sleepBackoff asked timeAfter for and compares those, then
 // separately checks the whole loop finished fast BECAUSE the stub made it
-// so — a sanity bound, not the schedule assertion itself.
+// so — a sanity bound, not the schedule assertion itself. A wall-clock
+// measurement would still pass on a machine slow enough to blur 100ms
+// steps together, or fail on transient scheduler jitter unrelated to the
+// schedule being tested.
 func TestSleepBackoffRecordsScheduleWithoutRealWaiting(t *testing.T) {
 	durations := stubBackoff(t)
 	start := time.Now()

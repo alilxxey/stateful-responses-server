@@ -58,16 +58,17 @@ const (
 	msgServerError    = "The server had an error while processing your request."
 )
 
-// The four transport classes Reason can report for a call that never
+// The five transport classes Reason can report for a call that never
 // produced a classified HTTP response. Together with the bounded HTTP
 // status set, this keeps Reason's output space fixed: a caller using it as
 // a metrics label cannot accidentally turn it into one series per distinct
 // error string.
 const (
-	reasonTimeout    = "timeout"
-	reasonCanceled   = "canceled"
-	reasonConnection = "connection"
-	reasonTruncated  = "truncated"
+	reasonTimeout        = "timeout"
+	reasonCanceled       = "canceled"
+	reasonConnection     = "connection"
+	reasonTruncated      = "truncated"
+	reasonIncompleteBody = "incomplete_body"
 )
 
 // ErrTruncated marks a stream that stopped before the upstream signalled
@@ -76,6 +77,15 @@ const (
 // so retrying would re-send output the client already received rather than
 // recover anything.
 var ErrTruncated = errors.New("upstream: response truncated mid-stream")
+
+// ErrIncompleteBody is ErrTruncated's non-streaming counterpart: a
+// non-streaming response body that could not be read to completion. It is
+// deliberately not retryable, for a sharper reason than ErrTruncated's —
+// nothing has been forwarded to a client yet, but the request already
+// reached the upstream, which may already have produced (and billed) the
+// full generation before the read broke, so resending it risks paying for
+// the same completion twice rather than recovering anything.
+var ErrIncompleteBody = errors.New("upstream: response body incomplete")
 
 // Error is the outcome of classifying a failed upstream call, either an
 // HTTP response Classify examined or a failure ClassifyTransport examined
@@ -92,7 +102,7 @@ type Error struct {
 	Err        error
 
 	// reason is empty for an HTTP-status classification (Reason falls back
-	// to the numeric status) and one of the four transport classes above
+	// to the numeric status) and one of the five transport classes above
 	// for a ClassifyTransport result, which never has a real status code.
 	reason string
 }
@@ -111,7 +121,7 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // Reason names the specific bucket a caller can use as a bounded metrics
 // label: the numeric HTTP status for a classified response, or one of the
-// four transport classes for a call that never got one.
+// five transport classes for a call that never got one.
 func (e *Error) Reason() string {
 	if e.reason != "" {
 		return e.reason
@@ -124,16 +134,17 @@ func (e *Error) Reason() string {
 // mid-request connection failure may succeed on a fresh attempt, whereas a
 // canceled or expired context will not (retrying under the same deadline
 // just times out again, and a canceled caller is not waiting for a
-// result), and ErrTruncated is excluded for the reason its own doc comment
-// gives. An HTTP-status classification is retryable for a request timeout,
-// a rate limit, or any 5xx: the other statuses this file classifies (400,
-// 401, 403, 404, 422, 418, ...) describe something wrong with the request
-// itself, which resending unchanged will not fix.
+// result), and ErrTruncated and ErrIncompleteBody are excluded for the
+// reasons their own doc comments give. An HTTP-status classification is
+// retryable for a request timeout, a rate limit, or any 5xx: the other
+// statuses this file classifies (400, 401, 403, 404, 422, 418, ...)
+// describe something wrong with the request itself, which resending
+// unchanged will not fix.
 func (e *Error) retryable() bool {
 	switch e.reason {
 	case reasonConnection:
 		return true
-	case reasonTimeout, reasonCanceled, reasonTruncated:
+	case reasonTimeout, reasonCanceled, reasonTruncated, reasonIncompleteBody:
 		return false
 	}
 	if e.StatusCode == http.StatusRequestTimeout || e.StatusCode == http.StatusTooManyRequests {
@@ -225,15 +236,23 @@ func detailError(status int, body []byte) error {
 
 // ClassifyTransport maps a failure this package cannot resolve into an HTTP
 // status: a canceled or expired context, a dial or mid-request connection
-// failure — neither of which ever produced a response to classify — and a
-// truncated stream (ErrTruncated), which is the one case here that happens
-// after a response already started (see ErrTruncated's own doc comment).
-// Every case collapses to the same opaque server-error Code and Type,
-// mirroring the choice internal/api's own writeInternal makes for
-// handler-side failures: none of these describe something the caller did
-// wrong that resending differently would fix, so there is nothing more
-// specific to tell it. Reason and retryable are what actually distinguish
-// them; the detail stays on Err for the log.
+// failure — neither of which ever produced a response to classify — a
+// truncated stream (ErrTruncated) and an incomplete non-streaming body
+// (ErrIncompleteBody), which are the two cases here that happen after a
+// response already started (see each sentinel's own doc comment). Every
+// case collapses to the same opaque server-error Code and Type, mirroring
+// the choice internal/api's own writeInternal makes for handler-side
+// failures: none of these describe something the caller did wrong that
+// resending differently would fix, so there is nothing more specific to
+// tell it. Reason and retryable are what actually distinguish them; the
+// detail stays on Err for the log.
+//
+// Every case here is named explicitly rather than left to the fail-open
+// default on purpose: a case reaching the default is retryable, so a
+// sentinel this package itself defines and must never retry (like
+// ErrIncompleteBody) needs its own named reason, or IsRetryable — the same
+// predicate any future caller of this package consults — would answer
+// retryable for the one failure that must never be retried.
 func ClassifyTransport(err error) *Error {
 	if err == nil {
 		return nil
@@ -243,6 +262,8 @@ func ClassifyTransport(err error) *Error {
 	switch {
 	case errors.Is(err, ErrTruncated):
 		reason = reasonTruncated
+	case errors.Is(err, ErrIncompleteBody):
+		reason = reasonIncompleteBody
 	case errors.Is(err, context.Canceled):
 		reason = reasonCanceled
 	case errors.Is(err, context.DeadlineExceeded):

@@ -3,7 +3,6 @@ package upstream
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,16 +17,6 @@ type ChatOptions struct {
 	Body    []byte
 	Headers map[string]string
 }
-
-// ErrIncompleteBody marks a non-streaming response whose body could not be
-// read to completion. It exists because retrying here is actively wrong
-// rather than merely wasteful: the request already reached the upstream,
-// which may already have produced (and billed) the full generation before
-// the read broke, so resending it risks paying for the same completion
-// twice rather than recovering anything. Complete treats it as terminal
-// regardless of what remains of the retry budget or what IsRetryable would
-// otherwise say about the wrapped read error.
-var ErrIncompleteBody = errors.New("upstream: response body incomplete")
 
 // backoffBase and backoffCeiling bound sleepBackoff's schedule: 100ms
 // doubling on every attempt up to a 2s ceiling, so a long outage degrades
@@ -126,6 +115,10 @@ func newRequest(ctx context.Context, endpoint string, body []byte, headers map[s
 // ClassifyTransport assigns only by falling through its switch's default,
 // never by matching a named case, so it is the exact signal
 // OnUnknownTransportError exists to surface (see Options' own doc comment).
+// A sentinel this package names explicitly, like ErrIncompleteBody, never
+// reaches reasonConnection at all — it gets its own reason instead — so
+// this check does not have to special-case it to keep a fully modelled
+// condition out of an "unrecognised" signal.
 func countUpstreamError(opts Options, cerr *Error) {
 	if opts.OnUpstreamError != nil {
 		opts.OnUpstreamError(cerr.Reason())
@@ -144,6 +137,15 @@ func countUpstreamError(opts Options, cerr *Error) {
 // exception: a response whose body could not be read to completion (see
 // ErrIncompleteBody) is never retried, because unlike every other failure
 // here the request was already delivered.
+//
+// One exit is neither classified into *Error nor reported through
+// OnUpstreamError: newRequest failing to construct the *http.Request at
+// all. That failure is local — a malformed configured endpoint — and never
+// touches the network, so it carries no HTTP status and no transport
+// failure for this package's classification vocabulary to describe; it is
+// also identical on every attempt (the endpoint does not change between
+// retries), so looping on it would only waste the retry budget, which the
+// immediate return already avoids without needing IsRetryable's answer.
 func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error) {
 	start := time.Now()
 	defer func() {
@@ -181,11 +183,14 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error)
 		if readErr != nil {
 			cerr := ClassifyTransport(fmt.Errorf("%w: %v", ErrIncompleteBody, readErr))
 			countUpstreamError(c.opts, cerr)
-			// Terminal by construction, not by consulting IsRetryable:
-			// ClassifyTransport does not recognise ErrIncompleteBody, so
-			// its own fail-open default would otherwise call this
-			// retryable, which is exactly the case ErrIncompleteBody's
-			// doc comment says must never be retried.
+			// Terminal by construction here too, not only by
+			// classification: ClassifyTransport now names
+			// ErrIncompleteBody explicitly and IsRetryable agrees it is
+			// not retryable, but this return does not depend on that
+			// agreement holding — this is the one failure where being
+			// wrong is actively harmful (a duplicated, possibly billed
+			// generation) rather than merely wasteful, so it gets two
+			// independent lines of defense instead of one.
 			return nil, cerr
 		}
 

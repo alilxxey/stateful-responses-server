@@ -49,21 +49,27 @@ type Options struct {
 
 	// OnUpstreamError fires once per failed call attempt, classified
 	// reason only (see (*Error).Reason): the numeric HTTP status, or one
-	// of the four transport classes ClassifyTransport can produce. It
+	// of the five transport classes ClassifyTransport can produce. It
 	// fires whether or not the attempt goes on to be retried, so a
 	// caller counting by reason sees real call volume rather than only
 	// the attempts this package decided were worth retrying.
 	OnUpstreamError func(reason string)
 
 	// OnUnknownTransportError fires when a call fails with a transport
-	// error ClassifyTransport could not place in one of its three named
-	// classes (a canceled or expired context, a truncated stream) and
-	// fell through to its fail-open default instead. That default is
-	// deliberately kept retryable — a dial error, a DNS failure or a TLS
-	// handshake failure are all harmless to retry, since nothing was
-	// delivered — but without this hook the fallthrough is silent, so an
-	// ordinary dial error and a genuinely unanticipated error shape are
-	// indistinguishable from outside the package. Name and shape mirror
+	// error ClassifyTransport could not place in one of its four named
+	// classes (a canceled or expired context, a truncated stream, an
+	// incomplete non-streaming body) and fell through to its fail-open
+	// default instead. That default is deliberately kept retryable — a
+	// dial error, a DNS failure or a TLS handshake failure are all
+	// harmless to retry, since nothing was delivered — but without this
+	// hook the fallthrough is silent, so an ordinary dial error and a
+	// genuinely unanticipated error shape are indistinguishable from
+	// outside the package. A condition this package names and classifies
+	// explicitly, like the two sentinels above, never reaches this
+	// callback at all: it gets its own bounded reason instead, so this
+	// signal stays reserved for shapes the package genuinely does not
+	// model, the same distinction internal/obs's own unknown_* counters
+	// draw between modelled and unmodelled input. Name and shape mirror
 	// internal/translate's OnUnknownRole and OnUnknownItem: this package
 	// reports what happened, the caller owns the metric.
 	OnUnknownTransportError func(err error)

@@ -174,10 +174,10 @@ func TestUpstreamDetailTruncatesOversizedRawBody(t *testing.T) {
 	}
 }
 
-// TestClassifyTransport covers all four transport classes ClassifyTransport
-// can produce, plus the sentinel and context errors wrapped a layer deep
+// TestClassifyTransport covers all five transport classes ClassifyTransport
+// can produce, plus the sentinels and context errors wrapped a layer deep
 // (the shape a real HTTP round trip actually returns them in), plus one
-// error unrelated to any of the three special cases to pin the default
+// error unrelated to any of the four named cases to pin the default
 // "connection" branch as its own reachable case rather than assume it from
 // the others' absence.
 func TestClassifyTransport(t *testing.T) {
@@ -191,6 +191,8 @@ func TestClassifyTransport(t *testing.T) {
 	}{
 		{"truncated_direct", ErrTruncated, "truncated", false},
 		{"truncated_wrapped", fmt.Errorf("read chunk: %w", ErrTruncated), "truncated", false},
+		{"incomplete_body_direct", ErrIncompleteBody, "incomplete_body", false},
+		{"incomplete_body_wrapped", fmt.Errorf("read body: %w", ErrIncompleteBody), "incomplete_body", false},
 		{"canceled_direct", context.Canceled, "canceled", false},
 		{"canceled_wrapped", fmt.Errorf("Post url: %w", context.Canceled), "canceled", false},
 		{"deadline_exceeded_direct", context.DeadlineExceeded, "timeout", false},
@@ -283,6 +285,23 @@ func TestIsRetryable(t *testing.T) {
 // before StatusCode is ever read.
 func TestRetryableTruncatedIsFalseRegardlessOfStatusCode(t *testing.T) {
 	e := &Error{StatusCode: http.StatusInternalServerError, reason: reasonTruncated}
+	if IsRetryable(e) {
+		t.Fatalf("IsRetryable() = true for reason %q with StatusCode %d, want false", e.Reason(), e.StatusCode)
+	}
+}
+
+// TestRetryableIncompleteBodyIsFalseRegardlessOfStatusCode is
+// TestRetryableTruncatedIsFalseRegardlessOfStatusCode's counterpart for
+// reasonIncompleteBody, closing the identical gap for the identical
+// reason: ClassifyTransport never sets StatusCode, so every *Error the
+// package itself ever builds with this reason has StatusCode 0, which
+// would mask reasonIncompleteBody's membership in retryable()'s
+// non-retryable group being dropped — StatusCode 0 alone already fails
+// every retryable range check. Constructing the shape ClassifyTransport
+// itself never produces (a non-zero StatusCode paired with this reason)
+// is what actually pins the case.
+func TestRetryableIncompleteBodyIsFalseRegardlessOfStatusCode(t *testing.T) {
+	e := &Error{StatusCode: http.StatusInternalServerError, reason: reasonIncompleteBody}
 	if IsRetryable(e) {
 		t.Fatalf("IsRetryable() = true for reason %q with StatusCode %d, want false", e.Reason(), e.StatusCode)
 	}
