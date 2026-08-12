@@ -42,6 +42,32 @@ func streamOutcome(t *turn, status string, respErr *translate.ResponseError, out
 	return translate.AssembleResponse(opts)
 }
 
+// fallbackStreamPayload builds the payload Emitter.FallbackPayload carries
+// for t's own stream: what Close synthesises as the terminator on a path
+// that returns without ever emitting one of its own - a healthy connection
+// whose own handler code forgot, or panicked, between opening the emitter
+// and reaching this file's own terminal switch. It reports a genuinely
+// failed snapshot, with a real error object, rather than the in-progress
+// skeleton response.created/response.in_progress carry: Close always uses
+// EventResponseFailed for whatever it synthesises, and a payload whose own
+// status field still said "in_progress" under that event type would be
+// exactly the self-contradictory, effectively unreadable frame this
+// function exists to prevent - not because the wrapping is unreachable
+// (Close's own Emit call marshals whatever this returns unconditionally,
+// whether or not the write that follows ever lands), but because a client
+// that DOES receive it deserves a status and an error object that agree
+// with the event they arrived under. t.ID, t.Assemble's model and every
+// other echoed field come through streamOutcome exactly as they would on
+// any other terminator this file emits.
+func fallbackStreamPayload(t *turn) translate.ResponseSnapshotPayload {
+	return translate.ResponseSnapshotPayload{
+		Response: streamOutcome(t, translate.StatusFailed, &translate.ResponseError{
+			Code:    translate.CodeServerError,
+			Message: "The server closed the stream before it completed.",
+		}, nil, nil, nil),
+	}
+}
+
 // responseErrorFrom renders err through the same closed-vocabulary
 // classification failCreate uses for the non-streaming path
 // (errorFromUpstream), keeping only the two fields a stored ResponseError
@@ -97,39 +123,88 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 		return
 	}
 
+	// 0, not a configured value: NewEmitterFor leaves WriteTimeout at the
+	// emitter's own 30s default whenever writeTimeout is not positive, and
+	// nothing in Deps names a per-stream write timeout of its own yet for
+	// this to forward.
 	emitter := s.NewEmitterFor(w, 0)
-	// Registered before this function's first byte goes out, so it runs on
-	// every exit path below, including one that forgets to emit a
-	// terminator of its own: see Close's own doc comment for why a stream
-	// that just stops is a hard error for a strict client. LIFO with the
-	// Release above means this always finishes - synthesised terminator and
-	// [DONE] both - before that slot is ever reported free.
-	defer emitter.Close()
 
 	skeleton := translate.Skeleton(t.Assemble)
 	skeletonPayload := translate.ResponseSnapshotPayload{Response: skeleton}
-	// The terminator Close synthesises for a path that forgets to emit one
-	// of its own then carries a real in-progress snapshot of this response,
-	// wrapped exactly like every other response-carrying event on this
-	// stream, rather than Close's own bare error object.
-	emitter.FallbackPayload = skeletonPayload
+	emitter.FallbackPayload = fallbackStreamPayload(t)
 
 	seq := int64(0)
 	next := func() int64 { seq++; return seq }
 
 	disconnected := false
+	// markDisconnected latches the stream as over, counts it exactly once
+	// under the label a client hanging up owns, and logs it once: every
+	// call site below - a mid-emit write failure and, on Close's own
+	// return, a sentinel-only write failure - funnels through here so the
+	// two can never disagree about what "disconnected" means or double-count
+	// the same stream.
+	markDisconnected := func(cause string, err error) {
+		if disconnected {
+			return
+		}
+		disconnected = true
+		obs.ClientDisconnectMidstreamTotal.Inc()
+		obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationClientDisconnect).Inc()
+		s.log.Info("create streaming: client disconnected",
+			slog.String("response_id", t.ID), slog.String("cause", cause), slog.Any("error", err))
+	}
+
+	// emit is this function's only path to the client. A write failure -
+	// Emitter.Err() non-nil once Emit returns an error - is the ordinary,
+	// frequent, expected way a stream ends and is routed to
+	// markDisconnected; anything else Emit can fail with (a payload that
+	// will not marshal, a malformed frame) is this service's own defect,
+	// never the caller's fault, and is logged as one rather than folded
+	// into the disconnect count or written into a stored turn's own error
+	// message as if the client were the one who left. Both branches return
+	// false, so a caller never needs to ask which one fired to know it
+	// should stop trying to deliver more.
 	emit := func(eventType string, payload any) bool {
 		if disconnected {
 			return false
 		}
-		if err := emitter.Emit(eventType, next(), payload); err != nil {
-			disconnected = true
-			obs.ClientDisconnectMidstreamTotal.Inc()
-			obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationClientDisconnect).Inc()
+		err := emitter.Emit(eventType, next(), payload)
+		if err == nil {
+			return true
+		}
+		if writeErr := emitter.Err(); writeErr != nil {
+			markDisconnected("write", writeErr)
 			return false
 		}
-		return true
+		s.log.Error("create streaming: emit failed",
+			slog.String("response_id", t.ID), slog.String("event", eventType), slog.Any("error", err))
+		return false
 	}
+
+	// Registered once emit and markDisconnected both exist, so its own
+	// error handling can reuse them, but still before this function's
+	// first byte goes out: it runs on every exit path below, including one
+	// that forgets to emit a terminator of its own (see Close's own doc
+	// comment for why a stream that just stops is a hard error for a
+	// strict client), and LIFO with the Release deferred above means it
+	// always finishes - synthesised terminator and [DONE] both - before
+	// that slot is ever reported free.
+	//
+	// Close's own returned error is the one signal this function would
+	// otherwise have no way to see: every emit call above already routes
+	// its own write failures through markDisconnected, but the very last
+	// write this stream ever attempts - the [DONE] sentinel itself - runs
+	// inside Close, after every call site above has already returned. A
+	// client that received a real terminator and then vanished in the
+	// instant before the sentinel went out is disconnected exactly as much
+	// as one who vanished earlier; only markDisconnected's own idempotency
+	// (the disconnected check at its top) keeps this from double-counting
+	// a stream markDisconnected already recorded moments ago.
+	defer func() {
+		if err := emitter.Close(); err != nil {
+			markDisconnected("sentinel", err)
+		}
+	}()
 
 	// terminate is this function's one path to ending the turn: it builds
 	// the outcome object, tries to deliver it as the stream's own
@@ -219,6 +294,18 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 	// translation cost alone, independent of that wait, is what
 	// obs.ChunkCPUSeconds already isolates through OnChunkCPU above.
 	timer := obs.StartPhase(obs.PhaseEmit, true)
+	// ingestErr and the check below are unreachable through any real
+	// upstream content this loop can drive acc.Ingest with, and are kept
+	// as defence-in-depth anyway, the same posture Accumulator.Close's own
+	// doc comment takes for its identical, checked-but-unreachable guard.
+	// The reason spans two other packages, not this one: Ingest returns a
+	// non-nil error only when reasoningsplit.Splitter.Err() is set
+	// (internal/reasoning/split.go), which only happens once Split is
+	// called after Flush already ran; Flush's only caller is
+	// Accumulator.Close (internal/translate/accumulator.go); and this loop
+	// never calls Close - the statement right after it does, strictly
+	// after every stream.Next() call above has already returned false. No
+	// chunk this loop ever feeds Ingest can therefore reach that state.
 	var ingestErr error
 readLoop:
 	for stream.Next() {

@@ -264,9 +264,13 @@ func (s *Server) persistInput(ctx context.Context, t *turn) error {
 // in front of it once replayed — permanently indistinguishable from a
 // healthy one. So when the output-item write fails, this skips the status
 // write and leaves the row in_progress for FailStaleResponses to retire;
-// every other step (usage, the prefix blob) still runs exactly as before,
-// since none of them makes a partial write look whole the way stamping
-// "completed" over one does.
+// the usage write still runs exactly as before, since it does not make a
+// partial write look whole the way stamping "completed" over one does.
+//
+// The prefix blob is gated on resp.Status itself, via historyReplayable,
+// not merely on contentWritten: see savePrefix's own call site below for
+// why writing one for a turn a client did not successfully receive would
+// poison every later turn built on it, not merely this one.
 //
 // t.Req.Stream, not anything read back out of ctx, is what times
 // obs.PhasePersist's own streaming label: ctx still resolves a value
@@ -344,8 +348,19 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 		}
 	}
 
-	if err := s.savePrefix(ctx, t, assistantMessages); err != nil {
-		s.log.Error("finish turn: save prefix", slog.String("response_id", t.ID), slog.Any("error", err))
+	// A blob is a cache of a valid prefix: caching one for a turn whose
+	// own status a client could not have actually received as settled
+	// content (see historyReplayable) would let that turn's own unseen
+	// generation become the starting point every later turn in this
+	// conversation is rendered on top of, permanently, since each new
+	// blob is built from the one before it. Item rows are written
+	// regardless, above, for an operator's own forensics; resolveHistory's
+	// own historyReplayable check is what stops a REPLAY from ever reading
+	// them back as if they were part of the conversation.
+	if historyReplayable(resp.Status) {
+		if err := s.savePrefix(ctx, t, assistantMessages); err != nil {
+			s.log.Error("finish turn: save prefix", slog.String("response_id", t.ID), slog.Any("error", err))
+		}
 	}
 }
 

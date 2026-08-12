@@ -76,6 +76,30 @@ type resolvedHistory struct {
 	ParentResponseID *string
 }
 
+// historyReplayable reports whether status is a turn's own outcome that a
+// later turn may safely build history on, or a prefix blob may safely
+// cache. translate.StatusCompleted and translate.StatusIncomplete both
+// qualify: a token-budget or content-filter cutoff still delivered real
+// content the client actually read, so the conversation must still be able
+// to continue from it. Every other status - translate.StatusFailed above
+// all, but also the ones a turn never actually reaches through this
+// package's own two create paths today (queued, in_progress, cancelled) -
+// does not: none of them denotes settled, client-visible content, so
+// nothing downstream of this predicate may treat one as if it were part of
+// the conversation. Both call sites that consult this - resolveHistory,
+// refusing to build on such a parent at all, and finishTurn, refusing to
+// write a prefix blob for one - exist because a single caller checking
+// only one of the two leaves the other route to the same content still
+// open.
+func historyReplayable(status string) bool {
+	switch status {
+	case translate.StatusCompleted, translate.StatusIncomplete:
+		return true
+	default:
+		return false
+	}
+}
+
 // errStoreUnavailable is what every store-touching call in this file
 // returns instead of dereferencing a nil store.Store. Deps.Store.Get() is
 // nil both when persistence was never configured at all (store:false is
@@ -241,6 +265,23 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 	chain, err := st.WalkResponseChain(ctx, ownerID, *previousID, s.deps.MaxChainDepth)
 	if err != nil {
 		return resolvedHistory{}, fmt.Errorf("api: resolve history: walk response chain: %w", err)
+	}
+	// chain[0] is the head WalkResponseChain's own anchor hop resolved -
+	// the exact response *previousID* names, never merely some ancestor of
+	// it (WalkResponseChain already returned store.ErrNotFound above if
+	// that hop did not exist or belonged to another owner). A client can
+	// only ever have received real, replayable content from a turn whose
+	// own outcome was successful; building this turn's prompt on one that
+	// was not - failed, still in_progress, queued, or somehow cancelled -
+	// would render generation the client never saw as if it had already
+	// happened. Answering the same way GetResponse already does for a
+	// missing or foreign id (store.ErrNotFound, which errorFromStore maps
+	// to the same 404 as either of those) means a client cannot tell "this
+	// id never existed" apart from "this id exists but never finished
+	// successfully" - not a new distinction for it to react to, the same
+	// tenancy-hiding shape this package already applies elsewhere.
+	if !historyReplayable(string(chain[0].Status)) {
+		return resolvedHistory{}, fmt.Errorf("%w: previous_response_id %q did not reach a successful terminal state", store.ErrNotFound, *previousID)
 	}
 	if chainDepthExceeded(chain, s.deps.MaxChainDepth) {
 		return resolvedHistory{}, fmt.Errorf("%w: response chain exceeds the configured max chain depth of %d",

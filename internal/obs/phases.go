@@ -88,8 +88,15 @@ const (
 // mid-stream, on an otherwise unremarkable running process. One is about the
 // process ending; the other is about one request taking too long.
 //
-// TerminationClientDisconnect, TerminationUpstreamError and
-// TerminationTimeout are not yet called by anything in this tree.
+// TerminationClientDisconnect is used, by internal/api's streaming create
+// handler, for a stream that ends because a write to the client itself
+// failed. TerminationUpstreamError and TerminationTimeout are not yet
+// called by anything in this tree: a stream failing because the UPSTREAM
+// broke (a truncated body, a classified transport error) while the client
+// was still there to receive it reports TerminationFailed instead, through
+// the same response.failed terminator any other failed turn uses, since
+// that is still a real terminating event delivered to a still-connected
+// client, not the no-terminator-at-all shape the other two reasons name.
 const (
 	TerminationCompleted         = "completed"
 	TerminationFailed            = "failed"

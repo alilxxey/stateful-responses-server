@@ -82,8 +82,19 @@ var (
 		Help:      "SSE streams by how they ended.",
 	}, []string{"reason"})
 
-	// StreamsUnterminatedTotal counts streams that never reached
-	// completed, failed or incomplete, including those cut short by shutdown.
+	// StreamsUnterminatedTotal counts streams that never reached completed,
+	// failed or incomplete for a reason not already explained by some
+	// earlier write on that same stream having failed: a handler that
+	// returned without emitting its own terminator while the connection
+	// was still healthy (internal/api's Emitter.Close synthesises one and
+	// counts it here), or one still open when a pod's own shutdown drain
+	// deadline expires (cmd/server adds directly to this same counter). A
+	// client disconnecting mid-stream also ends a stream unterminated, just
+	// as certainly, but is deliberately excluded: it is the ordinary,
+	// expected way the single most common stream ends, already carries its
+	// own dedicated stream_terminations_total{reason=client_disconnect}
+	// counter, and would otherwise swamp the "something in this server
+	// itself is broken" signal this counter exists to isolate.
 	StreamsUnterminatedTotal = factory.NewCounter(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Name:      "streams_unterminated_total",

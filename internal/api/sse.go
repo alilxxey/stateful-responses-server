@@ -10,18 +10,19 @@ import (
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/sseframe"
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
 )
 
-// Terminating event types. Every stream ends with exactly one of them followed
-// by the [DONE] sentinel; a stream that just stops is treated as a hard error
-// by strict clients.
-const (
-	EventResponseCompleted  = "response.completed"
-	EventResponseFailed     = "response.failed"
-	EventResponseIncomplete = "response.incomplete"
-	EventError              = "error"
-)
-
+// Terminating event types are translate.EventResponseCompleted,
+// translate.EventResponseFailed and translate.EventResponseIncomplete, not a
+// second, locally declared set: this package already imports internal/translate
+// everywhere else it touches the wire vocabulary (create.go, create_sync.go,
+// create_stream.go, ...), so nothing here forces a copy the way the reverse
+// direction (internal/translate cannot import internal/api, on pain of a
+// cycle) forces internal/translate's own tests to pin its four event
+// constants against literal strings instead of this package's symbols. A
+// stream that just stops without one of these, followed by the [DONE]
+// sentinel, is treated as a hard error by strict clients.
 var doneFrame = []byte("data: [DONE]\n\n")
 
 // ErrStreamClosed is returned once the emitter has written [DONE].
@@ -133,7 +134,7 @@ func (e *Emitter) EmitRaw(eventType string, seq int64, payload []byte) error {
 	obs.EventsEmittedTotal.WithLabelValues(eventType).Inc()
 
 	switch eventType {
-	case EventResponseCompleted, EventResponseFailed, EventResponseIncomplete:
+	case translate.EventResponseCompleted, translate.EventResponseFailed, translate.EventResponseIncomplete:
 		e.terminated = true
 		obs.StreamTerminationsTotal.WithLabelValues(terminationReason(eventType)).Inc()
 	}
@@ -154,13 +155,26 @@ func (e *Emitter) Comment(text string) error {
 
 // Close finishes the stream. If the handler never emitted a terminator, one is
 // synthesised so the client is never left waiting on a truncated stream.
+//
+// StreamsUnterminatedTotal counts only the case that has no other
+// explanation on record: e.writeErr is still nil, meaning every write this
+// stream has attempted so far has succeeded, and the handler nonetheless
+// reached Close with no real terminator ever delivered - a defect in this
+// server, not in the network under it. Once some earlier write has already
+// failed, the caller's own termination-reason counter (client_disconnect,
+// most often) has already accounted for exactly this stream ending
+// unterminated, for exactly that reason; counting it a second time here,
+// under a metric whose whole purpose is to flag a handler bug, would make
+// the single most common way a stream ends indistinguishable from one.
 func (e *Emitter) Close() error {
 	if e.closed {
 		return nil
 	}
 
 	if !e.terminated {
-		obs.StreamsUnterminatedTotal.Inc()
+		if e.writeErr == nil {
+			obs.StreamsUnterminatedTotal.Inc()
+		}
 		payload := e.FallbackPayload
 		if payload == nil {
 			payload = map[string]any{
@@ -171,7 +185,7 @@ func (e *Emitter) Close() error {
 				},
 			}
 		}
-		if err := e.Emit(EventResponseFailed, e.lastSeq+1, payload); err != nil {
+		if err := e.Emit(translate.EventResponseFailed, e.lastSeq+1, payload); err != nil {
 			e.closed = true
 			e.observeDuration()
 			return err
@@ -222,11 +236,11 @@ func (e *Emitter) flush() error {
 
 func terminationReason(eventType string) string {
 	switch eventType {
-	case EventResponseCompleted:
+	case translate.EventResponseCompleted:
 		return obs.TerminationCompleted
-	case EventResponseFailed:
+	case translate.EventResponseFailed:
 		return obs.TerminationFailed
-	case EventResponseIncomplete:
+	case translate.EventResponseIncomplete:
 		return obs.TerminationIncomplete
 	default:
 		return obs.TerminationUnknown

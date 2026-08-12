@@ -30,14 +30,24 @@ var detachedPersistTimeout = 30 * time.Second
 // the goroutine's own first write typically has not landed yet the moment the
 // process starts shutting down.
 type persistTracker struct {
-	active atomic.Int64
+	active    atomic.Int64
+	scheduled atomic.Int64
 }
 
 // run launches fn as a tracked goroutine: active counts it from the instant
 // this returns, not from whenever the goroutine happens to be scheduled, so a
 // drain call that reads Active() immediately afterward never sees a false
-// zero.
+// zero. scheduled increments in the same call and never decrements again,
+// unlike active: a goroutine that finishes near-instantly (a store:false
+// turn's own finishTurn, which returns before doing any real work) can drop
+// active back to zero before a caller ever gets to observe it having been
+// there at all, racing a check that only samples concurrency rather than
+// counting events. scheduled has no such window - it is a monotonic count
+// of how many times this method has ever been called - so a caller that
+// wants to prove NO call happened at all, not merely "none happen to be
+// running right now", reads Scheduled() instead of Active().
 func (p *persistTracker) run(fn func()) {
+	p.scheduled.Add(1)
 	p.active.Add(1)
 	go func() {
 		defer p.active.Add(-1)
@@ -47,6 +57,12 @@ func (p *persistTracker) run(fn func()) {
 
 // Active reports how many tracked goroutines are currently running.
 func (p *persistTracker) Active() int64 { return p.active.Load() }
+
+// Scheduled reports how many goroutines this tracker has ever launched,
+// regardless of whether they have already finished. See run's own doc
+// comment for why this, not Active, is the deterministic way to prove a
+// call site never scheduled anything at all.
+func (p *persistTracker) Scheduled() int64 { return p.scheduled.Load() }
 
 // Drain waits for every tracked goroutine to finish or ctx to end, whichever
 // comes first, and returns how many were still running at that point - the
@@ -96,4 +112,12 @@ func (s *Server) DrainPersistence(ctx context.Context) int64 {
 // visibility into shutdown's own starting point before Drain is called.
 func (s *Server) ActivePersistence() int64 {
 	return s.persist.Active()
+}
+
+// ScheduledPersistence reports how many detached persistence goroutines
+// this server has ever scheduled, monotonically. See persistTracker.Scheduled's
+// own doc comment for why a caller proving a code path never calls
+// schedulePersist at all needs this rather than ActivePersistence.
+func (s *Server) ScheduledPersistence() int64 {
+	return s.persist.Scheduled()
 }
