@@ -439,12 +439,13 @@ func TestErrorPayloadNeverOmitsFields(t *testing.T) {
 // literal keyed by these constants would fail to compile outright the
 // moment two of them collided, which would hide a swap mutation behind a
 // build error on this file instead of a clean, attributable test failure.
-// EventResponseCompleted, EventResponseFailed, EventResponseIncomplete and
-// EventError are declared a second time, independently, in
-// internal/api/sse.go: this package cannot import internal/api (api already
-// imports translate, so that would be a cycle), so the two constant sets
-// are kept in step by pinning both to the same literal strings rather than
-// by a shared symbol.
+// This package cannot import internal/api (api already imports translate,
+// so that would be a cycle), so pinning against literal strings rather than
+// a shared symbol is the only option available on this side. internal/api's
+// own sse.go carries no independent declaration of these to drift against:
+// it imports this package for EventResponseCompleted, EventResponseFailed
+// and EventResponseIncomplete directly, the same as every other file in
+// that package that touches the wire vocabulary.
 func TestTerminatorConstantsMatchLiteralStrings(t *testing.T) {
 	tests := []struct{ got, want string }{
 		{EventResponseCreated, "response.created"},

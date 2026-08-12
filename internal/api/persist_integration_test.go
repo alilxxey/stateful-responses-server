@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -360,6 +361,122 @@ func TestFinishTurnPersistsFailureStatusAndError(t *testing.T) {
 	}
 	if errObj.Code != translate.CodeServerError || errObj.Message != "upstream exploded" {
 		t.Fatalf("error = %+v, want {Code:%q Message:%q}", errObj, translate.CodeServerError, "upstream exploded")
+	}
+}
+
+// --- a failed turn contributes nothing to a follow-up turn's prompt ---
+
+// TestFinishTurnFailedStatusWritesNoPrefixBlobButKeepsTheItemRow is the
+// direct, single-hop proof behind historyReplayable's gate on savePrefix:
+// a turn whose outcome is StatusFailed must leave prefix_blobs untouched
+// for that response id, while its output item row - kept for an
+// operator's own forensics - still lands exactly as any other turn's would.
+func TestFinishTurnFailedStatusWritesNoPrefixBlobButKeepsTheItemRow(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-failed-no-blob"
+
+	tr := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"hi"}`)
+	outputItem := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		Role: translate.ChatRoleAssistant, Content: []translate.ContentPart{translate.NewOutputText("partial, unseen")},
+	}}
+	assistantMessages := translate.RenderMessages([]translate.HistoryItem{{Item: outputItem}}, translate.RenderOptions{})
+	resp := &translate.Response{
+		Status: translate.StatusFailed,
+		Usage:  translate.UsageFromChat(nil),
+		Error:  &translate.ResponseError{Code: translate.CodeServerError, Message: "the client disconnected before the response completed"},
+	}
+	s.finishTurn(context.Background(), tr, resp, []translate.Item{outputItem}, assistantMessages)
+
+	got, err := db.Store.GetResponse(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("GetResponse: %v", err)
+	}
+	if got.Status != store.StatusFailed {
+		t.Fatalf("Status = %q, want %q", got.Status, store.StatusFailed)
+	}
+
+	if _, err := db.Store.GetPrefixBlob(context.Background(), tr.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetPrefixBlob(%s) err = %v, want store.ErrNotFound: a failed turn must never write a prefix blob", tr.ID, err)
+	}
+
+	items, err := db.Store.ListResponseItems(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems: %v", err)
+	}
+	var foundOutput bool
+	for _, it := range items {
+		if it.Origin == store.OriginOutput {
+			foundOutput = true
+		}
+	}
+	if !foundOutput {
+		t.Fatal("no output item row was persisted: item rows must stay reachable for an operator's own forensics even when the turn failed")
+	}
+}
+
+// TestResolveHistoryRefusesAFailedPreviousResponseButStillReplaysAnIncompleteOne
+// is the two-outcome proof behind historyReplayable's OTHER call site:
+// a follow-up turn naming a FAILED response as previous_response_id must be
+// refused outright - the client cannot tell that apart from the response
+// never having existed at all, the same tenancy-hiding shape this package
+// already uses elsewhere - while one naming an INCOMPLETE response (a
+// token-budget cutoff, real content the client actually received) must
+// still succeed and actually carry that content into the new turn's own
+// rendered messages, not merely avoid erroring.
+func TestResolveHistoryRefusesAFailedPreviousResponseButStillReplaysAnIncompleteOne(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-history-status-filter"
+
+	failedTurn := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"question that never got answered"}`)
+	s.finishTurn(context.Background(), failedTurn, &translate.Response{
+		Status: translate.StatusFailed,
+		Usage:  translate.UsageFromChat(nil),
+		Error:  &translate.ResponseError{Code: translate.CodeServerError, Message: "the client disconnected before the response completed"},
+	}, nil, nil)
+
+	cr := mustDecodeCreateRequest(t, s, fmt.Sprintf(`{"model":"m","input":"go on","previous_response_id":%q}`, failedTurn.ID))
+	_, apiErr := s.openTurn(context.Background(), owner, "b", cr)
+	if apiErr == nil {
+		t.Fatal("openTurn(previous_response_id = a FAILED turn) apiErr = nil, want a real error: a client must never be able to build a prompt on a turn it never actually received")
+	}
+	// The same 404 a missing or foreign previous_response_id already
+	// answers with (errorFromStore's own mapping of store.ErrNotFound): a
+	// client asking to continue a turn it never actually received an
+	// answer from must not be able to tell that apart from one that never
+	// existed at all.
+	if apiErr.status != http.StatusNotFound {
+		t.Fatalf("openTurn(previous_response_id = a FAILED turn) status = %d, want %d", apiErr.status, http.StatusNotFound)
+	}
+	if apiErr.code != translate.CodeNotFound {
+		t.Fatalf("openTurn(previous_response_id = a FAILED turn) code = %q, want %q", apiErr.code, translate.CodeNotFound)
+	}
+
+	incompleteOutput := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		Role: translate.ChatRoleAssistant, Content: []translate.ContentPart{translate.NewOutputText("truncated but delivered")},
+	}}
+	incompleteMessages := translate.RenderMessages([]translate.HistoryItem{{Item: incompleteOutput}}, translate.RenderOptions{})
+	incompleteTurn := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"a question that ran out of budget"}`)
+	s.finishTurn(context.Background(), incompleteTurn, &translate.Response{
+		Status:            translate.StatusIncomplete,
+		Usage:             translate.UsageFromChat(nil),
+		IncompleteDetails: &translate.IncompleteDetails{Reason: translate.IncompleteReasonMaxOutputTokens},
+	}, []translate.Item{incompleteOutput}, incompleteMessages)
+
+	tr2 := mustOpenTurn(t, s, owner, "b", fmt.Sprintf(`{"model":"m","input":"go on","previous_response_id":%q}`, incompleteTurn.ID))
+	var foundIncompleteAnswer bool
+	for _, m := range tr2.Messages {
+		if m.Role != translate.ChatRoleAssistant {
+			continue
+		}
+		var text string
+		if json.Unmarshal(m.Content, &text) == nil && text == "truncated but delivered" {
+			foundIncompleteAnswer = true
+		}
+	}
+	if !foundIncompleteAnswer {
+		t.Fatalf("tr2.Messages = %+v, want the incomplete turn's own delivered content replayed into it", tr2.Messages)
 	}
 }
 

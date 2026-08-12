@@ -76,14 +76,15 @@ func newSingleStepFakeUpstream(t *testing.T, model string, step fakeupstream.Ste
 
 // syncStore is a store.Store recording every response row createSync's own
 // call chain writes through openTurn and the detached finishTurn goroutine,
-// with a channel a test can wait on instead of polling. The signal fires on
-// PutPrefixBlob, not on SetResponseStatus: finishTurn runs savePrefix LAST,
-// after the item write, the usage write and the terminal status write, on
-// both the success and the failure path regardless of contentWritten (see
-// finishTurn's own doc comment) - so one signal there means the WHOLE
-// sequence has already landed, not merely its first write, the same
-// reasoning create_sync_integration_test.go's signalingStore already applies
-// against a real Postgres.
+// with a channel a test can wait on instead of polling. finishTurn's own
+// last store call is PutPrefixBlob for a turn whose outcome is one
+// historyReplayable allows (savePrefix runs), but SetResponseStatus for one
+// it does not (savePrefix never runs at all - see finishTurn's own doc
+// comment on why a failed turn must never cache a prefix): waiting on
+// PutPrefixBlob alone would time out forever on exactly the failure
+// scenarios this store exists to observe, so the signal fires from
+// whichever of the two calls turns out to be finishTurn's actual last one,
+// decided the same way finishTurn itself decides it.
 type syncStore struct {
 	testpg.PanicStore
 
@@ -125,6 +126,17 @@ func (s *syncStore) SetResponseStatus(_ context.Context, _, _ string, upd store.
 	s.mu.Lock()
 	s.statuses = append(s.statuses, upd)
 	s.mu.Unlock()
+	if !historyReplayable(string(upd.Status)) {
+		// finishTurn's own historyReplayable gate means savePrefix - and
+		// therefore PutPrefixBlob, this store's other signal - never runs
+		// for this outcome at all, so this status write is the last call
+		// finishTurn will ever make; nothing after this point could send
+		// the signal otherwise.
+		select {
+		case s.done <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 

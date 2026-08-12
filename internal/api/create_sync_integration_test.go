@@ -75,25 +75,39 @@ func blobKind(t *testing.T, db *testpg.DB, responseID string) store.BlobKind {
 }
 
 // signalingStore wraps a real *store.Postgres and closes a slot on done the
-// moment PutPrefixBlob returns - finishTurn's own LAST step (see its doc
-// comment: item write, usage, terminal status, then savePrefix) on both the
-// success and the failure path alike, since finishTurn runs savePrefix
-// regardless of contentWritten. Waiting on that one signal is therefore
-// waiting for the detached goroutine's entire sequence to have landed in
-// Postgres, not merely its first write - which matters here specifically
-// because the next turn's own history resolution depends on the previous
-// turn's output items (and, on the fast path, its prefix blob) already
-// being durable.
+// moment finishTurn's own actual last write for this outcome returns:
+// PutPrefixBlob for a turn whose status historyReplayable allows, since
+// savePrefix runs for it, or SetResponseStatus for one it does not, since
+// savePrefix - and PutPrefixBlob along with it - never runs at all for a
+// turn a follow-up must not be able to inherit a prefix from (see
+// finishTurn's own doc comment). Waiting on whichever of the two actually
+// fires is therefore waiting for the detached goroutine's entire sequence
+// to have landed in Postgres, not merely its first write - which matters
+// here specifically because the next turn's own history resolution depends
+// on the previous turn's output items (and, on the fast path, its prefix
+// blob) already being durable.
 type signalingStore struct {
 	*store.Postgres
 	done chan struct{}
 }
 
-func (s *signalingStore) PutPrefixBlob(ctx context.Context, blob store.PrefixBlob) error {
-	err := s.Postgres.PutPrefixBlob(ctx, blob)
+func (s *signalingStore) signal() {
 	select {
 	case s.done <- struct{}{}:
 	default:
+	}
+}
+
+func (s *signalingStore) PutPrefixBlob(ctx context.Context, blob store.PrefixBlob) error {
+	err := s.Postgres.PutPrefixBlob(ctx, blob)
+	s.signal()
+	return err
+}
+
+func (s *signalingStore) SetResponseStatus(ctx context.Context, ownerID, id string, upd store.StatusUpdate) error {
+	err := s.Postgres.SetResponseStatus(ctx, ownerID, id, upd)
+	if !historyReplayable(string(upd.Status)) {
+		s.signal()
 	}
 	return err
 }
@@ -103,7 +117,7 @@ func (s *signalingStore) waitForFinishTurn(t *testing.T) {
 	select {
 	case <-s.done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for finishTurn's detached goroutine to finish (savePrefix never ran)")
+		t.Fatal("timed out waiting for finishTurn's detached goroutine to finish")
 	}
 }
 

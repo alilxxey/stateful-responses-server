@@ -425,26 +425,40 @@ func TestCreateStreamingTruncatedUpstreamReportsFailedNotCompleted(t *testing.T)
 		t.Fatalf("read body: %v", err)
 	}
 	events := parseSSE(t, raw)
-	if len(events) == 0 {
-		t.Fatal("no events parsed at all: the test's own setup is suspect, not just the assertions below")
-	}
 
-	last := events[len(events)-1]
-	if last.Type != "[DONE]" {
-		t.Fatalf("last frame type = %q, want the [DONE] sentinel: every stream must still end with exactly one terminator followed by it", last.Type)
+	// The exact type sequence fakeupstream.ModelTruncate's own two chunks
+	// (a role-only opener, contributing nothing, then one content delta)
+	// produce: open a message, one delta, then acc.Close's own close-out
+	// (no finish_reason chunk ever arrived, so the item closes completed,
+	// per Accumulator.Close's own documented default), then the
+	// terminator - response.failed, never response.completed - and the
+	// sentinel.
+	wantTypes := []string{
+		translate.EventResponseCreated,
+		translate.EventResponseInProgress,
+		translate.EventOutputItemAdded,
+		translate.EventContentPartAdded,
+		translate.EventOutputTextDelta,
+		translate.EventOutputTextDone,
+		translate.EventContentPartDone,
+		translate.EventOutputItemDone,
+		translate.EventResponseFailed,
+		"[DONE]",
 	}
-	terminator := events[len(events)-2]
-	if terminator.Type != translate.EventResponseFailed {
-		t.Fatalf("terminating event type = %q, want %q: a truncated upstream reply must never be reported as a clean finish",
-			terminator.Type, translate.EventResponseFailed)
-	}
-	for _, e := range events {
-		if e.Type == translate.EventResponseCompleted {
-			t.Fatalf("a response.completed event was emitted for a stream the upstream truncated: %+v", e)
-		}
+	if got := eventTypes(events); !stringSlicesEqual(got, wantTypes) {
+		t.Fatalf("event type sequence = %v, want %v (full body=%s)", got, wantTypes, raw)
 	}
 	requireSequenceNumbersAreExactlyOneToN(t, events)
 
+	const wantPartialText = "Connection drops before this reply finishes"
+
+	var deltaPayload translate.OutputTextDeltaPayload
+	decodeField(t, events[4], "delta", &deltaPayload.Delta)
+	if deltaPayload.Delta != wantPartialText {
+		t.Fatalf("output_text.delta delta = %q, want %q", deltaPayload.Delta, wantPartialText)
+	}
+
+	terminator := events[len(events)-2]
 	resp := decodeResponse(t, terminator)
 	if resp.Status != translate.StatusFailed {
 		t.Fatalf("terminal response.status = %q, want %q", resp.Status, translate.StatusFailed)
@@ -452,16 +466,16 @@ func TestCreateStreamingTruncatedUpstreamReportsFailedNotCompleted(t *testing.T)
 	if resp.Error == nil || resp.Error.Code != translate.CodeServerError {
 		t.Fatalf("terminal response.error = %+v, want a server_error object", resp.Error)
 	}
-	// The two content chunks fakeupstream.ModelTruncate sent before dying
-	// were genuinely delivered to the client (they show up earlier in
-	// events, checked above by the full type-sequence walk); the terminal
-	// snapshot's own output must still carry that same partial text, since
-	// what gets persisted has to equal what the client actually received.
-	if len(resp.Output) != 1 || resp.Output[0].Message == nil {
+	// What the client actually received on the wire (the delta above) must
+	// equal what the terminal snapshot's own output claims, and both must
+	// equal what actually reaches the store: three independent readings of
+	// the same partial sentence that must all agree, not merely each be
+	// individually non-empty.
+	if len(resp.Output) != 1 || resp.Output[0].Message == nil || len(resp.Output[0].Message.Content) == 0 {
 		t.Fatalf("terminal response.output = %+v, want the one partially-streamed message item", resp.Output)
 	}
-	if text := resp.Output[0].Message.Content[0].Text; text == "" {
-		t.Fatal("terminal response.output[0] carries no text at all, want the partial content the client already received")
+	if text := resp.Output[0].Message.Content[0].Text; text != wantPartialText {
+		t.Fatalf("terminal response.output[0] text = %q, want %q (the exact wire delta above)", text, wantPartialText)
 	}
 
 	st.waitForFinishTurn(t)
@@ -471,6 +485,23 @@ func TestCreateStreamingTruncatedUpstreamReportsFailedNotCompleted(t *testing.T)
 	}
 	if len(gotStatus.Error) == 0 {
 		t.Fatal("stored Error is empty, want the classified failure object")
+	}
+
+	var foundStoredItem bool
+	for _, it := range st.appendedItems() {
+		if it.Origin != store.OriginOutput {
+			continue
+		}
+		storedItem, err := translate.FromStored(it.Type, it.Payload)
+		if err != nil {
+			t.Fatalf("decode stored output item: %v (type=%s payload=%s)", err, it.Type, it.Payload)
+		}
+		if storedItem.Message != nil && len(storedItem.Message.Content) > 0 && storedItem.Message.Content[0].Text == wantPartialText {
+			foundStoredItem = true
+		}
+	}
+	if !foundStoredItem {
+		t.Fatalf("no appended output item carries exactly %q: the stored item must equal both the wire delta and the terminal snapshot", wantPartialText)
 	}
 }
 
@@ -542,6 +573,7 @@ func TestCreateStreamingClientDisconnectMidGenerationStopsCleanly(t *testing.T) 
 
 	disconnectBefore := obstest.CounterValue(t, "client_disconnect_midstream_total", nil)
 	reasonBefore := obstest.CounterValue(t, "stream_terminations_total", map[string]string{"reason": obs.TerminationClientDisconnect})
+	unterminatedBefore := obstest.CounterValue(t, "streams_unterminated_total", nil)
 
 	body := `{"model":"disconnect-model","store":true,"stream":true,"input":[{"role":"user","content":"go on"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
@@ -576,6 +608,14 @@ func TestCreateStreamingClientDisconnectMidGenerationStopsCleanly(t *testing.T) 
 	if reasonAfter != reasonBefore+1 {
 		t.Fatalf("stream_terminations_total{reason=client_disconnect} = %v, want %v", reasonAfter, reasonBefore+1)
 	}
+	// A client disconnecting is the ordinary, most common way a stream
+	// ends, already fully accounted for by the two counters just checked;
+	// it must NOT also move streams_unterminated_total, which exists to
+	// flag a defect in this server, not a caller hanging up.
+	unterminatedAfter := obstest.CounterValue(t, "streams_unterminated_total", nil)
+	if unterminatedAfter != unterminatedBefore {
+		t.Fatalf("streams_unterminated_total moved by %v on a client disconnect, want 0: that counter must stay reserved for a handler bug", unterminatedAfter-unterminatedBefore)
+	}
 
 	if gate.Active() != 0 {
 		t.Fatalf("StreamGate.Active() = %d after the disconnected stream ended, want 0: the slot must still be released", gate.Active())
@@ -598,31 +638,51 @@ func TestCreateStreamingClientDisconnectMidGenerationStopsCleanly(t *testing.T) 
 	if err := json.Unmarshal(gotStatus.Error, &errObj); err != nil {
 		t.Fatalf("decode stored error: %v (raw=%s)", err, gotStatus.Error)
 	}
-	if errObj.Message != disconnectError.Message {
-		t.Fatalf("stored error.message = %q, want %q", errObj.Message, disconnectError.Message)
+	// The literal text, not disconnectError.Message: this assertion exists
+	// to guard that literal, so taking its own expectation from the symbol
+	// it guards would make it pass even if the message text changed to
+	// something else disconnectError still happened to define.
+	const wantDisconnectMessage = "the client disconnected before the response completed"
+	if errObj.Message != wantDisconnectMessage {
+		t.Fatalf("stored error.message = %q, want %q", errObj.Message, wantDisconnectMessage)
 	}
 
-	blob := st.lastBlob()
-	blobRaw, err := store.DecompressBlob(nil, blob.Body)
-	if err != nil {
-		t.Fatalf("decompress stored prefix blob: %v", err)
-	}
-	messages, err := translate.UnmarshalMessages(blobRaw)
-	if err != nil {
-		t.Fatalf("unmarshal stored prefix messages: %v (raw=%s)", err, blobRaw)
-	}
-	var foundPartialAnswer bool
-	for _, m := range messages {
-		if m.Role != translate.ChatRoleAssistant {
+	// The item row IS kept, for an operator's own forensics - finishTurn's
+	// own content-write step is unconditional, gated only on contentWritten,
+	// never on historyReplayable. Exactly "hello " (with its trailing
+	// space), not merely containing "hello": the mux above sends "hello "
+	// as its own complete chunk and "world" as a second chunk this loop
+	// never reaches at all, since the write failure lands on the very
+	// first chunk's own first emitted event and breaks the loop before
+	// stream.Next() is ever called a second time.
+	const wantPartialText = "hello "
+	var foundPartialItem bool
+	for _, it := range st.appendedItems() {
+		if it.Origin != store.OriginOutput {
 			continue
 		}
-		var text string
-		if json.Unmarshal(m.Content, &text) == nil && strings.Contains(text, "hello") {
-			foundPartialAnswer = true
+		storedItem, err := translate.FromStored(it.Type, it.Payload)
+		if err != nil {
+			t.Fatalf("decode stored output item: %v (type=%s payload=%s)", err, it.Type, it.Payload)
+		}
+		if storedItem.Message != nil && len(storedItem.Message.Content) > 0 && storedItem.Message.Content[0].Text == wantPartialText {
+			foundPartialItem = true
 		}
 	}
-	if !foundPartialAnswer {
-		t.Fatalf("stored prefix messages = %s, want the partial assistant text the client actually received before disconnecting", blobRaw)
+	if !foundPartialItem {
+		t.Fatalf("no output item row carries exactly %q: it must still be kept for an operator's own forensics even though replay must ignore it", wantPartialText)
+	}
+
+	// The one guarantee this whole scenario exists to prove: NO prefix
+	// blob exists for this turn at all. A blob is what the NEXT turn's own
+	// render reads without ever touching an item row again; writing one
+	// here would make the content the client never received the starting
+	// point for every turn built on this one, permanently, since each
+	// later blob is derived from the one before it.
+	if len(st.blobs) != 0 {
+		t.Fatalf("a prefix blob was written for a disconnected turn (%d blob(s), kind=%v): "+
+			"a disconnected turn must never contribute a prefix a follow-up turn could inherit",
+			len(st.blobs), st.blobs[0].Kind)
 	}
 }
 
@@ -842,8 +902,17 @@ func TestCreateStreamingStoreFalseNeverTouchesStoreOrSchedulesPersistence(t *tes
 	if remaining := s.DrainPersistence(drainCtx); remaining != 0 {
 		t.Fatalf("DrainPersistence abandoned %d goroutines, want 0", remaining)
 	}
-	if got := s.ActivePersistence(); got != 0 {
-		t.Fatalf("ActivePersistence() = %d, want 0: a store:false stream must never schedule finishTurn at all", got)
+	// ScheduledPersistence, not ActivePersistence: a store:false turn's own
+	// finishTurn (if it were ever scheduled at all) returns almost
+	// instantly - it does nothing but check t.Req.Store and bail - so a
+	// concurrency sample taken after the request has already finished can
+	// read 0 whether or not schedulePersist was ever called, racing the
+	// very thing this test exists to prove never happens. Scheduled is
+	// monotonic and counts the call itself, not how long its goroutine
+	// happened to still be running when this line executes, so this holds
+	// with no sleep and no timing assumption either way.
+	if got := s.ScheduledPersistence(); got != 0 {
+		t.Fatalf("ScheduledPersistence() = %d, want 0: a store:false stream must never call schedulePersist at all", got)
 	}
 }
 
@@ -919,5 +988,140 @@ func TestCreateStreamingReasoningScenarioEmitsReasoningEventFamily(t *testing.T)
 	const wantAnswer = "Here is the answer."
 	if len(completed.Output[1].Message.Content) != 1 || completed.Output[1].Message.Content[0].Text != wantAnswer {
 		t.Fatalf("output[1] message content = %+v, want one part carrying %q", completed.Output[1].Message.Content, wantAnswer)
+	}
+}
+
+// --- the fallback terminator Close synthesises on a healthy connection ---
+
+// TestCreateStreamingSentinelOnlyWriteFailureCountsAsDisconnectAndIsLogged
+// is the narrow probe I3 exists for: a client that received every real
+// event, including the actual terminator, and then vanished in the instant
+// before the trailing [DONE] sentinel went out. That last write happens
+// inside the deferred Close call, after every other call site in this
+// function has already returned - a bare `defer emitter.Close()` with no
+// error handling of its own would let this exact failure vanish with
+// nothing counted and nothing logged.
+func TestCreateStreamingSentinelOnlyWriteFailureCountsAsDisconnectAndIsLogged(t *testing.T) {
+	_, upURL := startFakeUpstream(t)
+	st := newSyncStore()
+	s := newCreateStreamTestServer(t, upURL, st, nil)
+
+	disconnectBefore := obstest.CounterValue(t, "client_disconnect_midstream_total", nil)
+	reasonBefore := obstest.CounterValue(t, "stream_terminations_total", map[string]string{"reason": obs.TerminationClientDisconnect})
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"stream":true,"input":[{"role":"user","content":"hi"}]}`, fakeupstream.ModelText)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+goodBearer)
+
+	// Allows exactly the 9 real SSE events fakeupstream.ModelText's own
+	// textScenario produces - including the real response.completed
+	// terminator - then fails only the 10th write, the [DONE] sentinel
+	// itself.
+	fw := newFailAfterWriter(9)
+	s.Handler().ServeHTTP(fw, req)
+
+	if fw.writes != 10 {
+		t.Fatalf("writer saw %d Write calls, want exactly 10 (9 real events, then the one sentinel write that fails)", fw.writes)
+	}
+	if !bytes.Contains(fw.buf.Bytes(), []byte(translate.EventResponseCompleted)) {
+		t.Fatalf("the real terminator never reached the client at all: %s", fw.buf.Bytes())
+	}
+	if bytes.Contains(fw.buf.Bytes(), []byte("[DONE]")) {
+		t.Fatal("the [DONE] sentinel is present in the client's own buffer even though its write was scripted to fail")
+	}
+
+	disconnectAfter := obstest.CounterValue(t, "client_disconnect_midstream_total", nil)
+	if disconnectAfter != disconnectBefore+1 {
+		t.Fatalf("client_disconnect_midstream_total = %v, want %v: a failed sentinel write is the one signal a deferred, error-discarding Close would otherwise lose entirely", disconnectAfter, disconnectBefore+1)
+	}
+	reasonAfter := obstest.CounterValue(t, "stream_terminations_total", map[string]string{"reason": obs.TerminationClientDisconnect})
+	if reasonAfter != reasonBefore+1 {
+		t.Fatalf("stream_terminations_total{reason=client_disconnect} = %v, want %v", reasonAfter, reasonBefore+1)
+	}
+
+	// The turn's own outcome was already decided, correctly, by the
+	// terminator that DID reach the client before the sentinel write
+	// failed: schedulePersist runs synchronously inside terminate, before
+	// the deferred Close (and its own possible failure) is ever reached,
+	// so a lost sentinel does not retroactively change what gets persisted.
+	st.waitForFinishTurn(t)
+	gotStatus := st.lastStatus()
+	if gotStatus.Status != store.StatusCompleted {
+		t.Fatalf("stored Status = %q, want %q: the client already received the real, successful terminator before the sentinel write failed", gotStatus.Status, store.StatusCompleted)
+	}
+}
+
+// TestFallbackStreamPayloadCarriesAWrappedFailedSnapshotNotABareError drives
+// the exact mechanism createStreaming wires into Emitter.FallbackPayload
+// (fallbackStreamPayload itself, not a re-implementation of it) through the
+// one path that actually reaches it: Close running with no terminator ever
+// emitted, the shape a handler that returned early or panicked on an
+// otherwise healthy connection leaves behind. Without the
+// ResponseSnapshotPayload wrapping this function applies, the synthesised
+// frame's fields would splice straight to the top level with no "response"
+// key at all - a client cannot read a response object that was never
+// there - and without a genuinely failed status and a real error object to
+// match the response.failed event type Close always uses for it, a client
+// that DOES receive the frame reads a status field that disagrees with the
+// event carrying it.
+func TestFallbackStreamPayloadCarriesAWrappedFailedSnapshotNotABareError(t *testing.T) {
+	tr := &turn{
+		ID: "resp_fallback_1", OwnerID: "owner-1", Bearer: "bearer-1",
+		CreatedAt: time.Now().UTC(),
+		Req:       &createRequest{Store: false, Stream: true, Req: &translate.ResponseRequest{Model: "fallback-model"}},
+		Assemble:  translate.AssembleOptions{ID: "resp_fallback_1", Model: "fallback-model"},
+	}
+
+	unterminatedBefore := obstest.CounterValue(t, "streams_unterminated_total", nil)
+
+	rec := httptest.NewRecorder()
+	emitter := NewEmitter(rec, nil)
+	emitter.FallbackPayload = fallbackStreamPayload(tr)
+
+	// No Emit call at all before Close: this is exactly the "the handler
+	// never reached its own terminal switch" shape on a connection nothing
+	// has yet reported broken - Close has no real terminator to work from
+	// and must synthesise its entire wire output from FallbackPayload alone.
+	if err := emitter.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// The positive control for streams_unterminated_total's own gate
+	// (sse.go's Close checks e.writeErr == nil before counting): nothing
+	// here ever failed a write, so this genuinely is the "something in
+	// this server itself is broken" shape that counter exists to flag,
+	// unlike a client disconnect, which must NOT move it.
+	if got := obstest.CounterValue(t, "streams_unterminated_total", nil); got != unterminatedBefore+1 {
+		t.Fatalf("streams_unterminated_total = %v, want %v: a handler reaching Close with no write ever failed and no terminator ever emitted is exactly the bug shape this counter exists to catch", got, unterminatedBefore+1)
+	}
+
+	events := parseSSE(t, rec.Body.Bytes())
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want exactly 2 (the synthesised terminator, then [DONE]) (body=%s)", events, rec.Body.Bytes())
+	}
+	terminator := events[0]
+	if terminator.Type != translate.EventResponseFailed {
+		t.Fatalf("synthesised terminator type = %q, want %q", terminator.Type, translate.EventResponseFailed)
+	}
+	if terminator.Seq != 1 {
+		t.Fatalf("synthesised terminator sequence_number = %d, want 1", terminator.Seq)
+	}
+	if _, ok := terminator.Fields["response"]; !ok {
+		t.Fatalf("synthesised terminator carries no \"response\" key at all: %s", rec.Body.Bytes())
+	}
+
+	resp := decodeResponse(t, terminator)
+	if resp.ID != tr.ID {
+		t.Fatalf("response.id = %q, want %q", resp.ID, tr.ID)
+	}
+	if resp.Status != translate.StatusFailed {
+		t.Fatalf("response.status = %q, want %q: the synthesised terminator's own event type is response.failed, and its payload must not disagree", resp.Status, translate.StatusFailed)
+	}
+	if resp.Error == nil || resp.Error.Code != translate.CodeServerError || resp.Error.Message == "" {
+		t.Fatalf("response.error = %+v, want a real server_error object with a non-empty message, not nil", resp.Error)
+	}
+
+	if events[1].Type != "[DONE]" {
+		t.Fatalf("last frame type = %q, want the [DONE] sentinel", events[1].Type)
 	}
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
 )
 
 // TestTerminationReasonMatchesObsConstants pins the private mapping
@@ -20,9 +21,9 @@ func TestTerminationReasonMatchesObsConstants(t *testing.T) {
 		eventType string
 		want      string
 	}{
-		{"completed", EventResponseCompleted, obs.TerminationCompleted},
-		{"failed", EventResponseFailed, obs.TerminationFailed},
-		{"incomplete", EventResponseIncomplete, obs.TerminationIncomplete},
+		{"completed", translate.EventResponseCompleted, obs.TerminationCompleted},
+		{"failed", translate.EventResponseFailed, obs.TerminationFailed},
+		{"incomplete", translate.EventResponseIncomplete, obs.TerminationIncomplete},
 		{"unrecognised", "response.something_new", obs.TerminationUnknown},
 	}
 	for _, c := range cases {
@@ -45,9 +46,9 @@ func TestEmitRecordsTerminationUnderObsConstant(t *testing.T) {
 		eventType string
 		reason    string
 	}{
-		{"completed", EventResponseCompleted, obs.TerminationCompleted},
-		{"failed", EventResponseFailed, obs.TerminationFailed},
-		{"incomplete", EventResponseIncomplete, obs.TerminationIncomplete},
+		{"completed", translate.EventResponseCompleted, obs.TerminationCompleted},
+		{"failed", translate.EventResponseFailed, obs.TerminationFailed},
+		{"incomplete", translate.EventResponseIncomplete, obs.TerminationIncomplete},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
