@@ -8,6 +8,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,11 +60,16 @@ func fxCallOut(callID, output string) translate.Item {
 
 // fixtureTurn is one response's own input and output items, kept alongside
 // the response id so both the store fixture and the independently computed
-// expectation can be built from the same slice.
+// expectation can be built from the same slice. instructions mirrors
+// store.NewResponse.Instructions; only the root turn's own value is ever
+// rendered (see AppendMessages' own rule that Instructions applies to a
+// conversation's very first turn only), but it is stored on every turn
+// that sets it, the same as a real client resending the same field would.
 type fixtureTurn struct {
-	id     string
-	input  []translate.Item
-	output []translate.Item
+	id           string
+	instructions *string
+	input        []translate.Item
+	output       []translate.Item
 }
 
 // historyItems returns ft's own items in replay order (input then output,
@@ -90,6 +96,17 @@ func chainHistoryItems(turns []fixtureTurn) []translate.HistoryItem {
 	return out
 }
 
+// chainRenderOptions is chainHistoryItems' own Instructions counterpart:
+// the root turn's own value, which is the only one a real conversation
+// ever renders (see fixtureTurn's own doc comment). opts is the caller's
+// drift-callback wiring; only Instructions is overridden here.
+func chainRenderOptions(turns []fixtureTurn, opts translate.RenderOptions) translate.RenderOptions {
+	if len(turns) > 0 {
+		opts.Instructions = turns[0].instructions
+	}
+	return opts
+}
+
 // mustStoreTurn persists one fixtureTurn's items through the real store,
 // via translate.ToStored, the same conversion the request path uses.
 func mustStoreTurn(t *testing.T, ctx context.Context, st store.Store, owner string, ft fixtureTurn) {
@@ -112,6 +129,9 @@ func mustStoreTurn(t *testing.T, ctx context.Context, st store.Store, owner stri
 	for i, it := range ft.output {
 		add(store.OriginOutput, i, it)
 	}
+	if len(batch) == 0 {
+		return
+	}
 	if err := st.AppendItems(ctx, batch); err != nil {
 		t.Fatalf("AppendItems(%s): %v", ft.id, err)
 	}
@@ -127,6 +147,7 @@ func mustStoreChain(t *testing.T, ctx context.Context, st store.Store, owner str
 		if _, err := st.CreateResponse(ctx, store.NewResponse{
 			ID: id, OwnerID: owner, Model: "test-model", Status: store.StatusCompleted,
 			PreviousResponseID: prev,
+			Instructions:       ft.instructions,
 		}); err != nil {
 			t.Fatalf("CreateResponse(%s): %v", id, err)
 		}
@@ -143,9 +164,13 @@ func mustStoreChain(t *testing.T, ctx context.Context, st store.Store, owner str
 // internal/store's own lower-level tests use (those are testing storage
 // plumbing, not rendering correctness). opts is shared with whatever
 // computed the expectation the caller compares against, so both sides
-// render under the same drift-callback behaviour.
+// render under the same drift-callback behaviour; its own Instructions
+// field is overridden from turns[0], the same rule chainRenderOptions
+// applies for the ground-truth side of the same comparison.
 func mustWritePrefixChain(t *testing.T, ctx context.Context, st store.Store, turns []fixtureTurn, opts translate.RenderOptions) {
 	t.Helper()
+	opts = chainRenderOptions(turns, opts)
+
 	var running []translate.ChatMessage
 	var parent *string
 	for i, ft := range turns {
@@ -182,21 +207,20 @@ func mustWritePrefixChain(t *testing.T, ctx context.Context, st store.Store, tur
 	}
 }
 
-// standardConversation returns a three-turn fixture exercising every item
-// kind rebuildFromItems/rebuildFromPrefix must agree on: a plain user/
-// assistant turn, a turn with parallel tool calls answered in the next
-// turn's own input (the ordinary shape where a call's function_call item
-// and its function_call_output land in different responses), and a closing
-// turn. No Instructions: RenderOptions.Instructions is a per-request field
-// this rebuild layer never has access to when replaying stored items (see
-// history.go's own rebuildFromItems doc comment), so a fixture that used it
-// would make the fast and slow paths diverge for a reason unrelated to
-// what this file actually tests.
+// standardConversation returns a three-turn fixture exercising every field
+// rebuildFromItems/rebuildFromPrefix must agree on: a leading Instructions
+// message (the field a from-items rebuild has no other way to recover; see
+// history.go's own rebuildFromItems doc comment), a turn with parallel tool
+// calls answered in the next turn's own input (the ordinary shape where a
+// call's function_call item and its function_call_output land in different
+// responses), and a closing turn.
 func standardConversation(prefix string) []fixtureTurn {
+	instructions := "You are a terse weather assistant. Always answer in Fahrenheit."
 	return []fixtureTurn{
 		{
-			id:    prefix + "-r1",
-			input: []translate.Item{fxMsg(translate.ChatRoleUser, "What's the weather in NYC and SF?")},
+			id:           prefix + "-r1",
+			instructions: &instructions,
+			input:        []translate.Item{fxMsg(translate.ChatRoleUser, "What's the weather in NYC and SF?")},
 			output: []translate.Item{
 				fxReasoning("Two independent lookups, one per city."),
 				fxCall(prefix+"-call-nyc", "get_weather", `{"city":"nyc"}`),
@@ -234,6 +258,19 @@ func failOnDrift(t *testing.T) translate.RenderOptions {
 	}
 }
 
+// mustWalkResponseChain is the owner-filtered chain resolveHistory itself
+// always walks first; tests that call rebuildFromPrefix or rebuildFromItems
+// directly (rather than through resolveHistory) need to build the same
+// input by hand.
+func mustWalkResponseChain(t *testing.T, ctx context.Context, st store.Store, owner, headID string, maxDepth int) []store.ChainEntry {
+	t.Helper()
+	chain, err := st.WalkResponseChain(ctx, owner, headID, maxDepth)
+	if err != nil {
+		t.Fatalf("WalkResponseChain: %v", err)
+	}
+	return chain
+}
+
 // --- the property this whole task exists to prove ---
 
 // TestPrefixAndItemRebuildAgreeByteForByte drives resolveHistory's two
@@ -242,11 +279,14 @@ func failOnDrift(t *testing.T) translate.RenderOptions {
 // guarantee an upstream prefix-cache hit depends on, verified against a
 // real recursive WalkPrefixChain/WalkResponseChain, not a mock that could
 // agree with the test's own expectations without ever exercising the SQL
-// this depends on.
+// this depends on. standardConversation's own leading Instructions message
+// is what makes this comparison able to see a rebuild that silently drops
+// it: dropping the same message from only one path would previously have
+// left this test green, since neither path ever rendered one at all.
 func TestPrefixAndItemRebuildAgreeByteForByte(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const owner = "owner-prefix-item-agree"
 
 	turns := standardConversation("agree")
@@ -254,8 +294,9 @@ func TestPrefixAndItemRebuildAgreeByteForByte(t *testing.T) {
 	mustWritePrefixChain(t, ctx, db.Store, turns, failOnDrift(t))
 
 	headID := turns[len(turns)-1].id
+	chain := mustWalkResponseChain(t, ctx, db.Store, owner, headID, 50)
 
-	viaPrefix, err := s.rebuildFromPrefix(ctx, headID)
+	viaPrefix, err := s.rebuildFromPrefix(ctx, chain)
 	if err != nil {
 		t.Fatalf("rebuildFromPrefix: %v", err)
 	}
@@ -266,10 +307,6 @@ func TestPrefixAndItemRebuildAgreeByteForByte(t *testing.T) {
 		t.Fatalf("rebuildFromPrefix: PrefixChainLen = %d, want %d (one blob per turn)", viaPrefix.PrefixChainLen, len(turns))
 	}
 
-	chain, err := db.Store.WalkResponseChain(ctx, owner, headID, 50)
-	if err != nil {
-		t.Fatalf("WalkResponseChain: %v", err)
-	}
 	viaItemsMessages, viaItemsCount, err := s.rebuildFromItems(ctx, owner, chain)
 	if err != nil {
 		t.Fatalf("rebuildFromItems: %v", err)
@@ -301,15 +338,20 @@ func TestPrefixAndItemRebuildAgreeByteForByte(t *testing.T) {
 	}
 
 	// Setup check: prove this fixture actually exercises a multi-turn,
-	// multi-role, tool-bearing conversation, so the byte/hash equality
-	// above is not vacuously true over a trivial render. See the six
-	// measured hazards this project tracks for exactly this failure mode.
+	// multi-role, tool-bearing, instructions-bearing conversation, so the
+	// byte/hash equality above is not vacuously true over a trivial
+	// render. A rebuild that silently dropped the leading system message
+	// from one path only would fail here on roles[ChatRoleSystem] alone,
+	// well before the byte comparison above even ran.
 	var decoded []translate.ChatMessage
 	if err := json.Unmarshal(itemsBytes, &decoded); err != nil {
 		t.Fatalf("Unmarshal rendered conversation: %v", err)
 	}
-	if len(decoded) < 6 {
-		t.Fatalf("rendered conversation has only %d messages, want at least 6: this property is meant to exercise a real multi-turn history", len(decoded))
+	if len(decoded) < 7 {
+		t.Fatalf("rendered conversation has only %d messages, want at least 7 (system, user, assistant+tools, 2 tool results, assistant, user, assistant): this property is meant to exercise a real multi-turn history", len(decoded))
+	}
+	if decoded[0].Role != translate.ChatRoleSystem {
+		t.Fatalf("rendered conversation's first message has role %q, want %q (the leading Instructions message)", decoded[0].Role, translate.ChatRoleSystem)
 	}
 	roles := map[string]bool{}
 	toolMessages := 0
@@ -345,6 +387,9 @@ func TestPrefixAndItemRebuildAgreeByteForByte(t *testing.T) {
 	if full.ReusedBytes != len(fullBytes) {
 		t.Fatalf("resolveHistory.ReusedBytes = %d, want %d (len of its own MarshalMessages output)", full.ReusedBytes, len(fullBytes))
 	}
+	if full.Items != len(full.Messages) {
+		t.Fatalf("resolveHistory.Items = %d, want %d (len(Messages), the prefix path's own stand-in for a row count it has none of)", full.Items, len(full.Messages))
+	}
 	if full.ParentResponseID == nil || *full.ParentResponseID != headID {
 		t.Fatalf("resolveHistory.ParentResponseID = %v, want %q", full.ParentResponseID, headID)
 	}
@@ -355,7 +400,7 @@ func TestPrefixAndItemRebuildAgreeByteForByte(t *testing.T) {
 func TestResolveHistoryForeignOrMissingPreviousIDIsNotFound(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const ownerA, ownerB = "owner-history-a", "owner-history-b"
 
 	turns := standardConversation("tenancy")
@@ -378,6 +423,96 @@ func TestResolveHistoryForeignOrMissingPreviousIDIsNotFound(t *testing.T) {
 	})
 }
 
+// --- CRITICAL 2: the prefix path must never cross a tenant boundary ---
+
+// TestRebuildFromPrefixRefusesBlobChainThatCrossesTenantBoundary manufactures
+// exactly the divergence prefix_blobs' own missing owner_id column allows:
+// a response's own prefix blob chains (via parent_id) onto a DIFFERENT
+// response than the one previous_response_id actually names, and that
+// different response belongs to another tenant entirely. Nothing at the
+// schema level prevents this - parent_id carries no foreign key and no
+// owner filter of its own - so the only thing that can catch it is
+// checking every blob WalkPrefixChain returns against the SAME
+// owner-filtered chain WalkResponseChain already proved belongs to this
+// owner. A version of rebuildFromPrefix that trusted the blob chain on its
+// own would render ownerB's own content into ownerA's prompt; this proves
+// it does not, by searching the actual rendered bytes for content only
+// ownerB's own turn ever wrote.
+//
+// The tampered delta's own stored hash is computed correctly, over
+// foreignRoot's own real messages plus the tampered continuation, exactly
+// the way a genuine delta's hash would be: measured directly, an earlier
+// version of this test left the hash deliberately wrong, and the hash
+// check alone caught the tampering before the tenancy check under test
+// ever ran, which meant a mutant that disabled the tenancy check outright
+// still passed this test. Making the chain internally hash-consistent is
+// what forces the tenancy check to be the only thing standing between
+// ownerA's request and ownerB's content.
+func TestRebuildFromPrefixRefusesBlobChainThatCrossesTenantBoundary(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	const ownerA, ownerB = "owner-tenant-a", "owner-tenant-b"
+
+	foreign := []fixtureTurn{
+		{id: "leak-foreign-" + ids.Mint(""), input: []translate.Item{fxMsg(translate.ChatRoleUser, "ownerB only own secret question")}},
+	}
+	mustStoreChain(t, ctx, db.Store, ownerB, foreign)
+	mustWritePrefixChain(t, ctx, db.Store, foreign, failOnDrift(t))
+
+	turns := standardConversation("leak-owner-a")
+	mustStoreChain(t, ctx, db.Store, ownerA, turns)
+	headID := turns[len(turns)-1].id
+
+	// The head's own prefix blob is rewritten to chain onto ownerB's own
+	// response instead of its real parent (turns[1].id). A real bug would
+	// produce this by writing parent_id from a value that drifted from
+	// previous_response_id; this reproduces the shape directly rather than
+	// the bug that would cause it, since the check under test must hold
+	// regardless of how a mismatched chain ever came to exist.
+	foreignMessages := translate.RenderMessages(foreign[0].historyItems(), chainRenderOptions(foreign, failOnDrift(t)))
+	tamperedDelta := []translate.ChatMessage{{Role: translate.ChatRoleUser, Content: []byte(`"a plausible continuation, hash-consistent with foreignRoot"`)}}
+	fullFake := translate.ConcatMessages(foreignMessages, tamperedDelta)
+
+	tamperedBody, err := translate.MarshalMessages(tamperedDelta)
+	if err != nil {
+		t.Fatalf("MarshalMessages(delta): %v", err)
+	}
+	foreignRootID := foreign[0].id
+	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: headID, Kind: store.BlobDelta, ParentID: &foreignRootID,
+		Body: store.CompressBlob(nil, tamperedBody), RawLen: int32(len(tamperedBody)),
+		PromptHash: translate.PromptHash(fullFake),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob(tampered parent): %v", err)
+	}
+
+	got, err := s.resolveHistory(ctx, ownerA, &headID)
+	if err != nil {
+		t.Fatalf("resolveHistory: %v", err)
+	}
+	if got.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = true, want false: the prefix chain reaches a response outside ownerA's own owner-filtered chain and must be refused")
+	}
+
+	gotBytes, err := translate.MarshalMessages(got.Messages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(got): %v", err)
+	}
+	if bytes.Contains(gotBytes, []byte("ownerB")) {
+		t.Fatalf("resolveHistory result contains ownerB's own content, a cross-tenant leak: %s", gotBytes)
+	}
+
+	want := translate.RenderMessages(chainHistoryItems(turns), chainRenderOptions(turns, failOnDrift(t)))
+	wantBytes, err := translate.MarshalMessages(want)
+	if err != nil {
+		t.Fatalf("MarshalMessages(want): %v", err)
+	}
+	if string(gotBytes) != string(wantBytes) {
+		t.Fatalf("items fallback after a tenant-boundary blob diverged from a clean render:\ngot  %s\nwant %s", gotBytes, wantBytes)
+	}
+}
+
 // --- fallback triggers: ErrNotFound, ErrPrefixIncomplete, hash mismatch ---
 
 // TestResolveHistoryFallsBackToItemsWhenNoPrefixWasEverWritten covers the
@@ -389,7 +524,7 @@ func TestResolveHistoryForeignOrMissingPreviousIDIsNotFound(t *testing.T) {
 func TestResolveHistoryFallsBackToItemsWhenNoPrefixWasEverWritten(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const owner = "owner-no-prefix-ever"
 
 	turns := standardConversation("noprefix")
@@ -408,8 +543,11 @@ func TestResolveHistoryFallsBackToItemsWhenNoPrefixWasEverWritten(t *testing.T) 
 	if got.PrefixChainLen != 0 {
 		t.Fatalf("resolveHistory.PrefixChainLen = %d, want 0 on an items rebuild", got.PrefixChainLen)
 	}
+	if got.ReusedBytes != 0 {
+		t.Fatalf("resolveHistory.ReusedBytes = %d, want 0 on an items rebuild: nothing was reused from a stored prefix", got.ReusedBytes)
+	}
 
-	want := translate.RenderMessages(chainHistoryItems(turns), failOnDrift(t))
+	want := translate.RenderMessages(chainHistoryItems(turns), chainRenderOptions(turns, failOnDrift(t)))
 	wantBytes, err := translate.MarshalMessages(want)
 	if err != nil {
 		t.Fatalf("MarshalMessages(expected): %v", err)
@@ -436,7 +574,7 @@ func TestResolveHistoryFallsBackToItemsWhenNoPrefixWasEverWritten(t *testing.T) 
 func TestResolveHistoryFallsBackWhenPrefixChainIncomplete(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const owner = "owner-incomplete-prefix"
 
 	turns := standardConversation("incomplete")
@@ -467,7 +605,7 @@ func TestResolveHistoryFallsBackWhenPrefixChainIncomplete(t *testing.T) {
 		t.Fatal("resolveHistory.FromPrefix = true, want false: the only blob in this chain is an orphan delta with no snapshot behind it")
 	}
 
-	want := translate.RenderMessages(chainHistoryItems(turns), failOnDrift(t))
+	want := translate.RenderMessages(chainHistoryItems(turns), chainRenderOptions(turns, failOnDrift(t)))
 	wantBytes, _ := translate.MarshalMessages(want)
 	gotBytes, _ := translate.MarshalMessages(got.Messages)
 	if string(gotBytes) != string(wantBytes) {
@@ -486,7 +624,7 @@ func TestResolveHistoryFallsBackWhenPrefixChainIncomplete(t *testing.T) {
 func TestResolveHistoryFallsBackAndCountsMismatchOnCorruptPromptHash(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const owner = "owner-hash-mismatch"
 
 	turns := standardConversation("mismatch")
@@ -521,7 +659,7 @@ func TestResolveHistoryFallsBackAndCountsMismatchOnCorruptPromptHash(t *testing.
 		t.Fatal("resolveHistory.FromPrefix = true, want false: the head blob's own hash was corrupted")
 	}
 
-	want := translate.RenderMessages(chainHistoryItems(turns), failOnDrift(t))
+	want := translate.RenderMessages(chainHistoryItems(turns), chainRenderOptions(turns, failOnDrift(t)))
 	wantBytes, _ := translate.MarshalMessages(want)
 	gotBytes, _ := translate.MarshalMessages(got.Messages)
 	if string(gotBytes) != string(wantBytes) {
@@ -545,7 +683,7 @@ func TestResolveHistoryFallsBackAndCountsMismatchOnCorruptPromptHash(t *testing.
 func TestRebuildFromItemsRestoresChainOrderDespiteLexicographicRows(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const owner = "owner-lex-order"
 
 	turns := []fixtureTurn{
@@ -562,11 +700,8 @@ func TestRebuildFromItemsRestoresChainOrderDespiteLexicographicRows(t *testing.T
 
 	mustStoreChain(t, ctx, db.Store, owner, turns)
 	headID := turns[2].id
+	chain := mustWalkResponseChain(t, ctx, db.Store, owner, headID, 50)
 
-	chain, err := db.Store.WalkResponseChain(ctx, owner, headID, 50)
-	if err != nil {
-		t.Fatalf("WalkResponseChain: %v", err)
-	}
 	messages, _, err := s.rebuildFromItems(ctx, owner, chain)
 	if err != nil {
 		t.Fatalf("rebuildFromItems: %v", err)
@@ -591,7 +726,66 @@ func TestRebuildFromItemsRestoresChainOrderDespiteLexicographicRows(t *testing.T
 	}
 }
 
-// --- bounds: truthful errors, not silent truncation ---
+// TestRebuildFromItemsBreaksSharedSeqTieByID manufactures two input items on
+// the SAME response sharing origin and seq - a shape store.go's own
+// InputItemPage doc comment states plainly ListItemsForResponses' own
+// ORDER BY (response_id, origin, seq) does not resolve - and asserts the
+// rebuilt order matches the id-sorted order sortItemGroup produces,
+// independent of which physical row Postgres happens to scan first.
+func TestRebuildFromItemsBreaksSharedSeqTieByID(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	const owner = "owner-seq-tie"
+
+	responseID := "seq-tie-r1-" + ids.Mint("")
+	if _, err := db.Store.CreateResponse(ctx, store.NewResponse{
+		ID: responseID, OwnerID: owner, Model: "test-model", Status: store.StatusCompleted,
+	}); err != nil {
+		t.Fatalf("CreateResponse: %v", err)
+	}
+
+	mkItem := func(id, text string) store.Item {
+		it := fxMsg(translate.ChatRoleUser, text)
+		stored, err := translate.ToStored(it)
+		if err != nil {
+			t.Fatalf("ToStored: %v", err)
+		}
+		return store.Item{
+			ID: id, ResponseID: responseID, OwnerID: owner,
+			Origin: store.OriginInput, Seq: 0, // both rows deliberately share seq 0
+			Type: stored.Type, Role: stored.Role, CallID: stored.CallID, Payload: stored.Payload,
+		}
+	}
+	// Ids chosen out of alphabetical order so a correct read can only come
+	// from an explicit id sort, never from insertion order.
+	itemB := mkItem("seq-tie-item-b", "second by id")
+	itemA := mkItem("seq-tie-item-a", "first by id")
+	if err := db.Store.AppendItems(ctx, []store.Item{itemB, itemA}); err != nil {
+		t.Fatalf("AppendItems: %v", err)
+	}
+
+	chain := mustWalkResponseChain(t, ctx, db.Store, owner, responseID, 50)
+	messages, _, err := s.rebuildFromItems(ctx, owner, chain)
+	if err != nil {
+		t.Fatalf("rebuildFromItems: %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("rebuildFromItems produced %d messages, want 2", len(messages))
+	}
+	var first, second string
+	if err := json.Unmarshal(messages[0].Content, &first); err != nil {
+		t.Fatalf("decode messages[0]: %v", err)
+	}
+	if err := json.Unmarshal(messages[1].Content, &second); err != nil {
+		t.Fatalf("decode messages[1]: %v", err)
+	}
+	if first != "first by id" || second != "second by id" {
+		t.Fatalf("message order = [%q, %q], want [\"first by id\", \"second by id\"]: two items sharing (origin, seq) must break the tie by id", first, second)
+	}
+}
+
+// --- bounds: truthful errors, not silent truncation, on both paths ---
 
 func TestRebuildFromItemsEnforcesMaxHistoryItemsBoundWithATruthfulError(t *testing.T) {
 	db := testpg.Open(t)
@@ -607,7 +801,7 @@ func TestRebuildFromItemsEnforcesMaxHistoryItemsBoundWithATruthfulError(t *testi
 		totalItems += len(ft.input) + len(ft.output)
 	}
 
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: totalItems - 1, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: totalItems - 1, PrefixWalkDepth: 50})
 
 	_, err := s.resolveHistory(ctx, owner, &headID)
 	if !errors.Is(err, errHistoryBoundExceeded) {
@@ -616,9 +810,46 @@ func TestRebuildFromItemsEnforcesMaxHistoryItemsBoundWithATruthfulError(t *testi
 
 	// The bound must be exact, not off by one: MaxHistoryItems equal to
 	// the real count must succeed.
-	sExact := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: totalItems, PrefixWalkDepth: 50})
+	sExact := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: totalItems, PrefixWalkDepth: 50})
 	if _, err := sExact.resolveHistory(ctx, owner, &headID); err != nil {
 		t.Fatalf("resolveHistory with MaxHistoryItems exactly equal to the real count = %v, want success", err)
+	}
+}
+
+// TestRebuildFromPrefixEnforcesMaxHistoryItemsBoundTooWithATruthfulError is
+// finding 7/IMPORTANT 5's own acceptance test: MaxHistoryItems must fail a
+// conversation past it the same way regardless of which path serves it. A
+// real, hash-verified prefix chain exists here - the fast path would
+// otherwise happily serve it - so a bound checked only on the items path
+// would let this succeed, and a client would see a conversation flip
+// between working and permanently erroring purely based on whether its
+// prefix cache happened to still be warm.
+func TestRebuildFromPrefixEnforcesMaxHistoryItemsBoundTooWithATruthfulError(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	const owner = "owner-max-items-prefix"
+
+	turns := standardConversation("maxitems-prefix")
+	mustStoreChain(t, ctx, db.Store, owner, turns)
+	mustWritePrefixChain(t, ctx, db.Store, turns, failOnDrift(t))
+	headID := turns[len(turns)-1].id
+
+	want := translate.RenderMessages(chainHistoryItems(turns), chainRenderOptions(turns, failOnDrift(t)))
+	messageCount := len(want)
+
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: messageCount - 1, PrefixWalkDepth: 50})
+	_, err := s.resolveHistory(ctx, owner, &headID)
+	if !errors.Is(err, errHistoryBoundExceeded) {
+		t.Fatalf("resolveHistory (prefix path, one under the bound) err = %v, want errHistoryBoundExceeded", err)
+	}
+
+	sExact := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: messageCount, PrefixWalkDepth: 50})
+	got, err := sExact.resolveHistory(ctx, owner, &headID)
+	if err != nil {
+		t.Fatalf("resolveHistory (prefix path, exactly at the bound) = %v, want success", err)
+	}
+	if !got.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = false, want true: a real, hash-verified prefix chain was written and the bound was not actually exceeded")
 	}
 }
 
@@ -633,16 +864,38 @@ func TestResolveHistoryEnforcesMaxChainDepthBoundWithATruthfulError(t *testing.T
 
 	// No prefix blob at all, so this always falls to the items path, whose
 	// own bound is under test here.
-	s := New(Deps{Store: db.Store, MaxChainDepth: len(turns) - 1, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: len(turns) - 1, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 
 	_, err := s.resolveHistory(ctx, owner, &headID)
 	if !errors.Is(err, errHistoryBoundExceeded) {
 		t.Fatalf("resolveHistory err = %v, want errHistoryBoundExceeded (chain is %d turns, configured max chain depth is %d)", err, len(turns), len(turns)-1)
 	}
 
-	sExact := New(Deps{Store: db.Store, MaxChainDepth: len(turns), MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	sExact := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: len(turns), MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	if _, err := sExact.resolveHistory(ctx, owner, &headID); err != nil {
 		t.Fatalf("resolveHistory with MaxChainDepth exactly equal to the real chain length = %v, want success", err)
+	}
+}
+
+// TestResolveHistoryEnforcesMaxChainDepthBoundOnPrefixPathToo is
+// TestResolveHistoryEnforcesMaxChainDepthBoundWithATruthfulError's own
+// prefix-path counterpart: resolveHistory now walks and bound-checks the
+// response chain before attempting either rebuild mode, so a chain past
+// MaxChainDepth must fail even when a usable prefix chain also exists.
+func TestResolveHistoryEnforcesMaxChainDepthBoundOnPrefixPathToo(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	const owner = "owner-max-depth-prefix"
+
+	turns := standardConversation("maxdepth-prefix")
+	mustStoreChain(t, ctx, db.Store, owner, turns)
+	mustWritePrefixChain(t, ctx, db.Store, turns, failOnDrift(t))
+	headID := turns[len(turns)-1].id
+
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: len(turns) - 1, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	_, err := s.resolveHistory(ctx, owner, &headID)
+	if !errors.Is(err, errHistoryBoundExceeded) {
+		t.Fatalf("resolveHistory (prefix chain exists, chain depth one under the bound) err = %v, want errHistoryBoundExceeded", err)
 	}
 }
 
@@ -651,7 +904,7 @@ func TestResolveHistoryEnforcesMaxChainDepthBoundWithATruthfulError(t *testing.T
 func TestRebuildFromItemsWiresUnknownRoleAndUnknownItemMetrics(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const owner = "owner-drift-metrics"
 
 	const futureRole = "future_role_v9"
@@ -695,6 +948,114 @@ func TestRebuildFromItemsWiresUnknownRoleAndUnknownItemMetrics(t *testing.T) {
 	}
 }
 
+// TestRebuildFromItemsWiresOnUnknownCallIDMetric is IMPORTANT 6's own
+// acceptance test: render.go's Turn boundary rules state as a contract that
+// every item this function discards is reported through exactly one of its
+// three drift callbacks, "nothing is ever dropped silently" - and
+// rebuildFromItems is the one call site in this tree that replays a
+// client's own stored history, so a ghost function_call_output vanishing
+// here uncounted is exactly the silent drop that contract rules out. The
+// fixture's single item is a function_call_output with no preceding
+// function_call anywhere in the render, the simplest shape that is a ghost
+// from the very first item.
+func TestRebuildFromItemsWiresOnUnknownCallIDMetric(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	const owner = "owner-ghost-metric"
+
+	turns := []fixtureTurn{
+		{
+			id:    "ghost-r1-" + ids.Mint(""),
+			input: []translate.Item{fxCallOut("ghost-call-never-opened", "a stale answer with no matching call")},
+		},
+	}
+	mustStoreChain(t, ctx, db.Store, owner, turns)
+	headID := turns[0].id
+
+	before := obstest.CounterValue(t, "unknown_call_id_total", nil)
+
+	got, err := s.resolveHistory(ctx, owner, &headID)
+	if err != nil {
+		t.Fatalf("resolveHistory: %v", err)
+	}
+	if len(got.Messages) != 0 {
+		t.Fatalf("resolveHistory.Messages = %+v, want empty: a ghost function_call_output with nothing open must render nothing", got.Messages)
+	}
+
+	after := obstest.CounterValue(t, "unknown_call_id_total", nil)
+	if after != before+1 {
+		t.Fatalf("unknown_call_id_total = %v, want %v: rebuildFromItems must wire OnUnknownCallID", after, before+1)
+	}
+}
+
+// --- IMPORTANT 7: the two size metrics must not read backwards ---
+
+// TestResolveHistoryMetricValuesReadCorrectlyOnBothPaths pins two facts by
+// value rather than by presence: Items is non-zero and equals len(Messages)
+// on a healthy prefix path (previously it stayed 0 always, so
+// history_depth{unit="items"} read zero exactly when the system was
+// working), and ReusedBytes is exactly 0 on an items rebuild (previously it
+// reported the full rendered length even though nothing was reused from a
+// prefix, which would have made a caller's obs.ObservePrefixReuse read
+// close to 100% reuse on exactly the requests where the prefix cache had
+// just failed).
+func TestResolveHistoryMetricValuesReadCorrectlyOnBothPaths(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	const owner = "owner-metric-values"
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+
+	prefixTurns := standardConversation("metric-values-prefix")
+	mustStoreChain(t, ctx, db.Store, owner, prefixTurns)
+	mustWritePrefixChain(t, ctx, db.Store, prefixTurns, failOnDrift(t))
+	prefixHeadID := prefixTurns[len(prefixTurns)-1].id
+
+	itemsUnitBefore := obstest.HistogramSum(t, "history_depth", map[string]string{"unit": "items"})
+
+	viaPrefix, err := s.resolveHistory(ctx, owner, &prefixHeadID)
+	if err != nil {
+		t.Fatalf("resolveHistory(prefix path): %v", err)
+	}
+	if !viaPrefix.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = false, want true")
+	}
+	if viaPrefix.Items == 0 {
+		t.Fatal("resolveHistory.Items = 0 on the prefix path, want the rendered message count: a healthy fast path must not report the same size as an empty history")
+	}
+	if viaPrefix.Items != len(viaPrefix.Messages) {
+		t.Fatalf("resolveHistory.Items = %d, want %d (len(Messages))", viaPrefix.Items, len(viaPrefix.Messages))
+	}
+	if viaPrefix.ReusedBytes == 0 {
+		t.Fatal("resolveHistory.ReusedBytes = 0 on the prefix path, want the rendered byte length")
+	}
+
+	itemsUnitAfter := obstest.HistogramSum(t, "history_depth", map[string]string{"unit": "items"})
+	if itemsUnitAfter != itemsUnitBefore+float64(viaPrefix.Items) {
+		t.Fatalf("history_depth{unit=items} sum moved by %v, want exactly %v (viaPrefix.Items)", itemsUnitAfter-itemsUnitBefore, viaPrefix.Items)
+	}
+
+	// A second, independent conversation forced through the items path (no
+	// prefix blob ever written for it).
+	itemsTurns := standardConversation("metric-values-items")
+	mustStoreChain(t, ctx, db.Store, owner, itemsTurns)
+	itemsHeadID := itemsTurns[len(itemsTurns)-1].id
+
+	viaItems, err := s.resolveHistory(ctx, owner, &itemsHeadID)
+	if err != nil {
+		t.Fatalf("resolveHistory(items path): %v", err)
+	}
+	if viaItems.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = true, want false: no prefix blob was ever written for this second conversation")
+	}
+	if viaItems.ReusedBytes != 0 {
+		t.Fatalf("resolveHistory.ReusedBytes = %d on the items path, want 0: nothing was reused from a stored prefix", viaItems.ReusedBytes)
+	}
+	if viaItems.Items == 0 {
+		t.Fatal("resolveHistory.Items = 0 on the items path, want the real stored row count")
+	}
+}
+
 // --- open call id precedence: the materialised prefix always wins ---
 
 // TestMaterialisedPrefixAnswerWinsOverADuplicateInNewInput pins the rule
@@ -710,15 +1071,16 @@ func TestRebuildFromItemsWiresUnknownRoleAndUnknownItemMetrics(t *testing.T) {
 func TestMaterialisedPrefixAnswerWinsOverADuplicateInNewInput(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
-	s := New(Deps{Store: db.Store, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
+	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
 	const owner = "owner-callid-precedence"
 
 	turns := standardConversation("callid")
 	mustStoreChain(t, ctx, db.Store, owner, turns)
 	mustWritePrefixChain(t, ctx, db.Store, turns, failOnDrift(t))
 	headID := turns[len(turns)-1].id
+	chain := mustWalkResponseChain(t, ctx, db.Store, owner, headID, 50)
 
-	rh, err := s.rebuildFromPrefix(ctx, headID)
+	rh, err := s.rebuildFromPrefix(ctx, chain)
 	if err != nil {
 		t.Fatalf("rebuildFromPrefix: %v", err)
 	}

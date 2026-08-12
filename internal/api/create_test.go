@@ -558,6 +558,44 @@ func TestErrorFromStoreMapsNotFoundTo404(t *testing.T) {
 	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
 }
 
+// TestErrorFromStoreMapsStoreUnavailableTo503WithRetryAfter is a degraded
+// start's own client-visible shape: 503, not the opaque 500 every other
+// unclassified store error gets, and a Retry-After header naming a real
+// number of seconds - a client that honours it retries no sooner than the
+// next background reconnect attempt could plausibly have succeeded.
+func TestErrorFromStoreMapsStoreUnavailableTo503WithRetryAfter(t *testing.T) {
+	rec := writeAPIError(t, errorFromStore(errStoreUnavailable))
+	assertErrorEnvelope(t, rec, http.StatusServiceUnavailable, ErrorTypeServer, CodeServerError,
+		"The server is temporarily unable to process this request. Retry shortly.", "")
+	if got := rec.Header().Get("Retry-After"); got != "5" {
+		t.Fatalf("Retry-After = %q, want %q", got, "5")
+	}
+}
+
+// TestErrorFromStoreUnwrapsStoreUnavailable proves the 503 mapping goes
+// through errors.Is rather than a direct equality check, the same as
+// TestErrorFromStoreUnwrapsNotFound proves for store.ErrNotFound: a caller
+// that wraps errStoreUnavailable with extra context still classifies as
+// 503, not the opaque 500 an unrecognised wrapped error would fall through
+// to.
+func TestErrorFromStoreUnwrapsStoreUnavailable(t *testing.T) {
+	wrapped := fmt.Errorf("resolve history: %w", errStoreUnavailable)
+	rec := writeAPIError(t, errorFromStore(wrapped))
+	assertErrorEnvelope(t, rec, http.StatusServiceUnavailable, ErrorTypeServer, CodeServerError,
+		"The server is temporarily unable to process this request. Retry shortly.", "")
+}
+
+// TestErrBadRequestNeverSetsRetryAfter pins that retryAfter is
+// errServiceUnavailable's own opt-in, not a default every apiError
+// carries: a 400 a client should fix, not merely retry, must never carry a
+// header that tells it otherwise.
+func TestErrBadRequestNeverSetsRetryAfter(t *testing.T) {
+	rec := writeAPIError(t, errBadRequest("irrelevant", ""))
+	if got := rec.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q, want unset on a 400", got)
+	}
+}
+
 // TestErrorFromStoreUnwrapsNotFound proves the mapping goes through
 // errors.Is rather than a direct equality check, so a store method that
 // wraps ErrNotFound with extra context (fmt.Errorf("...: %w", ...)) still

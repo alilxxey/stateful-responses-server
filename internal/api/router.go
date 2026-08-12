@@ -5,6 +5,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -15,13 +16,63 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
 
+// StoreHandle is a store.Store that can be swapped in after construction.
+// cmd/server's own startup keeps trying a configured-but-unreachable
+// Postgres in the background; the moment that retry succeeds it publishes
+// the new store here, through the same handle the readiness probe already
+// reads, so a recovered database reaches every request handler without a
+// pod restart and readiness never reports healthy while the API layer is
+// still store-less. A bare store.Store field could not do either: nothing
+// could safely replace it after Deps was built, and it would leave the
+// readiness probe and the request path each trusting their own copy of
+// "is it up yet" instead of one shared answer.
+//
+// Get is the only way any code may learn the current store; (*Server).store
+// is the one place in this package that calls it. A *StoreHandle carries no
+// store.Store methods of its own, so a caller cannot accidentally treat
+// Deps.Store as a store.Store and skip that check - the type itself refuses
+// to compile that mistake, which is as close to structural enforcement as a
+// field callers outside this package must still be able to set can get.
+type StoreHandle struct {
+	mu sync.RWMutex
+	s  store.Store
+}
+
+// Get returns the current store, or nil if none has been published yet: no
+// database was ever configured, or one was configured but has not finished
+// connecting. A nil *StoreHandle (a Deps built without setting Store at
+// all) also returns nil rather than panicking, so a caller that never
+// wired persistence at all still gets a truthful "not available" instead
+// of a crash.
+func (h *StoreHandle) Get() store.Store {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.s
+}
+
+// Set publishes s as the current store, replacing whatever this handle held
+// before. Called once from the synchronous startup path when the first
+// connection attempt succeeds, or once by the background retry loop on
+// whichever attempt finally does.
+func (h *StoreHandle) Set(s store.Store) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.s = s
+}
+
 type Deps struct {
 	Logger *slog.Logger
 	Auth   auth.Authenticator
-	// Store is nil when no database is configured. Only the store:false path
-	// works in that case, which is deliberate: losing Postgres must not take the
-	// stateless path down with it.
-	Store store.Store
+	// Store is nil when no database is configured at all. Only the
+	// store:false path works in that case, which is deliberate: losing
+	// Postgres must not take the stateless path down with it. When a
+	// database IS configured, Store is never nil, but Store.Get() can
+	// still return nil while the initial connection or a background
+	// reconnect is still in flight; see StoreHandle's own doc comment.
+	Store *StoreHandle
 	// Cache is nil when Redis is not configured.
 	Cache    *cache.Cache
 	Upstream *upstream.Client
@@ -49,12 +100,34 @@ type Server struct {
 	log  *slog.Logger
 }
 
+// defaultMaxChainDepth, defaultMaxHistoryItems and defaultPrefixWalkDepth
+// mirror internal/config's own production defaults. cmd/server always
+// supplies a real value from Config, so these only ever matter to a caller
+// that builds a Server directly - a test, or a future embedder - and exist
+// so a Deps left at its zero value degrades to a generous, working bound
+// instead of a walk depth that hard-fails every prefix lookup or an item
+// ceiling that rejects every non-empty history.
+const (
+	defaultMaxChainDepth   = 256
+	defaultMaxHistoryItems = 4096
+	defaultPrefixWalkDepth = 10
+)
+
 func New(deps Deps) *Server {
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
 	}
 	if deps.Streams == nil {
 		deps.Streams = NewStreamGate(0)
+	}
+	if deps.MaxChainDepth <= 0 {
+		deps.MaxChainDepth = defaultMaxChainDepth
+	}
+	if deps.MaxHistoryItems <= 0 {
+		deps.MaxHistoryItems = defaultMaxHistoryItems
+	}
+	if deps.PrefixWalkDepth <= 0 {
+		deps.PrefixWalkDepth = defaultPrefixWalkDepth
 	}
 	return &Server{deps: deps, log: deps.Logger}
 }

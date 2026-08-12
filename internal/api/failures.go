@@ -25,6 +25,11 @@ type apiError struct {
 	// a null param rather than an empty string one: see write's own
 	// comment for why that distinction matters to a client.
 	param string
+	// retryAfter sets the Retry-After header, in seconds, when non-empty.
+	// Reserved for a failure the client did nothing wrong to cause and
+	// should simply retry, as opposed to every other apiError here, which
+	// names something the caller (or this server, opaquely) got wrong.
+	retryAfter string
 }
 
 // write renders e onto w as the OpenAI-shaped error envelope errors.go
@@ -36,6 +41,9 @@ type apiError struct {
 // distinguishable: null means "no field to name", not "the field is named
 // the empty string".
 func (e *apiError) write(w http.ResponseWriter) {
+	if e.retryAfter != "" {
+		w.Header().Set("Retry-After", e.retryAfter)
+	}
 	if e.param != "" {
 		WriteParamError(w, e.status, e.message, e.errType, e.code, e.param)
 		return
@@ -100,12 +108,38 @@ func errInternal() *apiError {
 	}
 }
 
-// errorFromStore renders a store failure for a client. store.ErrNotFound is
-// the only case with a more specific answer than 500, because it is the
-// only one internal/store's own contract distinguishes: everything else
-// covers a failure the caller can do nothing about by retrying differently,
-// which is exactly what 500 already means.
+// errServiceUnavailable builds the 503 a degraded start produces: no
+// database has published a working handle yet, whether because none was
+// ever configured to arrive, or because it has not finished connecting.
+// Unlike errInternal, this names something the client did nothing wrong to
+// cause and can fix by nothing more than waiting: retryAfter matches
+// postgresRetryInterval, the cadence cmd/server's own background reconnect
+// loop polls at, so a client that honours the header retries no sooner
+// than the next attempt could plausibly have succeeded.
+func errServiceUnavailable() *apiError {
+	return &apiError{
+		status:     http.StatusServiceUnavailable,
+		message:    "The server is temporarily unable to process this request. Retry shortly.",
+		errType:    ErrorTypeServer,
+		code:       CodeServerError,
+		retryAfter: "5",
+	}
+}
+
+// errorFromStore renders a store failure for a client. store.ErrNotFound
+// and errStoreUnavailable are the only cases with a more specific answer
+// than 500, because they are the only ones this layer's own contract
+// distinguishes from an opaque failure: everything else covers a failure
+// the caller can do nothing about by retrying differently, which is
+// exactly what 500 already means. The two never overlap in practice - a
+// request either never reached a database at all, or reached one that
+// answered "not found" - but errStoreUnavailable is checked first
+// regardless, so which branch wins is a stated rule rather than an
+// accident of errors.Is's own unwrap order.
 func errorFromStore(err error) *apiError {
+	if errors.Is(err, errStoreUnavailable) {
+		return errServiceUnavailable()
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return errNotFound()
 	}

@@ -11,6 +11,15 @@ import (
 
 func strPtr(s string) *string { return &s }
 
+// storeHandleFor wraps st in a *StoreHandle already holding it, for a test
+// that wants a Deps.Store ready to use from the moment New returns rather
+// than empty until a later Set call.
+func storeHandleFor(st store.Store) *StoreHandle {
+	h := &StoreHandle{}
+	h.Set(st)
+	return h
+}
+
 // wantZeroResolvedHistory fails t unless got is the zero resolvedHistory in
 // every field. resolvedHistory embeds a slice, so it cannot be compared with
 // == directly; this checks each field on its own so a failure names which
@@ -47,7 +56,7 @@ func wantZeroResolvedHistory(t *testing.T, label string, got resolvedHistory) {
 // one that still called through to the store but happened to get lucky on
 // an empty table.
 func TestResolveHistoryNilPreviousIDTouchesNoStore(t *testing.T) {
-	s := New(Deps{Store: testpg.PanicStore{}})
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
 
 	got, err := s.resolveHistory(context.Background(), "owner-nil-previous", nil)
 	if err != nil {
@@ -56,19 +65,21 @@ func TestResolveHistoryNilPreviousIDTouchesNoStore(t *testing.T) {
 	wantZeroResolvedHistory(t, "resolveHistory(nil previousID)", got)
 }
 
-// TestStoreUnavailableFailsTruthfullyNotPanicking is item 1 of this file's
-// own carried-forward list: deps.Store is nil both when persistence was
-// never configured and, until a live handle replaces this field, during a
-// startup retry window, and a caller must learn that as an error rather
-// than crash on a nil interface's method set (there is no receiver to
-// dispatch to) or silently answer as if no history could ever have
-// existed. All three exported entry points are driven directly, since a
-// future caller of rebuildFromPrefix/rebuildFromItems need not go through
-// resolveHistory to reach this guard.
+// TestStoreUnavailableFailsTruthfullyNotPanicking proves the store guard
+// covers every entry point that can reach persistence, driven directly
+// rather than only through resolveHistory: deps.Store.Get() is nil both
+// when persistence was never configured and, while a database connects or
+// reconnects in the background, before it has published a live handle, and
+// a caller must learn that as an error rather than crash on a nil
+// interface's method set (there is no receiver to dispatch to) or silently
+// answer as if no history could ever have existed. A future caller of
+// rebuildFromPrefix/rebuildFromItems need not go through resolveHistory to
+// reach this guard, so each is driven on its own here too.
 func TestStoreUnavailableFailsTruthfullyNotPanicking(t *testing.T) {
 	s := New(Deps{})
 	ctx := context.Background()
 	previousID := "resp_missing_store"
+	chain := []store.ChainEntry{{ID: previousID, OwnerID: "owner-no-store", Depth: 1}}
 
 	t.Run("resolveHistory", func(t *testing.T) {
 		got, err := s.resolveHistory(ctx, "owner-no-store", &previousID)
@@ -79,7 +90,7 @@ func TestStoreUnavailableFailsTruthfullyNotPanicking(t *testing.T) {
 	})
 
 	t.Run("rebuildFromPrefix", func(t *testing.T) {
-		got, err := s.rebuildFromPrefix(ctx, previousID)
+		got, err := s.rebuildFromPrefix(ctx, chain)
 		if !errors.Is(err, errStoreUnavailable) {
 			t.Fatalf("rebuildFromPrefix err = %v, want errStoreUnavailable", err)
 		}
@@ -87,7 +98,6 @@ func TestStoreUnavailableFailsTruthfullyNotPanicking(t *testing.T) {
 	})
 
 	t.Run("rebuildFromItems", func(t *testing.T) {
-		chain := []store.ChainEntry{{ID: previousID, OwnerID: "owner-no-store", Depth: 1}}
 		messages, items, err := s.rebuildFromItems(ctx, "owner-no-store", chain)
 		if !errors.Is(err, errStoreUnavailable) {
 			t.Fatalf("rebuildFromItems err = %v, want errStoreUnavailable", err)
@@ -137,6 +147,18 @@ func TestChainDepthExceededDistinguishesTruncationFromLegitimateStops(t *testing
 			name:  "empty chain never counts as exceeded",
 			chain: nil,
 			depth: 3,
+			want:  false,
+		},
+		{
+			// The specific shape that used to panic: len(chain) == 0 ==
+			// maxDepth passes the "len(chain) != maxDepth" check as false,
+			// which used to fall straight through to indexing chain's last
+			// entry. An empty chain can never be "exceeded" regardless of
+			// what maxDepth is, so this must still return false rather than
+			// index a slice that has no last entry.
+			name:  "empty chain at a zero bound does not panic",
+			chain: nil,
+			depth: 0,
 			want:  false,
 		},
 	}

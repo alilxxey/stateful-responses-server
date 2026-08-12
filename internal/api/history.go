@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
@@ -37,9 +38,14 @@ import (
 type resolvedHistory struct {
 	Messages []translate.ChatMessage
 
-	// Items is how many stored rows rebuildFromItems walked to produce
-	// Messages. It stays 0 for a prefix-fast-path result: nothing counts
-	// rows there, since nothing reads one.
+	// Items is a size figure for observability, not a promise about units:
+	// the count of stored rows rebuildFromItems actually walked on the
+	// items path, or len(Messages) on the prefix path, which has no item
+	// rows of its own left to count once they are baked into a blob. The
+	// two are not the same unit, the same way history_depth's own "tokens"
+	// series is only ever approximate — but it is never zero on a healthy
+	// fast path the way a raw row count genuinely would be, which is the
+	// property that actually matters for what this field feeds.
 	Items int
 
 	// FromPrefix reports which rebuild mode actually produced Messages,
@@ -47,10 +53,14 @@ type resolvedHistory struct {
 	// their string values here.
 	FromPrefix bool
 
-	// ReusedBytes is len(MarshalMessages(Messages)): the wire size of
-	// whatever this turn's own new input will be appended to, once the
-	// caller also knows the full prompt's size and can turn the two into
-	// obs.ObservePrefixReuse's ratio.
+	// ReusedBytes is len(MarshalMessages(Messages)) when FromPrefix is
+	// true, and 0 otherwise. An items rebuild reused nothing from a stored
+	// prefix — it rebuilt the whole array from the authoritative source —
+	// so reporting its full length here would make a caller's
+	// obs.ObservePrefixReuse read close to 100% reuse on exactly the
+	// requests where the prefix cache just failed, the reuse ratio and
+	// the cache-miss rate moving in the same direction instead of
+	// opposite ones.
 	ReusedBytes int
 
 	// PrefixChainLen is how many prefix_blobs rows WalkPrefixChain walked
@@ -67,15 +77,16 @@ type resolvedHistory struct {
 }
 
 // errStoreUnavailable is what every store-touching call in this file
-// returns instead of dereferencing a nil store.Store. deps.Store is nil
-// both when persistence was never configured at all (store:false is the
-// only path that deployment ever serves) and, until a live handle replaces
-// this field, during the window after a configured Postgres refuses its
-// very first connection and a background goroutine keeps retrying it: the
-// two cases are indistinguishable from inside this package today, but both
-// deserve the same answer, "not available for this request," rather than a
-// nil-interface method call's panic or silently treating a real, resolvable
-// previous_response_id as if it could never exist.
+// returns instead of dereferencing a nil store.Store. Deps.Store.Get() is
+// nil both when persistence was never configured at all (store:false is
+// the only path that deployment ever serves) and while a configured
+// Postgres's first connection attempt, or a background reconnect after one
+// failed, is still in flight: the two cases are indistinguishable from
+// inside this package, but both deserve the same answer, "not available
+// for this request," rather than a nil-interface method call's panic or
+// silently treating a real, resolvable previous_response_id as if it could
+// never exist. See failures.go's errServiceUnavailable for how this
+// renders to a client.
 var errStoreUnavailable = errors.New("api: persistence is not available for this request")
 
 // errPrefixUnusable is rebuildFromPrefix's own "fall back to items" signal.
@@ -89,7 +100,11 @@ var errPrefixUnusable = errors.New("api: stored prefix chain is not usable")
 // MaxHistoryItems) that a real conversation actually reached. Wrapped with
 // specifics at each call site rather than returned bare, so a caller can
 // still recognise the class of failure with errors.Is while the message
-// itself names which bound and by how much.
+// itself names which bound and by how much. Both bounds are enforced on
+// whichever rebuild mode actually runs — a bound is a fact about the
+// conversation, not about which path happened to serve it, so a chain past
+// either one must fail the same way whether its prefix cache is warm or
+// cold; see rebuildFromPrefix's and rebuildFromItems' own doc comments.
 var errHistoryBoundExceeded = errors.New("api: history exceeds a configured bound")
 
 // approxBytesPerToken turns a rendered byte count into a rough token count
@@ -115,12 +130,17 @@ func approxTokens(byteLen int) int {
 // of touching the field itself, so a request that arrives before the store
 // is ready answers with errStoreUnavailable rather than panicking on a nil
 // interface or quietly treating history it cannot actually reach as if it
-// did not exist.
+// did not exist. Deps.Store's own type (*StoreHandle, not store.Store)
+// backs this beyond convention: nothing else in this package can call a
+// store method on it directly, since a *StoreHandle carries none of its
+// own — the only way to reach one is Get(), which this is the only
+// caller of.
 func (s *Server) store() (store.Store, error) {
-	if s.deps.Store == nil {
+	st := s.deps.Store.Get()
+	if st == nil {
 		return nil, errStoreUnavailable
 	}
-	return s.deps.Store, nil
+	return st, nil
 }
 
 // streamingFromContext reads the streaming flag a handler already recorded
@@ -156,9 +176,11 @@ func streamingFromContext(ctx context.Context) bool {
 // "the whole conversation" would render a real turn's prompt as if the
 // caller's own history simply stopped there, indistinguishable from a model
 // that forgot everything before it — exactly what a configured bound must
-// never produce quietly.
+// never produce quietly. An empty chain never counts as exceeded regardless
+// of maxDepth: len(chain) == maxDepth == 0 would otherwise fall through to
+// indexing chain's last entry, which does not exist.
 func chainDepthExceeded(chain []store.ChainEntry, maxDepth int) bool {
-	if len(chain) != maxDepth {
+	if len(chain) == 0 || len(chain) != maxDepth {
 		return false
 	}
 	return chain[len(chain)-1].PreviousResponseID != nil
@@ -171,12 +193,20 @@ func chainDepthExceeded(chain []store.ChainEntry, maxDepth int) bool {
 //
 // Otherwise it resolves the response first through GetResponse under the
 // owner filter — what turns a foreign or missing identifier into 404 before
-// any prefix blob or item row is ever read — then tries the prefix fast
-// path (rebuildFromPrefix) and falls back to rebuilding from items
-// (rebuildFromItems) whenever the fast path reports its own result is not
-// usable. Both rebuild modes are timed as one obs.ObserveRebuild
-// observation, by mode, and the resulting history size is recorded through
-// obs.ObserveHistory once Messages is final.
+// any prefix blob or item row is ever read — then walks the owner-filtered
+// response chain once, up front, regardless of which rebuild mode ends up
+// serving the request. That chain is not only the items path's own input
+// (as it was before): it is also what makes the prefix fast path safe to
+// trust at all (see rebuildFromPrefix), and it is where the MaxChainDepth
+// bound is enforced, once, ahead of either rebuild — a conversation past
+// that bound must fail the same way whether its prefix cache is warm or
+// cold, not only when a cache miss happens to route it through items.
+//
+// From there this tries the prefix fast path (rebuildFromPrefix) and falls
+// back to rebuilding from items (rebuildFromItems) whenever the fast path
+// reports its own result is not usable. Both rebuild modes are timed as one
+// obs.ObserveRebuild observation, by mode, and the resulting history size is
+// recorded through obs.ObserveHistory once Messages is final.
 func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID *string) (resolvedHistory, error) {
 	if previousID == nil {
 		return resolvedHistory{}, nil
@@ -194,23 +224,23 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 		return resolvedHistory{}, fmt.Errorf("api: resolve history: get response: %w", err)
 	}
 
+	chain, err := st.WalkResponseChain(ctx, ownerID, *previousID, s.deps.MaxChainDepth)
+	if err != nil {
+		return resolvedHistory{}, fmt.Errorf("api: resolve history: walk response chain: %w", err)
+	}
+	if chainDepthExceeded(chain, s.deps.MaxChainDepth) {
+		return resolvedHistory{}, fmt.Errorf("%w: response chain exceeds the configured max chain depth of %d",
+			errHistoryBoundExceeded, s.deps.MaxChainDepth)
+	}
+
 	rebuildStart := time.Now()
-	rh, err := s.rebuildFromPrefix(ctx, *previousID)
+	rh, err := s.rebuildFromPrefix(ctx, chain)
 	mode := obs.RebuildFromPrefix
 	if err != nil {
 		if !errors.Is(err, errPrefixUnusable) {
 			return resolvedHistory{}, err
 		}
 		mode = obs.RebuildFromItems
-
-		chain, walkErr := st.WalkResponseChain(ctx, ownerID, *previousID, s.deps.MaxChainDepth)
-		if walkErr != nil {
-			return resolvedHistory{}, fmt.Errorf("api: resolve history: walk response chain: %w", walkErr)
-		}
-		if chainDepthExceeded(chain, s.deps.MaxChainDepth) {
-			return resolvedHistory{}, fmt.Errorf("%w: response chain exceeds the configured max chain depth of %d",
-				errHistoryBoundExceeded, s.deps.MaxChainDepth)
-		}
 
 		messages, items, buildErr := s.rebuildFromItems(ctx, ownerID, chain)
 		if buildErr != nil {
@@ -222,45 +252,81 @@ func (s *Server) resolveHistory(ctx context.Context, ownerID string, previousID 
 
 	rh.ParentResponseID = previousID
 
-	reused, err := translate.MarshalMessages(rh.Messages)
+	renderedBytes, err := translate.MarshalMessages(rh.Messages)
 	if err != nil {
 		return resolvedHistory{}, fmt.Errorf("api: resolve history: marshal messages: %w", err)
 	}
-	rh.ReusedBytes = len(reused)
+	if rh.FromPrefix {
+		// Only the prefix path's own bytes count as reused; see
+		// resolvedHistory.ReusedBytes' own doc comment for why an items
+		// rebuild leaves this at 0 instead. Items has no row count of its
+		// own on this path either, so it takes the same rendered-message
+		// count observability already treats as this path's stand-in.
+		rh.ReusedBytes = len(renderedBytes)
+		rh.Items = len(rh.Messages)
+	}
 
-	obs.ObserveHistory(rh.Items, approxTokens(rh.ReusedBytes))
+	obs.ObserveHistory(rh.Items, approxTokens(len(renderedBytes)))
 
 	return rh, nil
 }
 
-// rebuildFromPrefix replays id's own materialised prefix chain: the nearest
-// snapshot plus every delta on top of it, in the apply order
-// WalkPrefixChain already returns them in. Each blob decompresses and
-// unmarshals independently and the results concatenate directly — a
-// snapshot blob holds a whole rendered array, a delta blob holds only the
-// suffix appended on top of its parent (see store.PrefixBlob), so
-// concatenating them in apply order reconstructs the same array
-// AppendMessages would have produced by chaining them one at a time.
+// rebuildFromPrefix replays chain[0]'s own materialised prefix chain: the
+// nearest snapshot plus every delta on top of it, in the apply order
+// WalkPrefixChain already returns them in (chain is head-first, so
+// chain[0] is the response resolveHistory asked about; see
+// store.ChainEntry). Each blob decompresses and unmarshals independently
+// and the results concatenate directly — a snapshot blob holds a whole
+// rendered array, a delta blob holds only the suffix appended on top of
+// its parent (see store.PrefixBlob), so concatenating them in apply order
+// reconstructs the same array AppendMessages would have produced by
+// chaining them one at a time.
 //
-// The result is trusted only once it is proven identical to what building
-// it from items would have produced: translate.PromptHash recomputed over
-// the concatenated messages must equal the head blob's own stored hash (the
-// last entry WalkPrefixChain returns, since apply order puts the snapshot
-// first and id's own row last). Anything short of that trust bar —
-// WalkPrefixChain reporting no chain at all or one that never reached a
-// snapshot within the walk bound, a blob that fails to decompress or
-// unmarshal, or a hash that disagrees with a fresh render — is reported as
-// errPrefixUnusable rather than as a failure: the prefix chain is only ever
-// an optimisation over rebuilding from items, which remains authoritative,
-// so a broken or incomplete cache entry degrades the request instead of
-// failing it.
-func (s *Server) rebuildFromPrefix(ctx context.Context, id string) (resolvedHistory, error) {
+// chain is the SAME owner-filtered response chain resolveHistory already
+// walked, and passing it in (rather than just chain[0]'s own id) is what
+// makes this path safe to trust at all. prefix_blobs carries no owner_id
+// column, and WalkPrefixChain follows parent_id — a column independent of
+// previous_response_id, with no foreign key of its own — unconditionally:
+// nothing at the schema level stops a blob chain from stepping onto a
+// response that belongs to a different owner, the way WalkResponseChain's
+// own recursive term is specifically built to refuse (see its doc
+// comment). Every blob WalkPrefixChain returns is checked against chain's
+// own set of ids before any of it is trusted; the first one that is not a
+// member is treated exactly like a broken cache entry (errPrefixUnusable)
+// and this falls back to items, which is safe by construction — it only
+// ever reads rows ListItemsForResponses filters to this owner and to the
+// ids chain itself already proved belong to it.
+//
+// The result is trusted only once it clears two more bars. First, it stays
+// within deps.MaxHistoryItems: a decompressed blob carries no item rows of
+// its own to count, so the rendered message count stands in for the row
+// count the items path counts directly (see resolvedHistory.Items), and
+// exceeding the bound here is reported as errHistoryBoundExceeded, not
+// errPrefixUnusable — a conversation actually past a configured ceiling
+// must fail the same way regardless of which path served it, rather than
+// falling back only to rediscover the identical bound the slow way. Second,
+// translate.PromptHash recomputed over the concatenated messages must equal
+// the head blob's own stored hash (the last entry WalkPrefixChain returns,
+// since apply order puts the snapshot first and chain[0]'s own row last).
+// Short of that: WalkPrefixChain reporting no chain at all or one that
+// never reached a snapshot within the walk bound, a blob that fails to
+// decompress or unmarshal, or a hash that disagrees with a fresh render are
+// all reported as errPrefixUnusable — the prefix chain is only ever an
+// optimisation over rebuilding from items, which remains authoritative, so
+// a broken, untrustworthy or incomplete cache entry degrades the request
+// instead of failing it.
+func (s *Server) rebuildFromPrefix(ctx context.Context, chain []store.ChainEntry) (resolvedHistory, error) {
+	if len(chain) == 0 {
+		return resolvedHistory{}, errPrefixUnusable
+	}
+
 	st, err := s.store()
 	if err != nil {
 		return resolvedHistory{}, err
 	}
 
-	chain, err := st.WalkPrefixChain(ctx, id, s.deps.PrefixWalkDepth)
+	id := chain[0].ID
+	blobs, err := st.WalkPrefixChain(ctx, id, s.deps.PrefixWalkDepth)
 	if err != nil {
 		if errors.Is(err, store.ErrPrefixIncomplete) || errors.Is(err, store.ErrNotFound) {
 			return resolvedHistory{}, errPrefixUnusable
@@ -268,8 +334,20 @@ func (s *Server) rebuildFromPrefix(ctx context.Context, id string) (resolvedHist
 		return resolvedHistory{}, fmt.Errorf("api: rebuild from prefix: walk prefix chain: %w", err)
 	}
 
+	allowed := make(map[string]struct{}, len(chain))
+	for _, entry := range chain {
+		allowed[entry.ID] = struct{}{}
+	}
+	for _, blob := range blobs {
+		if _, ok := allowed[blob.ResponseID]; !ok {
+			s.log.Warn("prefix chain referenced a response outside the owner-filtered chain, falling back to items",
+				slog.String("response_id", blob.ResponseID))
+			return resolvedHistory{}, errPrefixUnusable
+		}
+	}
+
 	var messages []translate.ChatMessage
-	for _, blob := range chain {
+	for _, blob := range blobs {
 		raw, err := store.DecompressBlob(nil, blob.Body)
 		if err != nil {
 			s.log.Warn("prefix blob failed to decompress, falling back to items",
@@ -285,7 +363,12 @@ func (s *Server) rebuildFromPrefix(ctx context.Context, id string) (resolvedHist
 		messages = append(messages, part...)
 	}
 
-	head := chain[len(chain)-1]
+	if len(messages) > s.deps.MaxHistoryItems {
+		return resolvedHistory{}, fmt.Errorf("%w: history carries %d messages, exceeds the configured max history items of %d",
+			errHistoryBoundExceeded, len(messages), s.deps.MaxHistoryItems)
+	}
+
+	head := blobs[len(blobs)-1]
 	if got := translate.PromptHash(messages); !bytes.Equal(got, head.PromptHash) {
 		obs.PromptHashMismatchTotal.Inc()
 		s.log.Warn("prefix hash mismatch against a fresh rebuild, falling back to items",
@@ -296,7 +379,7 @@ func (s *Server) rebuildFromPrefix(ctx context.Context, id string) (resolvedHist
 	return resolvedHistory{
 		Messages:       messages,
 		FromPrefix:     true,
-		PrefixChainLen: len(chain),
+		PrefixChainLen: len(blobs),
 	}, nil
 }
 
@@ -307,13 +390,32 @@ func (s *Server) rebuildFromPrefix(ctx context.Context, id string) (resolvedHist
 // replay order, so this walks it back to front once it has grouped
 // ListItemsForResponses' single-round-trip result by response id.
 //
-// ListItemsForResponses orders its rows by response_id lexicographically,
-// which is not chain order at all — a lexicographically later response_id
-// can be an earlier turn — but it DOES preserve origin/seq order within
-// each response_id's own rows (see its own doc comment), which is exactly
-// replay order for that one turn. Grouping by response id and then walking
-// the group boundaries in chain order therefore restores full replay order
-// without a second sort over the individual rows.
+// ListItemsForResponses orders its rows by (response_id, origin, seq),
+// which sorts responses lexicographically rather than in chain order at
+// all — a lexicographically later response_id can be an earlier turn — and,
+// within one response_id, only as far as origin then seq: store.go's own
+// InputItemPage doc comment states plainly that (response_id, origin, seq)
+// is not unique, so wherever two of one response's own items share both,
+// the database's own order between them is whatever the scan happened to
+// produce that time, not a promise. Grouping by response id restores
+// inter-turn order; each group is then sorted explicitly by
+// (origin, seq, id), the id breaking exactly the tie neither the query nor
+// that key guarantees can never happen, so the rebuilt array is
+// deterministic regardless of what the underlying scan returned.
+//
+// Instructions comes from chain's own root (the last entry, chain being
+// head-first), a column on the response row itself, rather than being
+// re-derived from anything. It is the one field this rebuild could not
+// recover at all without it: Instructions is a per-request field
+// AppendMessages renders as a leading message on a conversation's very
+// first turn only and never stores as an item (see AppendMessages' own doc
+// comment on that rule), so a from-items replay with no other way to reach
+// it would silently render every conversation without its own system
+// prompt — not a slower render, a different one — the moment the prefix
+// cache ever missed once. And because the blob written for whatever turn
+// gets rendered this way becomes the next turn's own starting point, that
+// loss would not self-heal: one transient cache miss would permanently
+// strip the instructions from the rest of the conversation.
 //
 // The row count is checked against deps.MaxHistoryItems before any of it is
 // decoded or rendered: a chain within depth but genuinely carrying more
@@ -345,6 +447,9 @@ func (s *Server) rebuildFromItems(ctx context.Context, ownerID string, chain []s
 	for _, row := range rows {
 		grouped[row.ResponseID] = append(grouped[row.ResponseID], row)
 	}
+	for _, group := range grouped {
+		sortItemGroup(group)
+	}
 
 	ordered := make([]store.Item, 0, len(rows))
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -371,8 +476,29 @@ func (s *Server) rebuildFromItems(ctx context.Context, ownerID string, chain []s
 	}
 
 	messages := translate.RenderMessages(history, translate.RenderOptions{
-		OnUnknownRole: obs.CountUnknownRole,
-		OnUnknownItem: obs.CountUnknownItemType,
+		Instructions:    chain[len(chain)-1].Instructions,
+		OnUnknownRole:   obs.CountUnknownRole,
+		OnUnknownItem:   obs.CountUnknownItemType,
+		OnUnknownCallID: obs.CountUnknownCallID,
 	})
 	return messages, len(ordered), nil
+}
+
+// sortItemGroup orders one response's own rows deterministically by
+// (origin, seq, id). The first two already arrive sorted from
+// ListItemsForResponses' own ORDER BY; this only breaks the tie neither
+// that query nor (response_id, origin, seq) as a key guarantees cannot
+// happen (see store.go's own InputItemPage doc comment). Stable, so two
+// rows the query already fully ordered are never reshuffled by this pass.
+func sortItemGroup(group []store.Item) {
+	sort.SliceStable(group, func(i, j int) bool {
+		a, b := group[i], group[j]
+		if a.Origin != b.Origin {
+			return a.Origin < b.Origin
+		}
+		if a.Seq != b.Seq {
+			return a.Seq < b.Seq
+		}
+		return a.ID < b.ID
+	})
 }
