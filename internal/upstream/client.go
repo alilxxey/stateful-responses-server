@@ -76,11 +76,15 @@ type Options struct {
 	// reports what happened, the caller owns the metric.
 	OnUnknownTransportError func(err error)
 
-	// OnLatency fires once per call, success or failure, in a defer
-	// around the whole call including every retry and backoff wait it
-	// took. streaming distinguishes the non-streaming call path (false)
-	// from a future streaming one (true) sharing this same hook, so a
-	// caller can keep one latency observation split by call shape.
+	// OnLatency fires exactly once per call, success or failure. For the
+	// non-streaming path (streaming false), that is a single defer around
+	// the whole of Complete, covering every retry and backoff wait it
+	// took. For the streaming path (streaming true), it is Stream itself
+	// when a call never establishes a connection (there is no *Stream left
+	// to report through afterward), or otherwise the returned *Stream's
+	// own Close, which covers the stream's full lifetime rather than only
+	// how long establishing it took. Either way, a caller keeps one
+	// latency observation per call, split by shape.
 	OnLatency func(streaming bool, d time.Duration)
 
 	// OnTTFT fires once per stream that ever delivers a frame, when the

@@ -1,23 +1,37 @@
 package upstream
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/tmaxmax/go-sse"
 )
 
-// maxEventBytes bounds a single SSE frame sse.Read will accept before
-// failing with a parse error: generous enough for the largest legitimate
-// delta a chat.completions upstream sends in one event (a long tool-call
-// argument fragment, or an uninterrupted content span), while still
-// bounding how much of a runaway frame this package buffers before giving
-// up on it.
+// maxEventBytes bounds the total on-wire size of one SSE frame — every
+// field line plus the terminating blank line — that sse.Read will accept
+// before failing instead of parsing it: generous enough for the largest
+// legitimate delta a chat.completions upstream sends in one event (a long
+// tool-call argument fragment, or an uninterrupted content span), while
+// still bounding how much of a single frame this package buffers before
+// giving up on it. A frame whose on-wire size is exactly this many bytes
+// is accepted; one byte more is refused and classified under
+// reasonFrameTooLarge (see fail), not treated as an ordinary truncation.
 const maxEventBytes = 1 << 20
+
+// reasonFrameTooLarge is a bounded metrics label distinct from
+// reasonTruncated: a single frame exceeding maxEventBytes is a sizing
+// problem with what the upstream sent in one event, not a stream that
+// stopped partway through, and an operator watching upstream_errors_total
+// needs to be able to tell those two conditions apart rather than have
+// both collapse into the same series.
+const reasonFrameTooLarge = "frame_too_large"
 
 // doneMarker is the sentinel chat.completions upstreams send as the final
 // SSE data frame in place of any other close signal. It is compared
@@ -27,11 +41,18 @@ const maxEventBytes = 1 << 20
 const doneMarker = "[DONE]"
 
 // Stream reads one server-sent-events chat.completions response frame by
-// frame, undecoded. It is single-use and not safe for concurrent Next/Close
-// calls, the same contract iter.Pull2's own next/stop pair carries: a
-// caller drives Next from one goroutine until it returns false, then Close
-// from that same goroutine (or after it), the same shape a *bufio.Scanner
-// or an *http.Response.Body already asks of its caller.
+// frame, undecoded. Next, and Data/Err/FirstByteAt (which only ever report
+// what the most recent Next call left behind), are for a single goroutine
+// to drive sequentially — the same contract a *bufio.Scanner or an
+// *http.Response.Body already asks of its caller. Close is the one
+// exception: it is safe to call from a different goroutine while Next is
+// still blocked reading the network, or concurrently with another Close
+// call, which is exactly the shape a caller abandoning a stalled or
+// disconnected stream needs — that decision routinely arrives on a
+// goroutine other than the one pulling frames. Calling Close is mandatory,
+// even after Next has already returned false on its own: until it runs,
+// the stream holds its connection open and leaks the goroutine sse.Read's
+// pull iterator runs on.
 type Stream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -41,13 +62,24 @@ type Stream struct {
 	next func() (sse.Event, error, bool)
 	stop func()
 
+	// pullMu is held for the full duration of any call that touches next,
+	// stop or resp.Body: every Next call, from entry to return, and
+	// Close's own cleanup. iter.Pull2 forbids calling next and stop
+	// concurrently from two goroutines; this mutex is what actually
+	// enforces that a Close running on another goroutine never touches
+	// either while a Next call might still be mid-read, rather than only
+	// documenting the requirement and hoping a caller respects it.
+	pullMu sync.Mutex
+
 	start       time.Time
 	firstByteAt time.Time
 
 	data      []byte
 	completed bool
 	err       error
-	closed    bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Stream opens one chat.completions call and returns a live reader
@@ -65,18 +97,31 @@ type Stream struct {
 // retry it — which is what makes a partially delivered stream structurally
 // impossible to resend, rather than merely policy-forbidden (see
 // ErrTruncated's own doc comment for why resending one would be wrong).
+//
+// OnLatency fires exactly once for every call to Stream, success or
+// failure, the same guarantee Complete gives it. A call that never
+// establishes a connection has no *Stream to report through later, so it
+// fires here, from this function's own exit; a call that does establish
+// one hands that responsibility to the returned *Stream's Close instead,
+// which reports the stream's full lifetime rather than only how long it
+// took to establish.
 func (c *Client) Stream(ctx context.Context, opts ChatOptions) (*Stream, error) {
 	start := time.Now()
 	callCtx, cancel := callContext(ctx, c.opts.Timeout)
 	established := false
 	defer func() {
 		// Every exit below this point that does NOT reach the success
-		// return leaves callCtx with nothing left to ever cancel it,
-		// since a *Stream (whose own Close would do that) never gets
-		// built on those paths. The success path sets established and
-		// hands cancel to the *Stream instead.
+		// return leaves callCtx with nothing left to ever cancel it, and
+		// OnLatency with no *Stream left to fire it later, since a
+		// *Stream (whose own Close would do both) never gets built on
+		// those paths. The success path sets established, skipping both:
+		// cancel and the one OnLatency observation both become the
+		// *Stream's own to give out, through Close.
 		if !established {
 			cancel()
+			if c.opts.OnLatency != nil {
+				c.opts.OnLatency(true, time.Since(start))
+			}
 		}
 	}()
 
@@ -161,6 +206,9 @@ func (s *Stream) Next() bool {
 		return false
 	}
 
+	s.pullMu.Lock()
+	defer s.pullMu.Unlock()
+
 	for {
 		ev, rawErr, ok := s.next()
 		if !ok {
@@ -200,6 +248,17 @@ func (s *Stream) Next() bool {
 // that case, and checking it first (rather than only when raw also happens
 // to mention it) is what keeps the two reasons from ever colliding into
 // one label for both.
+//
+// A raw error wrapping bufio.ErrTooLong — sse.Read's own parser rejecting a
+// frame past maxEventBytes — gets its own reason (reasonFrameTooLarge)
+// instead of ErrTruncated's, built as an *Error literal directly rather
+// than through ClassifyTransport, whose own switch models a fixed, closed
+// set of reasons that has no slot for this one. StatusCode is left at its
+// zero value, the same shape ClassifyTransport's own transport-classified
+// errors already carry, which is what keeps retryable() answering false
+// for it without needing a named case there either: only reasonConnection
+// is retryable by name, and every other reason, named here or not, falls
+// through to a StatusCode check a zero value never passes.
 func (s *Stream) fail(raw error) {
 	var cerr *Error
 	switch {
@@ -207,6 +266,14 @@ func (s *Stream) fail(raw error) {
 		cerr = ClassifyTransport(fmt.Errorf("%w: %w", s.ctx.Err(), raw))
 	case s.ctx.Err() != nil:
 		cerr = ClassifyTransport(s.ctx.Err())
+	case raw != nil && errors.Is(raw, bufio.ErrTooLong):
+		cerr = &Error{
+			Code:    codeServerError,
+			Type:    typeServer,
+			Message: msgServerError,
+			Err:     raw,
+			reason:  reasonFrameTooLarge,
+		}
 	case raw != nil:
 		cerr = ClassifyTransport(fmt.Errorf("%w: %w", ErrTruncated, raw))
 	default:
@@ -230,39 +297,57 @@ func (s *Stream) Data() []byte { return s.data }
 func (s *Stream) Err() error { return s.err }
 
 // FirstByteAt reports when the first frame arrived, or the zero Time if
-// none ever has. This is the observable fact a caller enforcing "a stream
-// that has begun delivering bytes is never retried" needs: a zero value
-// means nothing has reached the client yet and a fresh attempt would
-// duplicate nothing, a set value means it would.
+// none ever has: it answers whether a frame has reached the client, and
+// nothing more. It is NOT a licence to retry on its own. By the time
+// Stream has returned at all, the request has already reached the
+// upstream, which may already be generating — and billing for — a full
+// completion regardless of whether any frame has been forwarded yet, the
+// same reasoning ErrIncompleteBody's own doc comment gives for its
+// non-streaming counterpart: an established stream that has emitted
+// nothing during a slow prefill, or that died with only keepalives sent so
+// far, still reports a zero FirstByteAt while the upstream may already be
+// committed to producing output. A caller deciding whether re-issuing the
+// request is safe needs to reason about that possibility too, not treat
+// this value alone as the answer.
 func (s *Stream) FirstByteAt() time.Time { return s.firstByteAt }
 
-// Close ends the stream and is safe to call more than once; every call
-// after the first is a no-op. The first call cancels the context before
-// touching anything else: that is what actually interrupts a Next call
-// still blocked reading the network, the same mechanism Complete's own
-// context-cancellation path already relies on, so closing the response
-// body and stopping the pull iterator afterward are both fast, already-
-// unblocked operations rather than ones that could themselves hang waiting
-// on a stalled peer. It then reports this call's total duration and, if
-// any frame ever arrived, the time to the first one — both exactly once,
-// since a caller may reasonably defer Close after Next has already
-// returned false on its own.
+// Close ends the stream. It is safe to call more than once — every call
+// after the first is a no-op, both when they run one after another and
+// when they run concurrently — and it is safe to call from a different
+// goroutine while a Next call on this same Stream is still blocked reading
+// the network, which is the shape a caller abandoning a stalled or
+// disconnected stream actually needs (see the struct doc). Every effect
+// below runs exactly once no matter how many goroutines call this or how
+// many times, and reports this call's total duration and, if any frame
+// ever arrived, the time to the first one — both exactly once, since a
+// caller may reasonably defer Close after Next has already returned false
+// on its own.
+//
+// The context is cancelled before this method touches next, stop or
+// resp.Body at all: that is what actually interrupts a Next call currently
+// blocked reading the network on another goroutine, the same mechanism
+// Complete's own context-cancellation path already relies on. Once that
+// read unblocks, the blocked Next call's own hold on pullMu is released,
+// and the Lock below — already waiting on it — proceeds: this method never
+// calls into the pull iterator or the response body while a Next call
+// might still own them, so the two are fully serialized rather than merely
+// unlikely to collide.
 func (s *Stream) Close() error {
-	if s.closed {
-		return nil
-	}
-	s.closed = true
+	s.closeOnce.Do(func() {
+		s.cancel()
 
-	s.cancel()
-	closeErr := s.resp.Body.Close()
-	s.stop()
+		s.pullMu.Lock()
+		s.closeErr = s.resp.Body.Close()
+		s.stop()
+		firstByteAt := s.firstByteAt
+		s.pullMu.Unlock()
 
-	if !s.firstByteAt.IsZero() && s.opts.OnTTFT != nil {
-		s.opts.OnTTFT(s.firstByteAt.Sub(s.start))
-	}
-	if s.opts.OnLatency != nil {
-		s.opts.OnLatency(true, time.Since(s.start))
-	}
-
-	return closeErr
+		if !firstByteAt.IsZero() && s.opts.OnTTFT != nil {
+			s.opts.OnTTFT(firstByteAt.Sub(s.start))
+		}
+		if s.opts.OnLatency != nil {
+			s.opts.OnLatency(true, time.Since(s.start))
+		}
+	})
+	return s.closeErr
 }
