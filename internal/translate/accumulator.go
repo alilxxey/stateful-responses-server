@@ -3,6 +3,7 @@ package translate
 import (
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -37,6 +38,12 @@ const (
 	toolCallIDPrefix       = "call_"
 )
 
+// toolCallIDMaxLen mirrors ids.MaxLen locally (see boundedCallID), the same
+// no-sibling-import technique reasoningItemPrefix's own comment explains,
+// pinned against the real constant by a test rather than by sharing a
+// symbol.
+const toolCallIDMaxLen = 64
+
 // AccumulatorOptions configures one stream's Accumulator.
 type AccumulatorOptions struct {
 	// ReasoningMode selects how each choice's reasoning is recovered from
@@ -70,9 +77,10 @@ const (
 	openNone openKind = iota
 	openReasoning
 	openMessage
-	// openCall marks an open tool call item: a.call (see the Accumulator
-	// struct) is its live state, mirroring a.reasoning/a.message exactly.
-	// toolDelta is the only thing that ever sets a.open to openCall;
+	// openCall marks the tool-calling PHASE of a turn: one or more entries
+	// in a.calls (see the Accumulator struct and callState) are currently
+	// open, unlike a.reasoning/a.message which each track exactly one live
+	// item. toolDelta is the only thing that ever sets a.open to openCall;
 	// closeOpenExcept, closeCall and Close are the only things that ever
 	// clear it back. See the doc comment's TOOL CALLS section.
 	openCall
@@ -102,16 +110,20 @@ type messageState struct {
 	refusal     strings.Builder
 }
 
-// callState is the live accumulation for one tool call item — open right
-// now, or already closed. Every stream index this Accumulator has ever seen
-// keeps its entry here for the Accumulator's whole life, not just while
-// open: toolDelta's already-closed fold path (see the doc comment's TOOL
-// CALLS section) needs to find the SAME stored item again for a late
-// fragment, never a fresh one and never a dropped one, so the entry outlives
-// the close that set done.
+// callState is the live accumulation for one tool call item, keyed in
+// a.calls by the upstream's own stream index at the moment it opened.
+// Unlike reasoningState/messageState, more than one callState can be
+// simultaneously live: real acceptance upstreams stream several calls'
+// argument fragments genuinely interleaved by index — see the doc
+// comment's TOOL CALLS section — so this Accumulator tracks each open call
+// independently rather than assuming only one is ever in flight. An index
+// is only a disambiguator among calls CURRENTLY in flight together, not a
+// lifetime-unique key: once a callState's done is true, toolDelta simply
+// overwrites a.calls' entry for that same index with a fresh callState if
+// the upstream reuses it, never mutates the old one back open (see
+// toolDelta and TOOL CALLS).
 type callState struct {
 	outputIndex int
-	index       int
 	item        *FunctionCallItem
 	done        bool
 }
@@ -124,10 +136,15 @@ type callState struct {
 // # States
 //
 // At any moment exactly one of four things is true: no output item is open,
-// a reasoning item is open, a message item is open, or a tool call item is
-// open. This is a.open, one field, not three independent booleans,
-// specifically so "reasoning and message both open at once" is not a
-// representable state to accidentally reach.
+// a reasoning item is open, a message item is open, or one or more tool
+// call items are open. This is a.open, one field, not three independent
+// booleans, specifically so "reasoning and message both open at once" is
+// not a representable state to accidentally reach. openCall is the one
+// exception to "exactly one item of that kind": it means "the turn is
+// currently in its tool-calling phase," not "exactly one call is open" —
+// see the TOOL CALLS section for why more than one call genuinely needs to
+// be open simultaneously, and why reasoning and a message still can never
+// be open together, or open at the same time as a call.
 //
 // items holds every item this Accumulator has ever opened, appended exactly
 // once each, at open time, in the order opened. Output index equals
@@ -274,68 +291,77 @@ type callState struct {
 // then justify.
 //
 // toolDelta routes ONE entry of one chunk's delta.tool_calls array, keyed
-// by that entry's own Index (defaulting to 0 when the upstream omits it,
-// the ordinary shape for an upstream that only ever streams one call at a
-// time). Three cases, each argued on its own, none borrowing a neighbour's
-// reasoning:
+// by that entry's own Index (defaulting to 0 when the upstream omits it).
+// MORE THAN ONE call can be open at once, unlike reasoning or a message:
+// ChatRequest.ParallelToolCalls (types_chat.go) is forwarded to the
+// upstream verbatim, and an upstream honouring it streams several calls'
+// argument fragments genuinely interleaved by index, none finishing before
+// the others start — this is the ORDINARY shape under that setting, not an
+// edge case, and a design that assumes only one call is ever open at a time
+// gets it wrong on exactly this shape (see the paragraph below for what
+// that mistake measured as). Three cases, each carrying its OWN argument —
+// none borrowed from a neighbour, and the middle one stated as needing
+// none, rather than silently inheriting the third's:
 //
-//   - The fragment's index is the CURRENTLY OPEN call's own index: this is
-//     its continuation. Its Arguments fragment is appended to the item's
+//   - The fragment's index names a call that is CURRENTLY OPEN: this is its
+//     continuation, regardless of whether any OTHER call also happens to be
+//     open right now — the two are tracked independently in a.calls and
+//     never interact. Its Arguments fragment is appended to that item's own
 //     stored Arguments string and echoed as one
 //     function_call_arguments.delta event (skipped when the fragment's own
 //     Arguments is empty, the same no-event-for-nothing shape textDelta's
-//     own empty-content guard already uses); nothing opens or closes. This
-//     is the common case for every fragment after a call's first: an
-//     upstream streams one call's arguments across many small chunks, the
-//     same shape a message's text arrives in.
-//   - The fragment's index belongs to a call that has ALREADY closed (see
-//     closeCall): its Arguments fragment is still appended to that SAME
-//     stored item's Arguments string, but emits nothing. This is a
-//     deliberate, argued choice, not a silent drop: closeCall already sent
-//     that item's function_call_arguments.done carrying everything
-//     accumulated up to that point, telling the client the argument string
-//     is final; emitting a further delta for an item the client was just
-//     told is done has no event family to carry it under and nothing left
-//     to correct on the wire. Folding the fragment into the stored copy
-//     anyway, rather than discarding it outright, is what keeps Items() and
-//     AssistantMessages's replay of the full turn complete even though the
-//     LIVE stream under-reported this one fragment — the stored record and
-//     the wire are allowed to diverge here, but only in the direction of
-//     the stored record knowing MORE, never less.
-//   - Anything else — a brand new index never seen before, or an index that
-//     belongs to a DIFFERENT call that is still open right now — must close
-//     whatever is open first, then open fresh. The two cases folded into
-//     this one branch share a single argument: this file only ever tracks
-//     ONE call open at a time (a.call, mirroring a.reasoning/a.message
-//     exactly), so the only signal it ever gets that a call is finished is
-//     a DIFFERENT index arriving — there is no dedicated "this call is
-//     done" delta of its own — and that signal is unconditional: whatever
-//     was open before, of any kind (a different call, a reasoning item, a
-//     message, or nothing), closes right here. This is why this branch
-//     calls closeOpenExcept with openNone rather than openCall: openCall as
-//     the keep argument would, correctly by that helper's own contract,
-//     leave a DIFFERENT already-open call alone since both share the
-//     openCall KIND — but a same-kind, different-INSTANCE transition is
-//     exactly what a new tool index is, unlike reasoning or a message,
-//     which have real same-item continuation semantics within one open
-//     cycle. A freshly opened call mints fc_ for the item's own id always,
+//     own empty-content guard already uses); nothing opens, and no OTHER
+//     call is touched.
+//   - The fragment's index has never been seen before: it opens a fresh
+//     function_call item, the same way any first fragment always has. This
+//     needs no argument beyond that — it is the base case, unchanged by
+//     everything below, and is called out only so the THIRD case is not
+//     mistaken for an extension of it.
+//   - The fragment's index belongs to a call that has ALREADY closed: it
+//     ALSO opens a fresh function_call item at a NEW output index — same
+//     mechanism as the case above, minting fc_ for the item's own id always
 //     and call_ for the call id only when this fragment carried none of its
-//     own: CONTRACT distinguishes the id a client addresses the item by
-//     from the id the model uses to correlate its own result, and a client
-//     needs both to exist even when an upstream fragment under-reports one
-//     of them.
+//     own or one over the shared id length ceiling (see boundedCallID) —
+//     but for a genuinely different reason, which is the one place in this
+//     file a real, measured defect lived: it does NOT try to append into
+//     whatever the closed item's Arguments already were. A stream index is
+//     only a disambiguator among calls CURRENTLY in flight together, not a
+//     lifetime-unique key, so an index reappearing after its call closed is
+//     treated exactly like a brand new one, never as a continuation of a
+//     call the client was already told is finished. Appending into an
+//     already-closed item's Arguments in place — an earlier version of this
+//     file's own behaviour — either corrupts already-final JSON a client
+//     already parsed from that call's function_call_arguments.done, or
+//     silently misattributes a genuinely NEW call's own id, name and
+//     arguments onto an unrelated finished item; opening a fresh item
+//     instead is what keeps both of those impossible, at the cost of a
+//     rare, mostly-empty extra item on the wire when the reused fragment
+//     turns out to have been a genuinely stray trailing one — a real but
+//     far smaller cost than corruption.
 //
-// This file never tracks more than one call open at once: a second index
-// arriving always closes the first, per the branch above, rather than
-// opening a second SIMULTANEOUSLY open call alongside it. This is a real
-// limitation on genuinely parallel, interleaved tool-call streaming (several
-// calls each accumulating arguments at once, none finishing before another
-// starts), stated here rather than left to be discovered as a surprise: it
-// is not implemented because nothing this service's own request surface
-// exercises it (ChatRequest, in types_chat.go, names no field for it), not
-// because it was judged impossible or unimportant in general. See MULTIPLE
-// CHOICES IN ONE CHUNK below for the analogous, equally out-of-scope gap on
-// the reasoning/content side.
+// Only two things ever close a call, through the SAME closeOpenExcept choke
+// point every other transition uses: a kind transition away from calls
+// entirely (a reasoning item or a message wants to open while a.open ==
+// openCall — closeOpenExcept's existing openCall case, unchanged), and
+// Close, at the true end of the stream, using the FinishReason()-derived
+// status exactly like closeReasoning/closeMessage already do (see CLOSING
+// THE STREAM). Both close EVERY call still open, never a single one
+// selectively, in the reverse of the order they were opened (see closeCall).
+// The mere arrival of a DIFFERENT call's own index is deliberately NOT a
+// closing signal, and must never become one again: an earlier version of
+// this file closed whatever call was open the instant a different index
+// appeared, and under genuinely interleaved parallel-call streaming — the
+// ordinary shape, not a theoretical one — that closed calls that were still
+// receiving fragments. The wire received a premature
+// function_call_arguments.done carrying truncated, syntactically invalid
+// JSON, marked completed, while the fragments kept arriving and were
+// (correctly) routed into the still-live stored item: a client parses
+// broken JSON from the event this file's own CONTRACT says is authoritative
+// while the server's own history holds the correct string, and nothing
+// anywhere reports an error — exactly the invisible client/store divergence
+// this whole file exists to prevent. Measured directly with two calls whose
+// argument fragments were interleaved by index (see accumulator_test.go's
+// interleaved multi-fragment test for the exact before/after sequences).
 //
 // # EMPTY DELTAS AND CHUNKS THAT FIT NO RULE
 //
@@ -469,8 +495,8 @@ type callState struct {
 // # MULTIPLE CHOICES IN ONE CHUNK
 //
 // Ingest's own "for each choice, in order" loop shares ONE splitter, ONE
-// a.open, ONE a.reasoning/a.message/a.call and ONE a.calls map across every
-// choice in chunk.Choices, with no per-choice partition of any of them.
+// a.open, ONE a.reasoning/a.message and ONE a.calls map across every choice
+// in chunk.Choices, with no per-choice partition of any of them.
 // When a chunk carries more than one choice — a client that set the
 // upstream request's own n above 1 — every choice's content, reasoning and
 // tool-call fragments are routed through that ONE shared state as if they
@@ -533,8 +559,8 @@ type callState struct {
 //     reasoningDelta/textDelta exactly like any other fragment, with no
 //     ROUTING ORDER ambiguity to resolve since only one span can ever be
 //     present.
-//   - An item left open forever. Whatever a.open still is after that flush
-//     — openReasoning, openMessage, openCall, or openNone if the turn's own
+//   - Items left open forever. Whatever a.open still is after that flush —
+//     openReasoning, openMessage, openCall, or openNone if the turn's own
 //     last real event already closed everything — closes with a status
 //     that depends on FinishReason(): ItemStatusIncomplete when it is
 //     exactly FinishLength (the model hit its output cap mid-item, a
@@ -548,7 +574,14 @@ type callState struct {
 //     unconditionally, since every one of those is a live mid-stream
 //     transition where something else arrived to take over, never the
 //     stream ending — only Close's own call sites use the
-//     FinishReason()-derived value.
+//     FinishReason()-derived value. When a.open == openCall this can mean
+//     SEVERAL items, not one — every call still in flight when the stream
+//     truly ends closes together, in the reverse of the order each one was
+//     opened (see closeCall); "the finish reason" is what this file uses to
+//     decide their status, and "Close" is the one place that decision is
+//     ever acted on — a different call's index arriving is never itself a
+//     closing signal (see the doc comment's TOOL CALLS section for the
+//     measured cost of getting that wrong).
 //
 // Close is idempotent: a second call returns (nil, nil) and touches
 // nothing, checked before Flush runs so a caller that reaches this from
@@ -578,8 +611,12 @@ type Accumulator struct {
 	open      openKind
 	reasoning *reasoningState
 	message   *messageState
-	call      *callState
-	calls     map[int]*callState
+
+	// calls holds every tool call index this Accumulator has ever opened,
+	// live or already closed, for the whole of its life — see callState's
+	// own doc comment for why more than one entry can be open (done ==
+	// false) at once, unlike reasoning/message.
+	calls map[int]*callState
 
 	// closed is true once Close has run. It is what makes Close idempotent
 	// (see the doc comment's CLOSING THE STREAM section) and what
@@ -704,17 +741,16 @@ func (a *Accumulator) OutputIndex() int { return len(a.items) }
 // one call site per kind, so opening a new kind of item always closes out a
 // different kind that was open through the same choke point rather than a
 // call duplicated (and eventually left to drift) at every place that might
-// need it. closeCall has the same shape as closeReasoning and closeMessage:
-// append its close events to events, return the extended slice, and clear
-// a.open back to openNone.
-//
-// keep being openNone is a real, used call shape here, not a placeholder:
-// toolDelta passes it when a NEW tool call index must close whatever was
-// open, of ANY kind, INCLUDING a different call — since a different index
-// is a different item, not the same call continuing (unlike a reasoning or
-// message item's own continuation), "close unconditionally" rather than
-// "close unless this exact kind" is the correct request there. See the doc
-// comment's TOOL CALLS section.
+// need it. closeCall has the same shape as closeReasoning and closeMessage
+// at this call site: append its close events to events, return the
+// extended slice, and clear a.open back to openNone — internally it may
+// close several call items at once (see closeCall), never just one, since
+// keep == openCall here means "leave every currently open call alone,"
+// not "leave at most one call alone": toolDelta passes openCall from its
+// own new-call branch specifically so a DIFFERENT call that is still open
+// is never touched by this choke point, only reasoning/message are (see the
+// doc comment's TOOL CALLS section for why a different call's own index
+// must never close it).
 func (a *Accumulator) closeOpenExcept(events []Event, keep openKind) []Event {
 	switch a.open {
 	case openReasoning:
@@ -995,33 +1031,49 @@ func snapshotItem(it Item) Item {
 
 // toolDelta routes one entry of one chunk's delta.tool_calls array. See the
 // doc comment's TOOL CALLS section for the full, argued contract; this is
-// the mechanism it describes.
+// the mechanism it describes. A call's own index is looked up ONCE, in
+// a.calls, and reused whether this fragment continues it or (because it is
+// unseen or already closed) starts a fresh one: there is deliberately no
+// third path that closes a DIFFERENT open call just because this fragment's
+// index differs from it — see closeOpenExcept(events, openCall) below, which
+// closes reasoning/message if either is open but leaves every OTHER call
+// alone by construction.
 func (a *Accumulator) toolDelta(events []Event, tc ChatToolCall) []Event {
 	idx := 0
 	if tc.Index != nil {
 		idx = *tc.Index
 	}
 
-	switch {
-	case a.open == openCall && a.call.index == idx:
-		// Falls through to the shared argument-append tail below: this
-		// fragment continues the currently open call.
-	case a.calls[idx] != nil && a.calls[idx].done:
-		a.calls[idx].item.Arguments += tc.Function.Arguments
-		return events
-	default:
-		events = a.closeOpenExcept(events, openNone)
+	st, open := a.calls[idx]
+	if !open || st.done {
+		events = a.closeOpenExcept(events, openCall)
 		events = a.openCall(events, idx, tc)
+		st = a.calls[idx]
 	}
 
 	if tc.Function.Arguments == "" {
 		return events
 	}
-	st := a.call
 	st.item.Arguments += tc.Function.Arguments
 	return append(events, Event{Type: EventFunctionCallArgumentsDelta, Payload: FunctionCallArgumentsDeltaPayload{
 		ItemID: st.item.ID, OutputIndex: st.outputIndex, Delta: tc.Function.Arguments,
 	}})
+}
+
+// boundedCallID returns id verbatim, or a freshly minted call id when id is
+// empty or longer than toolCallIDMaxLen. CONTRACT requires every id this
+// file hands out stay inside the shared 64-character ceiling; every OTHER
+// id this file mints already does, by construction (ids.Mint enforces it
+// itself), but a call id can also arrive VERBATIM from the upstream
+// fragment — the one path where a foreign, unbounded string would otherwise
+// reach a client as this service's own id. A hundred-character upstream id
+// is not hypothetical: it is what an unbounded pass-through was measured
+// producing.
+func boundedCallID(id string, mint func(string) string) string {
+	if id == "" || len(id) > toolCallIDMaxLen {
+		return mint(toolCallIDPrefix)
+	}
+	return id
 }
 
 // openCall mints and opens a fresh function_call item at the next output
@@ -1029,50 +1081,60 @@ func (a *Accumulator) toolDelta(events []Event, tc ChatToolCall) []Event {
 // output_item.added event a function call's open gets (see the TOOL CALLS
 // section for why there is no second, content-part-layer event to follow
 // it the way openReasoning/openMessage each emit one). Callers must have
-// already closed out whatever else was open (toolDelta's own job, via
-// closeOpenExcept) and must not call this while idx's own call is already
-// open.
+// already closed out whatever else needed to close (toolDelta's own job,
+// via closeOpenExcept) and must not call this while idx's own call is
+// already open — a.calls[idx] is simply overwritten here, which is exactly
+// right whether idx was never seen before or belonged to a call that has
+// since closed (see the doc comment's TOOL CALLS section for why a closed
+// entry is replaced, never appended into).
 func (a *Accumulator) openCall(events []Event, idx int, tc ChatToolCall) []Event {
-	callID := tc.ID
-	if callID == "" {
-		callID = a.opts.MintID(toolCallIDPrefix)
-	}
+	callID := boundedCallID(tc.ID, a.opts.MintID)
 	id := a.opts.MintID(functionCallItemPrefix)
 	outIdx := len(a.items)
 	a.items = append(a.items, functionCallItem(id, callID, tc.Function.Name))
 	a.open = openCall
 
-	st := &callState{outputIndex: outIdx, index: idx, item: a.items[outIdx].FunctionCall}
-	a.call = st
-	a.calls[idx] = st
+	a.calls[idx] = &callState{outputIndex: outIdx, item: a.items[outIdx].FunctionCall}
 
 	return append(events, Event{Type: EventOutputItemAdded, Payload: OutputItemPayload{OutputIndex: outIdx, Item: snapshotItem(a.items[outIdx])}})
 }
 
-// closeCall finalises and closes the open tool call item with the given
-// status, emitting function_call_arguments.done — carrying the complete,
-// concatenated argument string, since CONTRACT is explicit that a client
-// parses arguments from THIS event rather than reassembling deltas itself —
-// then output_item.done. Callers must only call this while a.open ==
-// openCall. status is a parameter for the same reason closeReasoning's and
+// closeCall closes EVERY tool call item still open with the given status,
+// not just one — see callState's own doc comment for why more than one can
+// be open at once — emitting, for each, function_call_arguments.done
+// (carrying the complete, concatenated argument string, since CONTRACT is
+// explicit that a client parses arguments from THIS event rather than
+// reassembling deltas itself) then output_item.done. The calls close in the
+// REVERSE of the order they were opened (descending output index), per the
+// CONTRACT rule that everything opened closes in the reverse of the order
+// it was opened. Callers must only call this while a.open == openCall.
+// status is a parameter for the same reason closeReasoning's and
 // closeMessage's is: see the CLOSING THE STREAM section for the case where
 // it is ItemStatusIncomplete; every call site inside this file other than
 // Close's own always passes ItemStatusCompleted, since each of those is a
-// live transition mid-stream, never the stream ending.
+// live transition mid-stream (a reasoning item or a message opening while
+// calls are active — see closeOpenExcept), never the stream ending.
 func (a *Accumulator) closeCall(events []Event, status string) []Event {
-	st := a.call
-	st.item.Status = status
-	st.done = true
+	open := make([]*callState, 0, len(a.calls))
+	for _, st := range a.calls {
+		if !st.done {
+			open = append(open, st)
+		}
+	}
+	sort.Slice(open, func(i, j int) bool { return open[i].outputIndex > open[j].outputIndex })
 
-	events = append(events,
-		Event{Type: EventFunctionCallArgumentsDone, Payload: FunctionCallArgumentsDonePayload{
-			ItemID: st.item.ID, OutputIndex: st.outputIndex, Arguments: st.item.Arguments,
-		}},
-		Event{Type: EventOutputItemDone, Payload: OutputItemPayload{OutputIndex: st.outputIndex, Item: snapshotItem(a.items[st.outputIndex])}},
-	)
+	for _, st := range open {
+		st.item.Status = status
+		st.done = true
+		events = append(events,
+			Event{Type: EventFunctionCallArgumentsDone, Payload: FunctionCallArgumentsDonePayload{
+				ItemID: st.item.ID, OutputIndex: st.outputIndex, Arguments: st.item.Arguments,
+			}},
+			Event{Type: EventOutputItemDone, Payload: OutputItemPayload{OutputIndex: st.outputIndex, Item: snapshotItem(a.items[st.outputIndex])}},
+		)
+	}
 
 	a.open = openNone
-	a.call = nil
 	return events
 }
 

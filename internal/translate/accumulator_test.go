@@ -3,6 +3,7 @@ package translate
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +104,26 @@ func toolArgsChunk(index int, args string) *ChatChunk {
 		Index:    &index,
 		Function: ChatToolFunction{Arguments: args},
 	}}})
+}
+
+// toolCallFragment is toolCallChunk's own single ChatToolCall, for
+// combining several calls' fragments into ONE chunk via multiToolCallChunk
+// — the shape parallel tool calls can genuinely arrive in.
+func toolCallFragment(index int, id, name, args string) ChatToolCall {
+	return ChatToolCall{Index: &index, ID: id, Type: chatToolCallTypeFunction, Function: ChatToolFunction{Name: name, Arguments: args}}
+}
+
+// toolArgsFragment is toolArgsChunk's own single ChatToolCall.
+func toolArgsFragment(index int, args string) ChatToolCall {
+	return ChatToolCall{Index: &index, Function: ChatToolFunction{Arguments: args}}
+}
+
+// multiToolCallChunk builds one chunk whose delta.tool_calls array carries
+// every fragment in tcs, in order — the shape two (or more) parallel calls'
+// fragments arrive in when an upstream packs them into a single chunk
+// rather than spreading them across several.
+func multiToolCallChunk(tcs ...ChatToolCall) *ChatChunk {
+	return deltaChunk(ChatDelta{ToolCalls: tcs})
 }
 
 // multiChoiceChunk builds one chunk carrying len(contents) choices, each a
@@ -1326,8 +1347,14 @@ func TestToolCallOpensEmitsAddedThenArgumentDeltasNoContentPart(t *testing.T) {
 	}
 }
 
-// TestToolCallSecondIndexClosesFirstAndOpensNext is required scenario 2.
-func TestToolCallSecondIndexClosesFirstAndOpensNext(t *testing.T) {
+// TestToolCallTwoIndicesBothStayOpenSimultaneously supersedes required
+// scenario 2 as originally written ("a second tool index closes the first
+// call"): that was itself the fix-round-1 Critical. A real acceptance
+// upstream honouring ChatRequest.ParallelToolCalls streams several calls'
+// fragments genuinely interleaved by index, none finishing before another
+// starts, so a second index arriving must NOT close the first — both stay
+// open, tracked independently.
+func TestToolCallTwoIndicesBothStayOpenSimultaneously(t *testing.T) {
 	a, _ := newTestAccumulator("reasoning_content")
 
 	events1, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "{}"))
@@ -1340,14 +1367,14 @@ func TestToolCallSecondIndexClosesFirstAndOpensNext(t *testing.T) {
 		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id0 + `","output_index":0,"delta":"{}"}`},
 	})
 
+	// The second call's own index arriving must NOT close the first: this
+	// is exactly the shape the fix-round-1 Critical measured getting wrong.
 	events2, err := a.Ingest(toolCallChunk(1, "call_2", "bar", ""))
 	if err != nil {
 		t.Fatalf("Ingest (second call): unexpected error: %v", err)
 	}
 	id1 := "fc_00000000000000000000000002"
 	assertEvents(t, events2, []wantEvent{
-		{EventFunctionCallArgumentsDone, `{"item_id":"` + id0 + `","output_index":0,"arguments":"{}"}`},
-		{EventOutputItemDone, `{"output_index":0,"item":{"type":"function_call","id":"` + id0 + `","call_id":"call_1","name":"foo","arguments":"{}","status":"completed"}}`},
 		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"function_call","id":"` + id1 + `","call_id":"call_2","name":"bar","arguments":"","status":"in_progress"}}`},
 	})
 
@@ -1355,33 +1382,199 @@ func TestToolCallSecondIndexClosesFirstAndOpensNext(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("len(Items()) = %d, want 2", len(items))
 	}
-	if items[0].FunctionCall.Status != ItemStatusCompleted || items[0].FunctionCall.Arguments != "{}" {
-		t.Errorf("item 0 = %+v, want completed with arguments %q", items[0].FunctionCall, "{}")
+	if items[0].FunctionCall.Status != ItemStatusInProgress || items[0].FunctionCall.Arguments != "{}" {
+		t.Errorf("item 0 = %+v, want STILL in_progress with arguments %q (must not have closed when index 1 arrived)", items[0].FunctionCall, "{}")
 	}
 	if items[1].FunctionCall.Status != ItemStatusInProgress {
 		t.Errorf("item 1 status = %q, want %q", items[1].FunctionCall.Status, ItemStatusInProgress)
 	}
 }
 
-// TestToolDeltaFoldsFragmentForAlreadyClosedCallSilently pins the TOOL
-// CALLS section's second branch: a fragment for an index that already
-// closed is folded into the stored item, but produces no event.
-func TestToolDeltaFoldsFragmentForAlreadyClosedCallSilently(t *testing.T) {
+// TestToolCallsInterleavedMultiFragmentArgumentsForTwoCalls is fix-round-1's
+// required regression test for the Critical: two calls each stream SEVERAL
+// argument fragments, genuinely interleaved by index — some sharing one
+// chunk's own tool_calls array, some arriving in separate chunks in the
+// opposite order — and neither call's own index arriving may close the
+// OTHER. This is the shape an earlier version of this file measured wrong:
+// a premature function_call_arguments.done carrying truncated, invalid JSON
+// for whichever call was still receiving fragments when the other call's
+// index appeared, while the correctly-routed full string sat only in the
+// stored item. It is also the coverage hole fix-round-1 named directly: no
+// prior test streamed a multi-fragment argument to any call except the
+// first, so a mutation that appends every continuation onto whichever call
+// opened first (merging both calls' fragments into one nonsense string
+// while leaving the other's Arguments empty) survived the whole suite.
+func TestToolCallsInterleavedMultiFragmentArgumentsForTwoCalls(t *testing.T) {
 	a, _ := newTestAccumulator("reasoning_content")
 
-	if _, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "")); err != nil {
-		t.Fatalf("Ingest (open call 0): unexpected error: %v", err)
+	// Both calls open together, in ONE chunk's tool_calls array — the
+	// "both calls arrive in one chunk" shape named in the same finding.
+	events1, err := a.Ingest(multiToolCallChunk(
+		toolCallFragment(0, "call_a", "fn_a", ""),
+		toolCallFragment(1, "call_b", "fn_b", ""),
+	))
+	if err != nil {
+		t.Fatalf("Ingest (both open): unexpected error: %v", err)
 	}
-	if _, err := a.Ingest(toolCallChunk(1, "call_2", "bar", "")); err != nil {
-		t.Fatalf("Ingest (open call 1, closes call 0): unexpected error: %v", err)
+	id0 := "fc_00000000000000000000000001"
+	id1 := "fc_00000000000000000000000002"
+	assertEvents(t, events1, []wantEvent{
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"function_call","id":"` + id0 + `","call_id":"call_a","name":"fn_a","arguments":"","status":"in_progress"}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"function_call","id":"` + id1 + `","call_id":"call_b","name":"fn_b","arguments":"","status":"in_progress"}}`},
+	})
+
+	// Both calls' first argument fragments, interleaved, in ONE chunk.
+	events2, err := a.Ingest(multiToolCallChunk(
+		toolArgsFragment(0, `{"a"`),
+		toolArgsFragment(1, `{"b"`),
+	))
+	if err != nil {
+		t.Fatalf("Ingest (interleaved fragment 1): unexpected error: %v", err)
+	}
+	assertEvents(t, events2, []wantEvent{
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id0 + `","output_index":0,"delta":"{\"a\""}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id1 + `","output_index":1,"delta":"{\"b\""}`},
+	})
+
+	// Remaining fragments, across SEPARATE chunks, call 1 arriving before
+	// call 0 this time: arrival order must not matter to either call's own
+	// accumulation.
+	events3, err := a.Ingest(toolArgsChunk(1, ":2"))
+	if err != nil {
+		t.Fatalf("Ingest (call 1 frag 2): unexpected error: %v", err)
+	}
+	assertEvents(t, events3, []wantEvent{
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id1 + `","output_index":1,"delta":":2"}`},
+	})
+
+	events4, err := a.Ingest(toolArgsChunk(0, ":1"))
+	if err != nil {
+		t.Fatalf("Ingest (call 0 frag 2): unexpected error: %v", err)
+	}
+	assertEvents(t, events4, []wantEvent{
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id0 + `","output_index":0,"delta":":1"}`},
+	})
+
+	events5, err := a.Ingest(toolArgsChunk(1, "}"))
+	if err != nil {
+		t.Fatalf("Ingest (call 1 frag 3): unexpected error: %v", err)
+	}
+	assertEvents(t, events5, []wantEvent{
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id1 + `","output_index":1,"delta":"}"}`},
+	})
+
+	events6, err := a.Ingest(toolArgsChunk(0, "}"))
+	if err != nil {
+		t.Fatalf("Ingest (call 0 frag 3): unexpected error: %v", err)
+	}
+	assertEvents(t, events6, []wantEvent{
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + id0 + `","output_index":0,"delta":"}"}`},
+	})
+
+	// Neither call has closed yet: a call only closes via a kind transition
+	// or Close, never via fragment routing for either index.
+	for _, batch := range [][]Event{events1, events2, events3, events4, events5, events6} {
+		for _, e := range batch {
+			if e.Type == EventFunctionCallArgumentsDone || e.Type == EventOutputItemDone {
+				t.Fatalf("unexpected %q before Close", e.Type)
+			}
+		}
 	}
 
-	events, err := a.Ingest(toolArgsChunk(0, "late"))
+	closeEvents, err := a.Close()
 	if err != nil {
-		t.Fatalf("Ingest (late fragment for closed call): unexpected error: %v", err)
+		t.Fatalf("Close: unexpected error: %v", err)
 	}
-	if len(events) != 0 {
-		t.Fatalf("late fragment for an already-closed call produced %d events, want 0: %v", len(events), eventTypes(events))
+	// Reverse of open order: call 1 (opened second) closes first.
+	assertEvents(t, closeEvents, []wantEvent{
+		{EventFunctionCallArgumentsDone, `{"item_id":"` + id1 + `","output_index":1,"arguments":"{\"b\":2}"}`},
+		{EventOutputItemDone, `{"output_index":1,"item":{"type":"function_call","id":"` + id1 + `","call_id":"call_b","name":"fn_b","arguments":"{\"b\":2}","status":"completed"}}`},
+		{EventFunctionCallArgumentsDone, `{"item_id":"` + id0 + `","output_index":0,"arguments":"{\"a\":1}"}`},
+		{EventOutputItemDone, `{"output_index":0,"item":{"type":"function_call","id":"` + id0 + `","call_id":"call_a","name":"fn_a","arguments":"{\"a\":1}","status":"completed"}}`},
+	})
+
+	items := a.Items()
+	if len(items) != 2 {
+		t.Fatalf("len(Items()) = %d, want 2", len(items))
+	}
+	if items[0].FunctionCall.Arguments != `{"a":1}` {
+		t.Errorf("call 0 final arguments = %q, want %q", items[0].FunctionCall.Arguments, `{"a":1}`)
+	}
+	if items[1].FunctionCall.Arguments != `{"b":2}` {
+		t.Errorf("call 1 final arguments = %q, want %q", items[1].FunctionCall.Arguments, `{"b":2}`)
+	}
+}
+
+// TestReusedIndexAfterCloseOpensFreshItemNeverAppendsToClosed replaces
+// TestToolDeltaFoldsFragmentForAlreadyClosedCallSilently, which pinned
+// exactly the defect fix-round-1 found: silently folding a re-issued
+// fragment into an already-closed item's Arguments risks corrupting
+// already-final JSON, or misattributing a genuinely new call's own id and
+// name onto the wrong item. The corrected behaviour: a fragment for an
+// index whose call has already closed opens a FRESH item at a NEW output
+// index instead, using whatever id/name/arguments THIS fragment carries,
+// and never touches the closed item's own stored Arguments again.
+func TestReusedIndexAfterCloseOpensFreshItemNeverAppendsToClosed(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "a")); err != nil {
+		t.Fatalf("Ingest (open call 0): unexpected error: %v", err)
+	}
+	// A kind transition (reasoning opening) is the only way a call closes
+	// mid-stream; it closes call 0 as a side effect.
+	if _, err := a.Ingest(reasoningFieldChunk("hi")); err != nil {
+		t.Fatalf("Ingest (reasoning closes call 0): unexpected error: %v", err)
+	}
+
+	events, err := a.Ingest(toolCallChunk(0, "call_3", "baz", "more"))
+	if err != nil {
+		t.Fatalf("Ingest (index 0 reused): unexpected error: %v", err)
+	}
+
+	rID := "rs_00000000000000000000000002"
+	freshID := "fc_00000000000000000000000003"
+	assertEvents(t, events, []wantEvent{
+		{EventReasoningSummaryTextDone, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"text":"hi"}`},
+		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":"hi"}}`},
+		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":1,"content_index":0,"text":"hi"}`},
+		{EventOutputItemDone, `{"output_index":1,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"hi"}],"content":[{"type":"reasoning_text","text":"hi"}],"status":"completed"}}`},
+		{EventOutputItemAdded, `{"output_index":2,"item":{"type":"function_call","id":"` + freshID + `","call_id":"call_3","name":"baz","arguments":"","status":"in_progress"}}`},
+		{EventFunctionCallArgumentsDelta, `{"item_id":"` + freshID + `","output_index":2,"delta":"more"}`},
+	})
+
+	items := a.Items()
+	if len(items) != 3 {
+		t.Fatalf("len(Items()) = %d, want 3", len(items))
+	}
+	if items[0].FunctionCall.Arguments != "a" || items[0].FunctionCall.CallID != "call_1" || items[0].FunctionCall.Name != "foo" {
+		t.Errorf("original call 0 = %+v, want untouched (arguments %q, call_id %q, name %q)", items[0].FunctionCall, "a", "call_1", "foo")
+	}
+	if items[0].FunctionCall.Status != ItemStatusCompleted {
+		t.Errorf("original call 0 status = %q, want %q", items[0].FunctionCall.Status, ItemStatusCompleted)
+	}
+	if items[2].FunctionCall.Arguments != "more" || items[2].FunctionCall.CallID != "call_3" || items[2].FunctionCall.Name != "baz" {
+		t.Errorf("fresh call = %+v, want its own id/name/arguments (arguments %q, call_id %q, name %q)", items[2].FunctionCall, "more", "call_3", "baz")
+	}
+	if items[2].FunctionCall.Status != ItemStatusInProgress {
+		t.Errorf("fresh call status = %q, want %q", items[2].FunctionCall.Status, ItemStatusInProgress)
+	}
+}
+
+// TestCloseWithFinishLengthMarksAllOpenCallsIncomplete extends
+// TestCloseWithFinishLengthMarksOpenCallIncomplete to the multi-call case:
+// EVERY call still open when the stream ends closes incomplete together,
+// not just whichever one happens to be tracked as "the" open call.
+func TestCloseWithFinishLengthMarksAllOpenCallsIncomplete(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	if _, err := a.Ingest(toolCallChunk(0, "call_1", "foo", "{")); err != nil {
+		t.Fatalf("Ingest (call 0): unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(toolCallChunk(1, "call_2", "bar", "{")); err != nil {
+		t.Fatalf("Ingest (call 1): unexpected error: %v", err)
+	}
+	if _, err := a.Ingest(finishChunk(FinishLength)); err != nil {
+		t.Fatalf("Ingest (finish): unexpected error: %v", err)
 	}
 
 	if _, err := a.Close(); err != nil {
@@ -1392,11 +1585,64 @@ func TestToolDeltaFoldsFragmentForAlreadyClosedCallSilently(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("len(Items()) = %d, want 2", len(items))
 	}
-	if items[0].FunctionCall.Arguments != "late" {
-		t.Errorf("closed call's stored arguments = %q, want %q (the late fragment must still be folded in)", items[0].FunctionCall.Arguments, "late")
+	for i, it := range items {
+		if it.FunctionCall.Status != ItemStatusIncomplete {
+			t.Errorf("item %d status = %q, want %q", i, it.FunctionCall.Status, ItemStatusIncomplete)
+		}
 	}
-	if items[0].FunctionCall.Status != ItemStatusCompleted {
-		t.Errorf("closed call's status = %q, want %q (it was already closed when the fragment arrived)", items[0].FunctionCall.Status, ItemStatusCompleted)
+}
+
+// TestBoundedCallIDMintsFreshWhenUpstreamIDTooLong pins the minor finding:
+// an upstream call id passing through unbounded is the one path a foreign,
+// non-minted id could otherwise reach a client as this service's own.
+func TestBoundedCallIDMintsFreshWhenUpstreamIDTooLong(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	tooLong := strings.Repeat("x", toolCallIDMaxLen+1)
+	if _, err := a.Ingest(toolCallChunk(0, tooLong, "foo", "")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	items := a.Items()
+	if len(items) != 1 {
+		t.Fatalf("len(Items()) = %d, want 1", len(items))
+	}
+	call := items[0].FunctionCall
+	if call.CallID == tooLong {
+		t.Fatalf("CallID = the oversized upstream id verbatim (len %d), want a minted replacement within the %d ceiling", len(tooLong), toolCallIDMaxLen)
+	}
+	if len(call.CallID) > toolCallIDMaxLen {
+		t.Errorf("CallID length = %d, want <= %d", len(call.CallID), toolCallIDMaxLen)
+	}
+	wantCallID := "call_00000000000000000000000001"
+	if call.CallID != wantCallID {
+		t.Errorf("CallID = %q, want minted %q", call.CallID, wantCallID)
+	}
+}
+
+// TestBoundedCallIDAcceptsExactlyMaxLen guards the boundary itself: exactly
+// toolCallIDMaxLen characters is still within the ceiling and must pass
+// through verbatim, not be replaced.
+func TestBoundedCallIDAcceptsExactlyMaxLen(t *testing.T) {
+	a, _ := newTestAccumulator("reasoning_content")
+
+	exact := strings.Repeat("x", toolCallIDMaxLen)
+	if _, err := a.Ingest(toolCallChunk(0, exact, "foo", "")); err != nil {
+		t.Fatalf("Ingest: unexpected error: %v", err)
+	}
+
+	items := a.Items()
+	if items[0].FunctionCall.CallID != exact {
+		t.Errorf("CallID = %q, want the upstream id verbatim at exactly the ceiling (%d chars)", items[0].FunctionCall.CallID, toolCallIDMaxLen)
+	}
+}
+
+// TestToolCallIDMaxLenMatchesIDsPackage pins toolCallIDMaxLen against
+// ids.MaxLen, the same technique reasoningItemPrefix's own comment
+// documents for the id prefix constants.
+func TestToolCallIDMaxLenMatchesIDsPackage(t *testing.T) {
+	if toolCallIDMaxLen != ids.MaxLen {
+		t.Errorf("toolCallIDMaxLen = %d, ids.MaxLen = %d, want equal", toolCallIDMaxLen, ids.MaxLen)
 	}
 }
 
