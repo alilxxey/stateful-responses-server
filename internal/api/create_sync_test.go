@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,21 +76,26 @@ func newSingleStepFakeUpstream(t *testing.T, model string, step fakeupstream.Ste
 
 // syncStore is a store.Store recording every response row createSync's own
 // call chain writes through openTurn and the detached finishTurn goroutine,
-// with a channel a test can wait on instead of polling: SetResponseStatus is
-// finishTurn's own terminal write (see its doc comment), so a signal there
-// means the detached goroutine has reached the one step that decides whether
-// a turn reads back as completed or failed.
+// with a channel a test can wait on instead of polling. The signal fires on
+// PutPrefixBlob, not on SetResponseStatus: finishTurn runs savePrefix LAST,
+// after the item write, the usage write and the terminal status write, on
+// both the success and the failure path regardless of contentWritten (see
+// finishTurn's own doc comment) - so one signal there means the WHOLE
+// sequence has already landed, not merely its first write, the same
+// reasoning create_sync_integration_test.go's signalingStore already applies
+// against a real Postgres.
 type syncStore struct {
 	testpg.PanicStore
 
-	mu         sync.Mutex
-	created    []store.NewResponse
-	statuses   []store.StatusUpdate
-	statusDone chan struct{}
+	mu       sync.Mutex
+	created  []store.NewResponse
+	statuses []store.StatusUpdate
+	blobs    []store.PrefixBlob
+	done     chan struct{}
 }
 
 func newSyncStore() *syncStore {
-	return &syncStore{statusDone: make(chan struct{}, 1)}
+	return &syncStore{done: make(chan struct{}, 1)}
 }
 
 func (s *syncStore) CreateResponse(_ context.Context, in store.NewResponse) (store.Response, error) {
@@ -109,25 +115,31 @@ func (s *syncStore) SetResponseStatus(_ context.Context, _, _ string, upd store.
 	s.mu.Lock()
 	s.statuses = append(s.statuses, upd)
 	s.mu.Unlock()
+	return nil
+}
+
+func (s *syncStore) PutPrefixBlob(_ context.Context, blob store.PrefixBlob) error {
+	s.mu.Lock()
+	s.blobs = append(s.blobs, blob)
+	s.mu.Unlock()
 	select {
-	case s.statusDone <- struct{}{}:
+	case s.done <- struct{}{}:
 	default:
 	}
 	return nil
 }
 
-func (s *syncStore) PutPrefixBlob(_ context.Context, _ store.PrefixBlob) error { return nil }
-
-// waitForStatus blocks until SetResponseStatus has been called at least
+// waitForFinishTurn blocks until PutPrefixBlob has been called at least
 // once, or fails the test: every case that constructs a syncStore drives a
 // store:true call whose finishTurn goroutine must reach that write, so a
-// timeout here means the goroutine never ran rather than merely ran slowly.
-func (s *syncStore) waitForStatus(t *testing.T) {
+// timeout here means the goroutine never ran (or the guard that should have
+// scheduled it silently didn't) rather than merely ran slowly.
+func (s *syncStore) waitForFinishTurn(t *testing.T) {
 	t.Helper()
 	select {
-	case <-s.statusDone:
+	case <-s.done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for finishTurn's detached goroutine to write a terminal status")
+		t.Fatal("timed out waiting for finishTurn's detached goroutine to finish (PutPrefixBlob never ran)")
 	}
 }
 
@@ -135,6 +147,18 @@ func (s *syncStore) lastStatus() store.StatusUpdate {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.statuses[len(s.statuses)-1]
+}
+
+func (s *syncStore) statusCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.statuses)
+}
+
+func (s *syncStore) lastBlob() store.PrefixBlob {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.blobs[len(s.blobs)-1]
 }
 
 func (s *syncStore) createdResponses() []store.NewResponse {
@@ -310,7 +334,7 @@ func TestCreateSyncUpstreamFailureStoreTrueMarksTurnFailedWithClassifiedError(t 
 	assertErrorEnvelope(t, rec, http.StatusServiceUnavailable, ErrorTypeServer, CodeServerError,
 		"The server had an error while processing your request.", "")
 
-	st.waitForStatus(t)
+	st.waitForFinishTurn(t)
 	got := st.lastStatus()
 	if got.Status != store.StatusFailed {
 		t.Fatalf("stored Status = %q, want %q: a client that received an error must not see its turn recorded as completed", got.Status, store.StatusFailed)
@@ -362,7 +386,7 @@ func TestCreateSyncSuccessStoreTrueMarksTurnCompletedMatchingClientResponse(t *t
 		t.Fatalf("client-visible Status = %q, want %q", resp.Status, translate.StatusCompleted)
 	}
 
-	st.waitForStatus(t)
+	st.waitForFinishTurn(t)
 	got := st.lastStatus()
 	if got.Status != store.StatusCompleted {
 		t.Fatalf("stored Status = %q, want %q: a client that got 200 must have its turn persisted as completed", got.Status, store.StatusCompleted)
@@ -374,6 +398,48 @@ func TestCreateSyncSuccessStoreTrueMarksTurnCompletedMatchingClientResponse(t *t
 	created := st.createdResponses()
 	if len(created) != 1 || created[0].ID != resp.ID {
 		t.Fatalf("CreateResponse rows = %+v, want exactly one row for the id the client received (%q)", created, resp.ID)
+	}
+}
+
+// TestCreateSyncFollowedByDrainPersistenceLeavesNoAcknowledgedTurnUnfinished
+// is the end-to-end evidence for the shutdown fix: it drives a real
+// store:true create through the real handler, then immediately calls
+// DrainPersistence the same way cmd/server's own shutdown path does - not
+// after an arbitrary wait, but at the earliest instant shutdown could
+// plausibly start, which is exactly when the detached finishTurn goroutine
+// is least likely to have already landed. Before persistTracker existed,
+// nothing stood between "the HTTP handler returned" and "the store closed";
+// this proves that gap is closed: DrainPersistence must report zero
+// abandoned, and the stored row must read back completed, never in_progress,
+// once it does.
+func TestCreateSyncFollowedByDrainPersistenceLeavesNoAcknowledgedTurnUnfinished(t *testing.T) {
+	_, upURL := startFakeUpstream(t)
+	st := newSyncStore()
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"hi"}]}`, fakeupstream.ModelText)
+	rec := serveCreateResponse(s, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if remaining := s.DrainPersistence(drainCtx); remaining != 0 {
+		t.Fatalf("DrainPersistence abandoned %d goroutines, want 0: shutdown must wait for a turn already acknowledged to the client", remaining)
+	}
+
+	// Checked before reading lastStatus so a schedulePersist that bypassed
+	// the tracker entirely (DrainPersistence would then report 0 abandoned
+	// immediately, having tracked nothing at all, racing the still-running
+	// write instead of waiting for it) fails here with a clear message
+	// rather than an index-out-of-range panic on an empty slice.
+	if st.statusCount() == 0 {
+		t.Fatal("no terminal status was recorded even though DrainPersistence reported zero abandoned: the write was never actually tracked, so the drain returned without waiting for it")
+	}
+	got := st.lastStatus()
+	if got.Status != store.StatusCompleted {
+		t.Fatalf("stored Status once DrainPersistence returned = %q, want %q: a client that read 200 must never find its turn still in_progress once shutdown has finished draining", got.Status, store.StatusCompleted)
 	}
 }
 
@@ -420,6 +486,105 @@ func TestCreateSyncMalformedCompletionAnswers200WithFailedStatusAndDefaultError(
 	}
 }
 
+// TestCreateSyncStoreTrueMalformedCompletionPersistsFailedTurn is the
+// store:true sibling TestCreateSyncMalformedCompletionAnswers200WithFailedStatusAndDefaultError
+// never covered: a 200-that-says-failed turn must still be PERSISTED, as
+// failed, exactly like any other failure - "a client that gets a 200 must
+// have its turn persisted" does not carve out an exception for the one 200
+// shape whose own body says the turn did not complete. Before this test, a
+// mutant that skipped finishTurn's scheduling specifically on this branch
+// survived both suites: the client-visible body was still checked, but
+// nothing asked the store whether the row was ever written at all.
+func TestCreateSyncStoreTrueMalformedCompletionPersistsFailedTurn(t *testing.T) {
+	upURL := newSingleStepFakeUpstream(t, "empty-choices-stored", fakeupstream.Step{
+		Completion: `{"id":"x","object":"chat.completion","choices":[]}`,
+	})
+	st := newSyncStore()
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	rec := serveCreateResponse(s, `{"model":"empty-choices-stored","store":true,"input":[{"role":"user","content":"hi"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp translate.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Status != translate.StatusFailed {
+		t.Fatalf("client Status = %q, want %q", resp.Status, translate.StatusFailed)
+	}
+
+	st.waitForFinishTurn(t)
+
+	created := st.createdResponses()
+	if len(created) != 1 || created[0].ID != resp.ID {
+		t.Fatalf("CreateResponse rows = %+v, want exactly one row for the id the client received (%q): a 200-that-says-failed turn must still be opened and persisted", created, resp.ID)
+	}
+	if st.statusCount() != 1 {
+		t.Fatalf("SetResponseStatus called %d times, want 1: this turn must actually be marked, not left in_progress because its own status happened to be failed rather than completed", st.statusCount())
+	}
+	got := st.lastStatus()
+	if got.Status != store.StatusFailed {
+		t.Fatalf("stored Status = %q, want %q", got.Status, store.StatusFailed)
+	}
+	if got.CompletedAt == nil {
+		t.Fatal("stored CompletedAt = nil, want a real completion time")
+	}
+	var errObj translate.ResponseError
+	if err := json.Unmarshal(got.Error, &errObj); err != nil {
+		t.Fatalf("decode stored error: %v (raw=%s)", err, got.Error)
+	}
+	if errObj.Code != translate.CodeServerError {
+		t.Fatalf("stored error.code = %q, want %q", errObj.Code, translate.CodeServerError)
+	}
+}
+
+// TestCreateSyncStoreTrueLengthFinishPersistsIncompleteDetails is the other
+// path with no test in either suite before this one: a completion cut short
+// by the token budget (finish_reason "length") must reach the client AND the
+// store with incomplete_details actually populated, not merely with
+// status:"incomplete" and a null reason. fakeupstream.ModelLength already
+// scripts exactly this fixture, so nothing new had to be built to script it -
+// only to check it, end to end, against a real persisted row.
+func TestCreateSyncStoreTrueLengthFinishPersistsIncompleteDetails(t *testing.T) {
+	_, upURL := startFakeUpstream(t)
+	st := newSyncStore()
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"go on"}]}`, fakeupstream.ModelLength)
+	rec := serveCreateResponse(s, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp translate.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Status != translate.StatusIncomplete {
+		t.Fatalf("client Status = %q, want %q", resp.Status, translate.StatusIncomplete)
+	}
+	if resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason != translate.IncompleteReasonMaxOutputTokens {
+		t.Fatalf("client IncompleteDetails = %+v, want reason %q", resp.IncompleteDetails, translate.IncompleteReasonMaxOutputTokens)
+	}
+
+	st.waitForFinishTurn(t)
+
+	got := st.lastStatus()
+	if got.Status != store.StatusIncomplete {
+		t.Fatalf("stored Status = %q, want %q", got.Status, store.StatusIncomplete)
+	}
+	if len(got.IncompleteDetails) == 0 {
+		t.Fatal("stored IncompleteDetails is empty, want the same reason the client received: a mutant dropping AssembleOptions.Incomplete must fail here")
+	}
+	var details translate.IncompleteDetails
+	if err := json.Unmarshal(got.IncompleteDetails, &details); err != nil {
+		t.Fatalf("decode stored incomplete_details: %v (raw=%s)", err, got.IncompleteDetails)
+	}
+	if details.Reason != translate.IncompleteReasonMaxOutputTokens {
+		t.Fatalf("stored incomplete_details.reason = %q, want %q", details.Reason, translate.IncompleteReasonMaxOutputTokens)
+	}
+}
+
 // TestCreateSyncObservesCachedTokenRatio proves createSync actually wires
 // obs.ObserveCachedTokens off the upstream's own reported usage, by value:
 // a scripted 40-of-100 cached prompt tokens must move cached_tokens_ratio's
@@ -449,23 +614,125 @@ func TestCreateSyncObservesCachedTokenRatio(t *testing.T) {
 	}
 }
 
-// TestCreateSyncNonJSONCompletionBodyIsAnUpstreamFailure covers the sibling
-// malformed shape: a 2xx response whose body is not even JSON at all, which
-// fails at the unmarshal step rather than inside TranslateCompletion. This
-// answers through errorFromUpstream's own fallback for a non-*upstream.Error
-// input (see that function's doc comment), so the client sees the same
-// opaque 500 shape as any other unclassified failure - proving createSync
-// actually wires that fallback rather than leaving a decode error to panic
-// or hang.
-func TestCreateSyncNonJSONCompletionBodyIsAnUpstreamFailure(t *testing.T) {
+// TestCreateSyncNonJSONCompletionBodyGetsTheSameContractAsEmptyChoices covers
+// the sibling malformed shape to TestCreateSyncMalformedCompletionAnswers200:
+// a 2xx response whose body is not even JSON at all. This must answer
+// EXACTLY like a 2xx carrying an empty choices array - 200, status:"failed",
+// the same default error object - not a 500. Both are the identical fault
+// from a client's point of view (the upstream answered 2xx and produced
+// nothing usable); before this test, they diverged into two different
+// contracts purely because one body happened to be syntactically valid JSON
+// and the other did not, a distinction no client can act on.
+func TestCreateSyncNonJSONCompletionBodyGetsTheSameContractAsEmptyChoices(t *testing.T) {
 	upURL := newSingleStepFakeUpstream(t, "garbage-body", fakeupstream.Step{
 		Completion: `not json at all`,
 	})
 	s := newCreateSyncTestServer(t, upURL, 0, testpg.PanicStore{})
 
 	rec := serveCreateResponse(s, `{"model":"garbage-body","store":false,"input":"hi"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: a non-JSON 2xx body is the same client-visible fault as an empty choices array, not an HTTP-level error (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	var resp translate.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Status != translate.StatusFailed {
+		t.Fatalf("Status = %q, want %q", resp.Status, translate.StatusFailed)
+	}
+	if resp.Error == nil || resp.Error.Code != translate.CodeServerError {
+		t.Fatalf("Error = %+v, want the default failure error", resp.Error)
+	}
+	if resp.Error.Message != "the upstream did not return a usable response" {
+		t.Fatalf("Error.Message = %q, want the literal default failure message", resp.Error.Message)
+	}
+	if len(resp.Output) != 0 {
+		t.Fatalf("Output = %+v, want empty", resp.Output)
+	}
+}
+
+// TestFailCreateNonUpstreamErrorStillAnswers500AndMarksTurnFailed drives
+// failCreate directly against a plain error - never an *upstream.Error - the
+// exact shape TranslateCompletion's own internal failure (an accumulator
+// invariant violation on an otherwise well-formed reply) produces. This is
+// the negative control for the 200-with-failed unification above: not every
+// completion failure gets the 200 treatment, only the two shapes
+// translateCompletion itself folds into a nil chunk. errorFromUpstream's own
+// fallback for a non-*upstream.Error input is what answers 500 here, proving
+// that fallback is reachable through this package's own call site rather
+// than only a defensive possibility (see that function's own doc comment).
+func TestFailCreateNonUpstreamErrorStillAnswers500AndMarksTurnFailed(t *testing.T) {
+	st := newSyncStore()
+	s := New(Deps{Store: storeHandleFor(st)})
+
+	tr := &turn{
+		ID: "resp_internal_1", OwnerID: "owner-1", Bearer: "bearer-1",
+		CreatedAt: time.Now().UTC(),
+		Req:       &createRequest{Store: true, Stream: false, Req: &translate.ResponseRequest{Model: "m"}},
+		Assemble:  translate.AssembleOptions{ID: "resp_internal_1", Model: "m"},
+	}
+
+	rec := httptest.NewRecorder()
+	s.failCreate(context.Background(), rec, tr, fmt.Errorf("accumulator: invariant violated"))
+
 	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
 		"The server had an error while processing your request.", "")
+
+	st.waitForFinishTurn(t)
+	got := st.lastStatus()
+	if got.Status != store.StatusFailed {
+		t.Fatalf("stored Status = %q, want %q", got.Status, store.StatusFailed)
+	}
+	var errObj translate.ResponseError
+	if err := json.Unmarshal(got.Error, &errObj); err != nil {
+		t.Fatalf("decode stored error: %v (raw=%s)", err, got.Error)
+	}
+	if errObj.Code != translate.CodeServerError {
+		t.Fatalf("stored error.code = %q, want %q", errObj.Code, translate.CodeServerError)
+	}
+}
+
+// failingAppendInputStore succeeds at opening a turn's row but fails every
+// AppendItems call, standing in for a store whose input-item write breaks -
+// the exact shape TestCreateSyncPersistInputFailureAbortsBeforeCallingUpstream
+// needs: a mutant that ignored persistInput's own returned error would sail
+// past this and go on to call the fake upstream regardless.
+type failingAppendInputStore struct {
+	testpg.PanicStore
+	appendErr error
+}
+
+func (s *failingAppendInputStore) CreateResponse(_ context.Context, in store.NewResponse) (store.Response, error) {
+	return store.Response{ID: in.ID, OwnerID: in.OwnerID, Status: in.Status}, nil
+}
+
+func (s *failingAppendInputStore) AppendItems(_ context.Context, _ []store.Item) error {
+	return s.appendErr
+}
+
+// TestCreateSyncPersistInputFailureAbortsBeforeCallingUpstream proves
+// persistInput's own error is load-bearing, not merely propagated as a value
+// nothing checks: a store failure writing the input items must stop the
+// request before the upstream is ever called at all. Without this, a mutant
+// that ignores that error (`_ = s.persistInput(...)`) would still answer the
+// client with SOMETHING - the request would proceed, call upstream, and
+// likely still succeed - so a body-only assertion cannot catch it; only
+// "upstream was never reached" can.
+func TestCreateSyncPersistInputFailureAbortsBeforeCallingUpstream(t *testing.T) {
+	fake, upURL := startFakeUpstream(t)
+	st := &failingAppendInputStore{appendErr: errors.New("boom: append input items failed")}
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"hi"}]}`, fakeupstream.ModelText)
+	rec := serveCreateResponse(s, body)
+
+	if rec.Code < 500 || rec.Code >= 600 {
+		t.Fatalf("status = %d, want a 5xx server error (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := fake.RequestCount(); got != 0 {
+		t.Fatalf("fake upstream received %d requests, want 0: a persistInput failure must abort before ever calling upstream", got)
+	}
 }
 
 // TestCreateSyncToolCallScenarioProducesTheUpstreamsOwnFunctionCall drives
@@ -557,4 +824,75 @@ func TestCreateSyncPhaseTranslateExcludesUpstreamRoundTripLatency(t *testing.T) 
 		t.Fatalf("translate phase duration = %.3fs, want well under the %v upstream delay: PhaseTranslate must time only this server's own decode and accumulation, not the upstream round trip",
 			translateDuration, upstreamDelay)
 	}
+}
+
+// TestCreateSyncStoreTruePutsPrefixBlobContainingTheAssistantsAnswer asserts
+// directly, at this fast suite's own level, on the one argument
+// syncStore.PutPrefixBlob used to receive and ignore: the messages a stored
+// prefix blob actually carries must include the assistant's own answer, not
+// only the caller's input. "A stored prefix, walked back through a real
+// database, reconstructs the previous turn verbatim" genuinely needs
+// Postgres and belongs to create_sync_integration_test.go alone - but
+// "assistantMessagesFor turns this turn's own output into what savePrefix is
+// handed" is a pure function of an in-memory slice, and asserting on it here
+// does not depend on a database at all. A mutant that makes
+// assistantMessagesFor always return nil is caught by this test without
+// needing the `integration` build tag.
+func TestCreateSyncStoreTruePutsPrefixBlobContainingTheAssistantsAnswer(t *testing.T) {
+	_, upURL := startFakeUpstream(t)
+	st := newSyncStore()
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"hi"}]}`, fakeupstream.ModelText)
+	rec := serveCreateResponse(s, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	st.waitForFinishTurn(t)
+
+	blob := st.lastBlob()
+	raw, err := store.DecompressBlob(nil, blob.Body)
+	if err != nil {
+		t.Fatalf("decompress stored prefix blob: %v", err)
+	}
+	messages, err := translate.UnmarshalMessages(raw)
+	if err != nil {
+		t.Fatalf("unmarshal stored prefix messages: %v (raw=%s)", err, raw)
+	}
+
+	var foundAssistantAnswer bool
+	for _, m := range messages {
+		if m.Role != translate.ChatRoleAssistant {
+			continue
+		}
+		var text string
+		if json.Unmarshal(m.Content, &text) == nil && text == "Hello" {
+			foundAssistantAnswer = true
+		}
+	}
+	if !foundAssistantAnswer {
+		t.Fatalf("PutPrefixBlob's own stored messages = %s, want an assistant message carrying %q: assistantMessagesFor must actually render the turn's own output into what savePrefix persists as the next turn's starting prefix",
+			raw, "Hello")
+	}
+}
+
+// TestFastSuiteDoesNotCoverThePostgresReplayProof exists to be seen, not to
+// pass quietly: the byte-exact second-turn replay proof against a real
+// database (TestCreateSyncSecondTurnReplaysFirstTurnExactlyThroughRealPostgres,
+// create_sync_integration_test.go) is excluded from this build entirely by
+// its own "integration" tag, so a developer running only `go test ./...`
+// gets no line about it at all - not even a skip - and can easily believe
+// the fast suite is complete when it is not. internal/store/testpg's own
+// package doc comment states the rule this test exists to uphold for this
+// one proof specifically: "A skip here must show up as a skip in the run's
+// output, because a green run that quietly tested nothing is exactly that
+// same failure under a different name." A build tag produces no such line on
+// its own; this does.
+func TestFastSuiteDoesNotCoverThePostgresReplayProof(t *testing.T) {
+	t.Skip("the byte-exact second-turn replay proof against real Postgres " +
+		"(TestCreateSyncSecondTurnReplaysFirstTurnExactlyThroughRealPostgres) is build-tagged " +
+		"`integration` and does not run as part of this suite; run it with: " +
+		"TEST_DATABASE_URL=<dsn> go test -tags integration ./internal/api/... " +
+		"-run TestCreateSyncSecondTurnReplaysFirstTurnExactlyThroughRealPostgres")
 }

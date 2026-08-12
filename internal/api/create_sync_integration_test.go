@@ -18,11 +18,61 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/auth"
 	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
+
+// productionSnapshotInterval mirrors internal/config's own
+// STORE_PREFIX_SNAPSHOT_INTERVAL default. newCreateSyncTestServer (shared
+// with the untagged suite) leaves SnapshotInterval at Go's zero value, which
+// makes every turn write a full snapshot and never exercises the delta path
+// at all; this file uses a realistic value instead so its own replay proof
+// covers the reconstruction shape production actually runs from turn 3
+// onward, not only the degenerate all-snapshots case.
+const productionSnapshotInterval = 8
+
+// newReplayTestServer mirrors newCreateSyncTestServer's own construction
+// with one addition: a realistic SnapshotInterval, so a chain of turns
+// beyond the first one writes deltas the way a real deployment does.
+func newReplayTestServer(t *testing.T, upURL string, st store.Store) *Server {
+	t.Helper()
+	authenticator, err := auth.NewStatic(map[string]string{goodBearer: "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	upClient, err := upstream.New(upstream.Options{
+		BaseURL: upURL, APIKeyMode: upstream.APIKeyPassthrough, MaxRetries: 0, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("upstream.New: %v", err)
+	}
+	return New(Deps{
+		Auth: authenticator, Upstream: upClient, Store: storeHandleFor(st),
+		MaxRequestBytes: testMaxRequestBytes, MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50,
+		SnapshotInterval: productionSnapshotInterval,
+	})
+}
+
+// blobKind reads back one response's own stored prefix_blobs.kind directly,
+// the ground truth for whether savePrefix actually wrote a snapshot or a
+// delta - checked independently of whatever a later turn's replay happens to
+// produce, since a correct byte-for-byte render could in principle be
+// reached even if every turn wrote a full snapshot (SnapshotInterval simply
+// never triggering the delta branch at all), which would prove nothing about
+// reconstruction specifically.
+func blobKind(t *testing.T, db *testpg.DB, responseID string) store.BlobKind {
+	t.Helper()
+	var kind int16
+	if err := db.Pool.QueryRow(context.Background(),
+		"select kind from prefix_blobs where response_id = $1", responseID).Scan(&kind); err != nil {
+		t.Fatalf("query prefix_blobs.kind for %s: %v", responseID, err)
+	}
+	return store.BlobKind(kind)
+}
 
 // signalingStore wraps a real *store.Postgres and closes a slot on done the
 // moment PutPrefixBlob returns - finishTurn's own LAST step (see its doc
@@ -58,25 +108,32 @@ func (s *signalingStore) waitForFinishTurn(t *testing.T) {
 }
 
 // TestCreateSyncSecondTurnReplaysFirstTurnExactlyThroughRealPostgres proves
-// the guarantee a stateful conversation depends on: create a turn, wait for
-// it to actually land in Postgres, create a second turn referencing it, and
-// compare the SECOND call's own upstream request body against an
-// independently rendered expectation built directly from
-// translate.RenderMessages/ConcatMessages - never against t.Messages or
-// anything else createSync itself computed, and never against the fixed
-// assistant answer read back off the first turn's own response (that would
-// verify the mechanism against itself); "Hello" is fakeupstream's own
-// textScenario literal, known ahead of time from internal/fakeupstream's own
-// fixture, not derived from the response under test.
+// the guarantee a stateful conversation depends on, across THREE turns, not
+// two: create a turn, wait for it to actually land in Postgres, create a
+// second turn referencing it, wait again, then create a third turn
+// referencing the second. At productionSnapshotInterval (8), turn 1 writes a
+// snapshot and turn 2 writes a DELTA on top of it (PrefixChainLen after turn
+// 1 is 1, well under 8) - so turn 3's own history resolution is only
+// byte-for-byte correct if snapshot+delta reconstruction actually works, not
+// merely if every turn happens to write its own full snapshot. Each turn's
+// own upstream request body is compared against an independently rendered
+// expectation built directly from translate.RenderMessages/ConcatMessages -
+// never against t.Messages or anything else createSync itself computed, and
+// never against the fixed assistant answer read back off an earlier turn's
+// own response (that would verify the mechanism against itself); "Hello" is
+// fakeupstream's own textScenario literal, known ahead of time from
+// internal/fakeupstream's own fixture, not derived from the response under
+// test.
 func TestCreateSyncSecondTurnReplaysFirstTurnExactlyThroughRealPostgres(t *testing.T) {
 	db := testpg.Open(t)
 	fake, upURL := startFakeUpstream(t)
 
 	st := &signalingStore{Postgres: db.Store, done: make(chan struct{}, 8)}
-	s := newCreateSyncTestServer(t, upURL, 0, st)
+	s := newReplayTestServer(t, upURL, st)
 
 	const firstQuestion = "What is the capital of France?"
 	const secondQuestion = "And what is its population?"
+	const thirdQuestion = "Which currency does it use?"
 	const scriptedAnswer = "Hello" // fakeupstream's own textScenario fixture, not read off any response.
 
 	firstBody := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":%q}]}`,
@@ -89,7 +146,6 @@ func TestCreateSyncSecondTurnReplaysFirstTurnExactlyThroughRealPostgres(t *testi
 	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
 		t.Fatalf("decode first response: %v", err)
 	}
-
 	st.waitForFinishTurn(t)
 
 	secondBody := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":%q}]}`,
@@ -105,39 +161,84 @@ func TestCreateSyncSecondTurnReplaysFirstTurnExactlyThroughRealPostgres(t *testi
 	if resp2.PreviousResponseID == nil || *resp2.PreviousResponseID != resp1.ID {
 		t.Fatalf("second response PreviousResponseID = %v, want %q", resp2.PreviousResponseID, resp1.ID)
 	}
+	st.waitForFinishTurn(t)
+
+	thirdBody := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelText, resp2.ID, thirdQuestion)
+	rec3 := serveCreateResponse(s, thirdBody)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("third turn status = %d, want 200 (body=%s)", rec3.Code, rec3.Body.String())
+	}
+	var resp3 translate.Response
+	if err := json.Unmarshal(rec3.Body.Bytes(), &resp3); err != nil {
+		t.Fatalf("decode third response: %v", err)
+	}
+	if resp3.PreviousResponseID == nil || *resp3.PreviousResponseID != resp2.ID {
+		t.Fatalf("third response PreviousResponseID = %v, want %q", resp3.PreviousResponseID, resp2.ID)
+	}
 
 	requests := fake.Requests()
-	if len(requests) != 2 {
-		t.Fatalf("fake upstream received %d requests, want 2", len(requests))
+	if len(requests) != 3 {
+		t.Fatalf("fake upstream received %d requests, want 3", len(requests))
 	}
 
-	var sentSecond struct {
-		Messages []translate.ChatMessage `json:"messages"`
+	decodeSentMessages := func(body json.RawMessage) []translate.ChatMessage {
+		t.Helper()
+		var sent struct {
+			Messages []translate.ChatMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(body, &sent); err != nil {
+			t.Fatalf("decode upstream request body: %v (raw=%s)", err, body)
+		}
+		return sent.Messages
 	}
-	if err := json.Unmarshal(requests[1].Body, &sentSecond); err != nil {
-		t.Fatalf("decode second upstream request body: %v (raw=%s)", err, requests[1].Body)
+	assertMessagesEqual := func(label string, want, got []translate.ChatMessage) {
+		t.Helper()
+		wantBytes, err := translate.MarshalMessages(want)
+		if err != nil {
+			t.Fatalf("marshal expected messages for %s: %v", label, err)
+		}
+		gotBytes, err := translate.MarshalMessages(got)
+		if err != nil {
+			t.Fatalf("marshal sent messages for %s: %v", label, err)
+		}
+		if !bytes.Equal(wantBytes, gotBytes) {
+			t.Fatalf("%s's own upstream request body carried messages\n  got:  %s\nwant exactly:\n  want: %s",
+				label, gotBytes, wantBytes)
+		}
 	}
 
 	firstTurnRendered := translate.RenderMessages([]translate.HistoryItem{
 		{Item: fxMsg(translate.ChatRoleUser, firstQuestion)},
 		{Item: fxMsg(translate.ChatRoleAssistant, scriptedAnswer)},
 	}, translate.RenderOptions{})
-	secondTurnOwnInput := translate.RenderMessages([]translate.HistoryItem{
+	secondTurnOwnRendered := translate.RenderMessages([]translate.HistoryItem{
 		{Item: fxMsg(translate.ChatRoleUser, secondQuestion)},
+		{Item: fxMsg(translate.ChatRoleAssistant, scriptedAnswer)},
 	}, translate.RenderOptions{})
-	wantMessages := translate.ConcatMessages(firstTurnRendered, secondTurnOwnInput)
+	thirdTurnOwnInput := translate.RenderMessages([]translate.HistoryItem{
+		{Item: fxMsg(translate.ChatRoleUser, thirdQuestion)},
+	}, translate.RenderOptions{})
 
-	wantBytes, err := translate.MarshalMessages(wantMessages)
-	if err != nil {
-		t.Fatalf("marshal expected messages: %v", err)
+	assertMessagesEqual("the second turn", translate.ConcatMessages(firstTurnRendered,
+		translate.RenderMessages([]translate.HistoryItem{{Item: fxMsg(translate.ChatRoleUser, secondQuestion)}}, translate.RenderOptions{})),
+		decodeSentMessages(requests[1].Body))
+
+	wantThird := translate.ConcatMessages(translate.ConcatMessages(firstTurnRendered, secondTurnOwnRendered), thirdTurnOwnInput)
+	assertMessagesEqual("the third turn", wantThird, decodeSentMessages(requests[2].Body))
+
+	// Ground truth for WHY the third turn's render is correct, not merely
+	// THAT it is: turn 1 must have written a snapshot and turn 2 a delta -
+	// the shape production actually runs from turn 3 onward - rather than
+	// every turn happening to write a full snapshot, which would make the
+	// byte-for-byte match above true for a reason unrelated to
+	// reconstruction at all.
+	if got := blobKind(t, db, resp1.ID); got != store.BlobSnapshot {
+		t.Fatalf("first turn's own prefix_blobs.kind = %v, want BlobSnapshot (%v): a root turn always snapshots", got, store.BlobSnapshot)
 	}
-	gotBytes, err := translate.MarshalMessages(sentSecond.Messages)
-	if err != nil {
-		t.Fatalf("marshal sent messages: %v", err)
-	}
-	if !bytes.Equal(wantBytes, gotBytes) {
-		t.Fatalf("second turn's own upstream request body carried messages\n  got:  %s\nwant exactly (the first turn rendered, plus this turn's own new input):\n  want: %s",
-			gotBytes, wantBytes)
+	if got := blobKind(t, db, resp2.ID); got != store.BlobDelta {
+		t.Fatalf("second turn's own prefix_blobs.kind = %v, want BlobDelta (%v): with SnapshotInterval=%d and a chain length of 1, this turn must write a delta, or turn 3's replay above is not actually exercising reconstruction",
+			got, store.BlobDelta, productionSnapshotInterval)
 	}
 
 	// Independent confirmation from Postgres itself, not only from the
