@@ -1,5 +1,13 @@
 // Package upstream talks to the single configured OpenAI-compatible
 // chat.completions endpoint. It knows nothing about models, routing or billing.
+//
+// This package never imports internal/obs, so it raises no metrics and owns
+// no counter of its own. Every observable signal it produces — a failed
+// call's classification, an unrecognised transport failure, a call's
+// latency — is reported through a caller-supplied callback on Options
+// instead, the same shape internal/translate uses for OnUnknownRole and
+// OnUnknownItem: this package decides WHAT happened, the caller decides
+// what that means for its own metrics.
 package upstream
 
 import (
@@ -38,6 +46,34 @@ type Options struct {
 	MaxRetries          int
 	MaxIdleConnsPerHost int
 	ReasoningMode       ReasoningMode
+
+	// OnUpstreamError fires once per failed call attempt, classified
+	// reason only (see (*Error).Reason): the numeric HTTP status, or one
+	// of the four transport classes ClassifyTransport can produce. It
+	// fires whether or not the attempt goes on to be retried, so a
+	// caller counting by reason sees real call volume rather than only
+	// the attempts this package decided were worth retrying.
+	OnUpstreamError func(reason string)
+
+	// OnUnknownTransportError fires when a call fails with a transport
+	// error ClassifyTransport could not place in one of its three named
+	// classes (a canceled or expired context, a truncated stream) and
+	// fell through to its fail-open default instead. That default is
+	// deliberately kept retryable — a dial error, a DNS failure or a TLS
+	// handshake failure are all harmless to retry, since nothing was
+	// delivered — but without this hook the fallthrough is silent, so an
+	// ordinary dial error and a genuinely unanticipated error shape are
+	// indistinguishable from outside the package. Name and shape mirror
+	// internal/translate's OnUnknownRole and OnUnknownItem: this package
+	// reports what happened, the caller owns the metric.
+	OnUnknownTransportError func(err error)
+
+	// OnLatency fires once per call, success or failure, in a defer
+	// around the whole call including every retry and backoff wait it
+	// took. streaming distinguishes the non-streaming call path (false)
+	// from a future streaming one (true) sharing this same hook, so a
+	// caller can keep one latency observation split by call shape.
+	OnLatency func(streaming bool, d time.Duration)
 }
 
 type Client struct {
