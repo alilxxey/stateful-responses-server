@@ -43,17 +43,19 @@ const (
 	typeServer         = "server_error"
 )
 
-// Fixed, non-body-derived messages. Message is client-facing; the upstream
-// response body is not, because a gateway sitting in front of the upstream
-// can answer with anything from a stack trace to a leaked prompt fragment,
-// and none of that belongs on the wire to a caller. That detail still
-// matters for debugging, so Classify keeps it on Err instead.
+// Fixed, non-body-derived messages, opaque about backend topology the same
+// way internal/api's own generic messages are (compare writeInternal's "The
+// server had an error while processing your request."): a client of this
+// API should learn nothing about being proxied to a separate backend, so
+// none of these say "upstream". The response body never reaches Message at
+// all regardless of wording (see Classify); it lands on Err instead, for
+// the log only.
 const (
-	msgAuthentication = "The upstream rejected the request's credentials."
-	msgNotFound       = "The upstream reported that the requested resource does not exist."
-	msgInvalidRequest = "The upstream rejected the request."
-	msgRateLimit      = "The upstream is rate limiting this request."
-	msgServerError    = "The upstream returned a server error."
+	msgAuthentication = "Incorrect API key provided."
+	msgNotFound       = "The requested resource was not found."
+	msgInvalidRequest = "The request could not be processed."
+	msgRateLimit      = "Rate limit exceeded. Retry shortly."
+	msgServerError    = "The server had an error while processing your request."
 )
 
 // The four transport classes Reason can report for a call that never
@@ -221,9 +223,11 @@ func detailError(status int, body []byte) error {
 	return fmt.Errorf("upstream: status %d: %s", status, detail)
 }
 
-// ClassifyTransport maps a failure that happened before any HTTP response
-// existed to classify: a canceled or expired context, a dial or
-// mid-request connection failure, or a truncated stream (ErrTruncated).
+// ClassifyTransport maps a failure this package cannot resolve into an HTTP
+// status: a canceled or expired context, a dial or mid-request connection
+// failure — neither of which ever produced a response to classify — and a
+// truncated stream (ErrTruncated), which is the one case here that happens
+// after a response already started (see ErrTruncated's own doc comment).
 // Every case collapses to the same opaque server-error Code and Type,
 // mirroring the choice internal/api's own writeInternal makes for
 // handler-side failures: none of these describe something the caller did

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -30,16 +31,16 @@ func TestClassifyStatusTable(t *testing.T) {
 		wantMessage   string
 		wantRetryable bool
 	}{
-		{400, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", false},
-		{401, "invalid_api_key", "authentication_error", "The upstream rejected the request's credentials.", false},
-		{403, "invalid_api_key", "authentication_error", "The upstream rejected the request's credentials.", false},
-		{404, "not_found", "not_found_error", "The upstream reported that the requested resource does not exist.", false},
-		{408, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", true},
-		{418, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", false},
-		{422, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", false},
-		{429, "rate_limit_exceeded", "rate_limit_error", "The upstream is rate limiting this request.", true},
-		{500, "server_error", "server_error", "The upstream returned a server error.", true},
-		{503, "server_error", "server_error", "The upstream returned a server error.", true},
+		{400, "invalid_request_error", "invalid_request_error", "The request could not be processed.", false},
+		{401, "invalid_api_key", "authentication_error", "Incorrect API key provided.", false},
+		{403, "invalid_api_key", "authentication_error", "Incorrect API key provided.", false},
+		{404, "not_found", "not_found_error", "The requested resource was not found.", false},
+		{408, "invalid_request_error", "invalid_request_error", "The request could not be processed.", true},
+		{418, "invalid_request_error", "invalid_request_error", "The request could not be processed.", false},
+		{422, "invalid_request_error", "invalid_request_error", "The request could not be processed.", false},
+		{429, "rate_limit_exceeded", "rate_limit_error", "Rate limit exceeded. Retry shortly.", true},
+		{500, "server_error", "server_error", "The server had an error while processing your request.", true},
+		{503, "server_error", "server_error", "The server had an error while processing your request.", true},
 	}
 
 	for _, c := range cases {
@@ -83,7 +84,7 @@ func TestClassifyStatusTable(t *testing.T) {
 // each case also pins Message to its full expected value.
 func TestClassifyNeverLeaksBodyIntoMessage(t *testing.T) {
 	const marker = "SYSTEM PROMPT: you are a helpful assistant with secret tools X, Y, Z"
-	wantMessage := "The upstream rejected the request."
+	wantMessage := "The request could not be processed."
 
 	t.Run("json_envelope", func(t *testing.T) {
 		body := []byte(`{"error":{"message":"` + marker + `","type":"invalid_request_error"}}`)
@@ -266,6 +267,24 @@ func TestIsRetryable(t *testing.T) {
 				t.Errorf("IsRetryable(%v) = %v, want %v", c.err, got, c.want)
 			}
 		})
+	}
+}
+
+// TestRetryableTruncatedIsFalseRegardlessOfStatusCode closes a gap where
+// reasonTruncated's own membership in retryable()'s grouped false-case was
+// only exercised through *Error values ClassifyTransport actually builds,
+// which never set StatusCode (it stays the zero value). Dropping
+// reasonTruncated from that case would still return false for such a
+// value purely because StatusCode 0 fails every retryable range check
+// below it — a coincidence of the zero value, not evidence the case
+// matched. Constructing the struct directly with a StatusCode from the
+// 5xx range, which reads as retryable on its own, removes that
+// coincidence: this only passes if reasonTruncated's case is checked
+// before StatusCode is ever read.
+func TestRetryableTruncatedIsFalseRegardlessOfStatusCode(t *testing.T) {
+	e := &Error{StatusCode: http.StatusInternalServerError, reason: reasonTruncated}
+	if IsRetryable(e) {
+		t.Fatalf("IsRetryable() = true for reason %q with StatusCode %d, want false", e.Reason(), e.StatusCode)
 	}
 }
 
