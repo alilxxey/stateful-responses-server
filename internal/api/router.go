@@ -30,6 +30,18 @@ type Deps struct {
 	MaxRequestBytes int64
 	// SnapshotInterval is the number of turns between full prefix snapshots.
 	SnapshotInterval int
+	// MaxChainDepth bounds how far previous_response_id is followed so a
+	// branch or a cycle costs a bounded number of queries.
+	MaxChainDepth int
+	// MaxHistoryItems bounds how many items a from-items history rebuild is
+	// allowed to collect, so a conversation with an unbounded number of
+	// turns costs a bounded number of rows instead of however many the
+	// whole chain actually has.
+	MaxHistoryItems int
+	// PrefixWalkDepth bounds how many hops a prefix-chain walk follows
+	// looking for the nearest snapshot before giving up on the fast path
+	// and falling back to a from-items rebuild.
+	PrefixWalkDepth int
 }
 
 type Server struct {

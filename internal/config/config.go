@@ -47,6 +47,15 @@ const (
 	ReasoningAuto            ReasoningMode = "auto"
 	ReasoningContentField    ReasoningMode = "reasoning_content"
 	ReasoningInlineThinkTags ReasoningMode = "inline_think"
+	// ReasoningInlineThinkTagsPreseeded is ReasoningInlineThinkTags for a
+	// backend whose chat template pre-seeds the opening think marker before
+	// the model's own tokens start, so a streamed delta only ever carries
+	// the eventual close. A delta stream that never shows an opening marker
+	// looks identical whether the backend pre-seeds it or simply never
+	// thinks at all, so neither ReasoningAuto's detection nor the plain
+	// ReasoningInlineThinkTags mode can ever resolve to this one on their
+	// own: it is reachable only by an operator naming it here.
+	ReasoningInlineThinkTagsPreseeded ReasoningMode = "inline_think_preseeded"
 )
 
 const (
@@ -124,6 +133,18 @@ type Store struct {
 	RetentionDays    int
 	SnapshotInterval int
 	Compression      string
+	// MaxChainDepth bounds how far previous_response_id is followed so a
+	// branch or a cycle costs a bounded number of queries.
+	MaxChainDepth int
+	// MaxHistoryItems bounds how many items a from-items history rebuild is
+	// allowed to collect, so a conversation with an unbounded number of
+	// turns costs a bounded number of rows instead of however many the
+	// whole chain actually has.
+	MaxHistoryItems int
+	// PrefixWalkDepth defaults past a full snapshot interval, because a walk
+	// that stops short of the nearest snapshot can never use the fast path
+	// at all.
+	PrefixWalkDepth int
 }
 
 const (
@@ -169,7 +190,8 @@ func Load(lookup Lookup) (*Config, error) {
 			ConnectTimeout:      l.duration("UPSTREAM_CONNECT_TIMEOUT", 5*time.Second),
 			MaxRetries:          l.intMin("UPSTREAM_MAX_RETRIES", 2, 0),
 			MaxIdleConnsPerHost: l.intMin("UPSTREAM_MAX_IDLE_CONNS_PER_HOST", 128, 1),
-			ReasoningMode:       ReasoningMode(l.enum("UPSTREAM_REASONING_MODE", string(ReasoningAuto), string(ReasoningAuto), string(ReasoningContentField), string(ReasoningInlineThinkTags))),
+			ReasoningMode: ReasoningMode(l.enum("UPSTREAM_REASONING_MODE", string(ReasoningAuto),
+				string(ReasoningAuto), string(ReasoningContentField), string(ReasoningInlineThinkTags), string(ReasoningInlineThinkTagsPreseeded))),
 		},
 
 		Auth: Auth{
@@ -202,6 +224,12 @@ func Load(lookup Lookup) (*Config, error) {
 			RetentionDays:    l.intMin("STORE_RETENTION_DAYS", 30, 1),
 			SnapshotInterval: l.intMin("STORE_PREFIX_SNAPSHOT_INTERVAL", 8, 1),
 			Compression:      l.enum("STORE_COMPRESSION", CompressionZstd, CompressionZstd, CompressionNone),
+			MaxChainDepth:    l.intMin("STORE_MAX_CHAIN_DEPTH", 256, 1),
+			MaxHistoryItems:  l.intMin("STORE_MAX_HISTORY_ITEMS", 4096, 1),
+			// A zero default is the "not set" sentinel validate derives
+			// from SnapshotInterval once the rest of Load has finished, not
+			// a value ever handed to a caller: see validate below.
+			PrefixWalkDepth: l.intMin("STORE_PREFIX_WALK_DEPTH", 0, 0),
 		},
 
 		Jobs: Jobs{
@@ -425,5 +453,13 @@ func (l *loader) validate(cfg *Config) {
 
 	if cfg.APIAddr == cfg.AdminAddr {
 		l.fail("ADMIN_ADDR", "must differ from SRS_API_ADDR so metrics and probes stay off the public listener")
+	}
+
+	// A walk that stops short of the nearest snapshot can never take the
+	// fast path at all, so an operator who leaves this unset gets a bound
+	// that always reaches one turn past the worst case instead of a fixed
+	// number picked independently of how far apart snapshots actually are.
+	if cfg.Store.PrefixWalkDepth <= 0 {
+		cfg.Store.PrefixWalkDepth = cfg.Store.SnapshotInterval + 2
 	}
 }

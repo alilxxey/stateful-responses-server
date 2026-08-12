@@ -22,6 +22,7 @@ func TestReasoningModeConstantsMatchLeafPackage(t *testing.T) {
 		{"auto", ReasoningAuto, reasoning.ModeAuto},
 		{"content_field", ReasoningContentField, reasoning.ModeContentField},
 		{"inline_think_tags", ReasoningInlineThinkTags, reasoning.ModeInlineThink},
+		{"inline_think_tags_preseeded", ReasoningInlineThinkTagsPreseeded, reasoning.ModeInlineThinkPreseeded},
 	}
 
 	for _, c := range cases {

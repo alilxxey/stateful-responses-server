@@ -37,6 +37,15 @@ const (
 	ReasoningAuto            ReasoningMode = "auto"
 	ReasoningContentField    ReasoningMode = "reasoning_content"
 	ReasoningInlineThinkTags ReasoningMode = "inline_think"
+	// ReasoningInlineThinkTagsPreseeded is ReasoningInlineThinkTags for a
+	// backend whose chat template pre-seeds the opening think marker before
+	// the model's own tokens start, so a streamed delta only ever carries
+	// the eventual close. A delta stream that never shows an opening marker
+	// looks identical whether the backend pre-seeds it or simply never
+	// thinks at all, so neither ReasoningAuto's own detection nor the plain
+	// ReasoningInlineThinkTags mode can ever resolve to this one: it is
+	// reachable only by an operator naming it here, in configuration.
+	ReasoningInlineThinkTagsPreseeded ReasoningMode = "inline_think_preseeded"
 )
 
 type Options struct {

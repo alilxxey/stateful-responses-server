@@ -139,6 +139,9 @@ func run() error {
 		Streams:          streams,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		SnapshotInterval: cfg.Store.SnapshotInterval,
+		MaxChainDepth:    cfg.Store.MaxChainDepth,
+		MaxHistoryItems:  cfg.Store.MaxHistoryItems,
+		PrefixWalkDepth:  cfg.Store.PrefixWalkDepth,
 	})
 
 	public := &http.Server{
