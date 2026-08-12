@@ -1,0 +1,4 @@
+{"id":"chatcmpl-golden-length-truncated","object":"chat.completion.chunk","created":1755000500,"model":"golden-upstream","choices":[{"index":0,"delta":{"reasoning_content":"Weighing whether the cache invalidation races with the writer. "},"finish_reason":null}]}
+{"id":"chatcmpl-golden-length-truncated","object":"chat.completion.chunk","created":1755000500,"model":"golden-upstream","choices":[{"index":0,"delta":{"reasoning_content":"The lock ordering prevents it, so the fix is safe"},"finish_reason":null}]}
+{"id":"chatcmpl-golden-length-truncated","object":"chat.completion.chunk","created":1755000500,"model":"golden-upstream","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+{"id":"chatcmpl-golden-length-truncated","object":"chat.completion.chunk","created":1755000500,"model":"golden-upstream","choices":[],"usage":{"prompt_tokens":44,"completion_tokens":96,"total_tokens":140,"completion_tokens_details":{"reasoning_tokens":96}}}

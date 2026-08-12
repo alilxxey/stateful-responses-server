@@ -379,6 +379,28 @@ const (
 	wantEventOutputItemDone   = "response.output_item.done"
 )
 
+// wantEventReasoningSummaryPartAdded/.../wantEventFunctionCallArgumentsDone
+// extend the LITERAL-VS-SYMBOL AUDIT above to the reasoning and tool-call
+// event families the text-only fixture never exercises: independent
+// literals, not references to types_events.go's own
+// EventReasoningSummaryPartAdded/EventReasoningSummaryPartDone/
+// EventReasoningSummaryTextDelta/EventReasoningSummaryTextDone/
+// EventReasoningTextDelta/EventReasoningTextDone/
+// EventFunctionCallArgumentsDelta/EventFunctionCallArgumentsDone constants,
+// for the identical reason the family above is: a mutation to one of those
+// constants must change what production code emits without also changing
+// what this file expects.
+const (
+	wantEventReasoningSummaryPartAdded  = "response.reasoning_summary_part.added"
+	wantEventReasoningSummaryPartDone   = "response.reasoning_summary_part.done"
+	wantEventReasoningSummaryTextDelta  = "response.reasoning_summary_text.delta"
+	wantEventReasoningSummaryTextDone   = "response.reasoning_summary_text.done"
+	wantEventReasoningTextDelta         = "response.reasoning_text.delta"
+	wantEventReasoningTextDone          = "response.reasoning_text.done"
+	wantEventFunctionCallArgumentsDelta = "response.function_call_arguments.delta"
+	wantEventFunctionCallArgumentsDone  = "response.function_call_arguments.done"
+)
+
 // assertStrictNesting checks events' own TYPE sequence against want exactly:
 // item opens, its part opens, zero or more deltas (and, for a text/summary
 // stream, its own close event) attach, the part closes, the item closes —
@@ -635,4 +657,365 @@ func TestGoldenTextPlain(t *testing.T) {
 	assertSequenceStrictlyIncreasing(t, events)
 
 	assertGolden(t, "text_plain", events)
+}
+
+// TestGoldenTextReasoning pins the THE TWO REASONING FAMILIES contract: two
+// reasoning_content fragments accumulate into one reasoning item, both the
+// reasoning_summary_text and reasoning_text delta pair firing for EACH
+// fragment (never batched as "all summary deltas, then all text deltas"),
+// closing in nesting order (summary text, summary part, text, item) before a
+// content fragment opens a second, message item. This is the shape the
+// deployment being replaced gets wrong in exactly one direction: emitting
+// only reasoning_text would leave a client that renders thinking from the
+// summary family with no thinking at all, and no error anywhere to notice
+// by (see accumulator.go's THE TWO REASONING FAMILIES section).
+func TestGoldenTextReasoning(t *testing.T) {
+	acc, events := runFixture(t, "text_reasoning", AccumulatorOptions{
+		ReasoningMode: "reasoning_content",
+		MintID:        testMint(),
+	})
+
+	assertStrictNesting(t, events, []string{
+		wantEventOutputItemAdded,
+		wantEventReasoningSummaryPartAdded,
+		wantEventReasoningSummaryTextDelta,
+		wantEventReasoningTextDelta,
+		wantEventReasoningSummaryTextDelta,
+		wantEventReasoningTextDelta,
+		wantEventReasoningSummaryTextDone,
+		wantEventReasoningSummaryPartDone,
+		wantEventReasoningTextDone,
+		wantEventOutputItemDone,
+		wantEventOutputItemAdded,
+		wantEventContentPartAdded,
+		wantEventOutputTextDelta,
+		wantEventOutputTextDone,
+		wantEventContentPartDone,
+		wantEventOutputItemDone,
+	})
+
+	if got := acc.FinishReason(); got != FinishStop {
+		t.Errorf("FinishReason() = %q, want %q", got, FinishStop)
+	}
+
+	// 117 is the brief's own verbatim value, typed here independently of
+	// the fixture's own usage chunk rather than re-derived from it, so a
+	// mutation to the fixture's usage line and a mutation to whatever reads
+	// it cannot silently agree with each other.
+	wantUsage := Usage{
+		InputTokens:         58,
+		InputTokensDetails:  InputTokensDetails{CachedTokens: 12},
+		OutputTokens:        149,
+		OutputTokensDetails: OutputTokensDetails{ReasoningTokens: 117},
+		TotalTokens:         207,
+	}
+	if got := acc.Usage(); got == nil || *got != wantUsage {
+		t.Errorf("Usage() = %+v, want %+v", got, wantUsage)
+	}
+
+	items := acc.Items()
+	if len(items) != 2 || items[0].Reasoning == nil || items[1].Message == nil {
+		t.Fatalf("Items() = %+v, want [reasoning, message]", items)
+	}
+	wantReasoning := "Let me verify the invariant before answering. The proof holds by induction."
+	if got := items[0].Reasoning.Content[0].Text; got != wantReasoning {
+		t.Errorf("reasoning item text = %q, want %q", got, wantReasoning)
+	}
+	if got := items[0].Reasoning.Summary[0].Text; got != wantReasoning {
+		t.Errorf("reasoning item summary text = %q, want %q (must mirror Content, per THE TWO REASONING FAMILIES)", got, wantReasoning)
+	}
+	if items[0].Reasoning.Status != ItemStatusCompleted {
+		t.Errorf("reasoning item status = %q, want %q", items[0].Reasoning.Status, ItemStatusCompleted)
+	}
+	if got := items[1].Message.Content[0].Text; got != "The invariant holds." {
+		t.Errorf("message item text = %q, want %q", got, "The invariant holds.")
+	}
+
+	assertIdentifierPrefixes(t, items)
+	assertAnnotationsPresentOnWire(t, events)
+	assertSequenceStrictlyIncreasing(t, events)
+
+	assertGolden(t, "text_reasoning", events)
+}
+
+// TestGoldenToolSingle pins the TOOL CALLS contract for the simplest shape:
+// one call's arguments arrive in three fragments and reassemble into valid
+// JSON, with NO content-part event anywhere in its lifecycle (a function
+// call has no content-part layer at all — see accumulator.go's TOOL CALLS
+// section), and the closing function_call_arguments.done event carries the
+// COMPLETE, reassembled argument string rather than only its last fragment:
+// CONTRACT is explicit that a client parses arguments from that event
+// instead of reassembling deltas itself, so a done event that under-reports
+// what accumulated would silently hand a client broken JSON while this
+// file's own stored item held the right string.
+func TestGoldenToolSingle(t *testing.T) {
+	acc, events := runFixture(t, "tool_single", AccumulatorOptions{
+		ReasoningMode: "reasoning_content",
+		MintID:        testMint(),
+	})
+
+	assertStrictNesting(t, events, []string{
+		wantEventOutputItemAdded,
+		wantEventFunctionCallArgumentsDelta,
+		wantEventFunctionCallArgumentsDelta,
+		wantEventFunctionCallArgumentsDelta,
+		wantEventFunctionCallArgumentsDone,
+		wantEventOutputItemDone,
+	})
+
+	if got := acc.FinishReason(); got != FinishToolCalls {
+		t.Errorf("FinishReason() = %q, want %q", got, FinishToolCalls)
+	}
+	if got := acc.Usage(); got != nil {
+		t.Errorf("Usage() = %+v, want nil: this fixture sends no usage chunk", got)
+	}
+
+	for i, e := range events {
+		if e.Type == EventContentPartAdded || e.Type == EventContentPartDone {
+			t.Errorf("event %d: unexpected %q on a function_call item (no content-part layer)", i, e.Type)
+		}
+	}
+
+	wantArgs := `{"path":"main.go"}`
+	done, ok := events[4].Payload.(FunctionCallArgumentsDonePayload)
+	if !ok {
+		t.Fatalf("events[4].Payload = %T, want FunctionCallArgumentsDonePayload", events[4].Payload)
+	}
+	if done.Arguments != wantArgs {
+		t.Errorf("function_call_arguments.done Arguments = %q, want %q (the COMPLETE string, not the last fragment alone)", done.Arguments, wantArgs)
+	}
+
+	items := acc.Items()
+	if len(items) != 1 || items[0].FunctionCall == nil {
+		t.Fatalf("Items() = %+v, want exactly one function_call item", items)
+	}
+	fc := items[0].FunctionCall
+	if fc.CallID != "call_9f3e1c" || fc.Name != "read_file" || fc.Arguments != wantArgs || fc.Status != ItemStatusCompleted {
+		t.Errorf("function_call item = %+v, want call_id %q, name %q, arguments %q, status %q",
+			fc, "call_9f3e1c", "read_file", wantArgs, ItemStatusCompleted)
+	}
+
+	assertIdentifierPrefixes(t, items)
+	assertAnnotationsPresentOnWire(t, events)
+	assertSequenceStrictlyIncreasing(t, events)
+
+	assertGolden(t, "tool_single", events)
+}
+
+// TestGoldenToolParallel pins the TOOL CALLS contract's parallel-call shape:
+// two calls open together, each own its own output index, and each is
+// tracked independently once open — call_b's own fragments arriving while
+// call_a is still mid-argument must NOT close call_a, and neither call
+// closes until the true end of the stream (Close), where both close
+// together in the REVERSE of the order they opened. This is the one place
+// accumulator.go's own doc comment names a real, measured defect: an
+// earlier version closed whichever call was open the instant a different
+// index arrived, emitting a premature function_call_arguments.done carrying
+// truncated, syntactically invalid JSON marked completed while the correct
+// string sat only in the stored item. assertStrictNesting's own exact event
+// TYPE sequence below is what actually guards against that regression: a
+// premature close would inject an extra done/item.done pair between call_a's
+// two argument deltas, which changes the type sequence itself, not merely
+// a payload field.
+func TestGoldenToolParallel(t *testing.T) {
+	acc, events := runFixture(t, "tool_parallel", AccumulatorOptions{
+		ReasoningMode: "reasoning_content",
+		MintID:        testMint(),
+	})
+
+	assertStrictNesting(t, events, []string{
+		wantEventOutputItemAdded,
+		wantEventOutputItemAdded,
+		wantEventFunctionCallArgumentsDelta,
+		wantEventFunctionCallArgumentsDelta,
+		wantEventFunctionCallArgumentsDelta,
+		wantEventFunctionCallArgumentsDelta,
+		wantEventFunctionCallArgumentsDone,
+		wantEventOutputItemDone,
+		wantEventFunctionCallArgumentsDone,
+		wantEventOutputItemDone,
+	})
+
+	if got := acc.FinishReason(); got != FinishToolCalls {
+		t.Errorf("FinishReason() = %q, want %q", got, FinishToolCalls)
+	}
+	if got := acc.Usage(); got != nil {
+		t.Errorf("Usage() = %+v, want nil: this fixture sends no usage chunk", got)
+	}
+
+	// The two output_item.added events (indices 0 and 1) must name call_a
+	// and call_b in OPEN order: call_a's own index (0) was seen first in the
+	// fixture's own single opening chunk.
+	added0, ok := events[0].Payload.(OutputItemPayload)
+	if !ok || added0.Item.FunctionCall == nil || added0.Item.FunctionCall.CallID != "call_list_dir" {
+		t.Fatalf("events[0] = %+v, want output_item.added for call_list_dir at output_index 0", events[0])
+	}
+	added1, ok := events[1].Payload.(OutputItemPayload)
+	if !ok || added1.Item.FunctionCall == nil || added1.Item.FunctionCall.CallID != "call_read_readme" {
+		t.Fatalf("events[1] = %+v, want output_item.added for call_read_readme at output_index 1", events[1])
+	}
+
+	// Reverse-of-open-order close: call_read_readme (opened second) closes
+	// first.
+	doneB, ok := events[6].Payload.(FunctionCallArgumentsDonePayload)
+	if !ok {
+		t.Fatalf("events[6].Payload = %T, want FunctionCallArgumentsDonePayload", events[6].Payload)
+	}
+	wantArgsB := `{"path":"README.md"}`
+	if doneB.Arguments != wantArgsB || doneB.OutputIndex != 1 {
+		t.Errorf("first function_call_arguments.done = %+v, want arguments %q at output_index 1", doneB, wantArgsB)
+	}
+	doneA, ok := events[8].Payload.(FunctionCallArgumentsDonePayload)
+	if !ok {
+		t.Fatalf("events[8].Payload = %T, want FunctionCallArgumentsDonePayload", events[8].Payload)
+	}
+	wantArgsA := `{"dir":"src"}`
+	if doneA.Arguments != wantArgsA || doneA.OutputIndex != 0 {
+		t.Errorf("second function_call_arguments.done = %+v, want arguments %q at output_index 0", doneA, wantArgsA)
+	}
+
+	items := acc.Items()
+	if len(items) != 2 || items[0].FunctionCall == nil || items[1].FunctionCall == nil {
+		t.Fatalf("Items() = %+v, want two function_call items", items)
+	}
+	if got := items[0].FunctionCall; got.CallID != "call_list_dir" || got.Name != "list_dir" || got.Arguments != wantArgsA || got.Status != ItemStatusCompleted {
+		t.Errorf("item 0 = %+v, want call_id %q, name %q, arguments %q, status %q", got, "call_list_dir", "list_dir", wantArgsA, ItemStatusCompleted)
+	}
+	if got := items[1].FunctionCall; got.CallID != "call_read_readme" || got.Name != "read_file" || got.Arguments != wantArgsB || got.Status != ItemStatusCompleted {
+		t.Errorf("item 1 = %+v, want call_id %q, name %q, arguments %q, status %q", got, "call_read_readme", "read_file", wantArgsB, ItemStatusCompleted)
+	}
+
+	assertIdentifierPrefixes(t, items)
+	assertAnnotationsPresentOnWire(t, events)
+	assertSequenceStrictlyIncreasing(t, events)
+
+	assertGolden(t, "tool_parallel", events)
+}
+
+// TestGoldenLengthTruncated pins the "Ordering and indices this file
+// guarantees" section's no-padding rule for a reasoning-only turn that hits
+// its output cap mid-thought: exactly one reasoning item, left INCOMPLETE
+// (never completed, since the model never got to finish that item), and NO
+// synthesised empty message item standing in for an answer the model never
+// reached. StatusFromFinishReason is exercised directly against this
+// Accumulator's own FinishReason(), the actual production entry point a
+// caller assembling the terminal response object would use, to pin the
+// integration point between this file's item-level ItemStatusIncomplete and
+// response_object.go's response-level mapping, not just the item's own
+// status string in isolation.
+func TestGoldenLengthTruncated(t *testing.T) {
+	acc, events := runFixture(t, "length_truncated", AccumulatorOptions{
+		ReasoningMode: "reasoning_content",
+		MintID:        testMint(),
+	})
+
+	assertStrictNesting(t, events, []string{
+		wantEventOutputItemAdded,
+		wantEventReasoningSummaryPartAdded,
+		wantEventReasoningSummaryTextDelta,
+		wantEventReasoningTextDelta,
+		wantEventReasoningSummaryTextDelta,
+		wantEventReasoningTextDelta,
+		wantEventReasoningSummaryTextDone,
+		wantEventReasoningSummaryPartDone,
+		wantEventReasoningTextDone,
+		wantEventOutputItemDone,
+	})
+
+	if got := acc.FinishReason(); got != FinishLength {
+		t.Errorf("FinishReason() = %q, want %q", got, FinishLength)
+	}
+
+	status, incomplete := StatusFromFinishReason(acc.FinishReason())
+	if status != StatusIncomplete {
+		t.Errorf("StatusFromFinishReason(%q) status = %q, want %q", acc.FinishReason(), status, StatusIncomplete)
+	}
+	if incomplete == nil || incomplete.Reason != IncompleteReasonMaxOutputTokens {
+		t.Errorf("StatusFromFinishReason(%q) incomplete = %+v, want Reason %q", acc.FinishReason(), incomplete, IncompleteReasonMaxOutputTokens)
+	}
+
+	wantUsage := Usage{
+		InputTokens:         44,
+		InputTokensDetails:  InputTokensDetails{CachedTokens: 0},
+		OutputTokens:        96,
+		OutputTokensDetails: OutputTokensDetails{ReasoningTokens: 96},
+		TotalTokens:         140,
+	}
+	if got := acc.Usage(); got == nil || *got != wantUsage {
+		t.Errorf("Usage() = %+v, want %+v", got, wantUsage)
+	}
+
+	items := acc.Items()
+	if len(items) != 1 {
+		t.Fatalf("len(Items()) = %d, want exactly 1 (no synthesised empty message padding a reasoning-only turn)", len(items))
+	}
+	if items[0].Message != nil {
+		t.Fatalf("Items()[0].Message = %+v, want nil", items[0].Message)
+	}
+	if items[0].Reasoning == nil {
+		t.Fatalf("Items()[0].Reasoning = nil, want set")
+	}
+	wantText := "Weighing whether the cache invalidation races with the writer. The lock ordering prevents it, so the fix is safe"
+	if got := items[0].Reasoning.Content[0].Text; got != wantText {
+		t.Errorf("reasoning text = %q, want %q", got, wantText)
+	}
+	if items[0].Reasoning.Status != ItemStatusIncomplete {
+		t.Errorf("reasoning status = %q, want %q (the model hit its output cap mid-item)", items[0].Reasoning.Status, ItemStatusIncomplete)
+	}
+
+	assertIdentifierPrefixes(t, items)
+	assertAnnotationsPresentOnWire(t, events)
+	assertSequenceStrictlyIncreasing(t, events)
+
+	assertGolden(t, "length_truncated", events)
+}
+
+// TestGoldenCutMidstream pins the CLOSING THE STREAM contract for a stream
+// that simply stops arriving: no finish_reason chunk, no usage chunk, ever.
+// Close() must still discharge the still-open message with a definite
+// status — ItemStatusCompleted, per accumulator.go's own documented rule
+// that a bare disconnect with no finish reason at all is treated the same
+// as FinishStop/FinishToolCalls/FinishContentFilter, NOT as truncation:
+// only an explicit finish_reason of "length" ever produces
+// ItemStatusIncomplete. FinishReason() and Usage() must both report their
+// zero value: this Accumulator was never told either one.
+func TestGoldenCutMidstream(t *testing.T) {
+	acc, events := runFixture(t, "cut_midstream", AccumulatorOptions{
+		ReasoningMode: "reasoning_content",
+		MintID:        testMint(),
+	})
+
+	assertStrictNesting(t, events, []string{
+		wantEventOutputItemAdded,
+		wantEventContentPartAdded,
+		wantEventOutputTextDelta,
+		wantEventOutputTextDone,
+		wantEventContentPartDone,
+		wantEventOutputItemDone,
+	})
+
+	if got := acc.FinishReason(); got != "" {
+		t.Errorf("FinishReason() = %q, want empty: no chunk in this fixture ever carries one", got)
+	}
+	if got := acc.Usage(); got != nil {
+		t.Errorf("Usage() = %+v, want nil: no chunk in this fixture ever carries usage", got)
+	}
+
+	items := acc.Items()
+	if len(items) != 1 || items[0].Message == nil {
+		t.Fatalf("Items() = %+v, want exactly one message item", items)
+	}
+	wantText := "Scanning the manifest for stale entries"
+	if got := items[0].Message.Content[0].Text; got != wantText {
+		t.Errorf("message text = %q, want %q (the partial text must survive, not be dropped)", got, wantText)
+	}
+	if items[0].Message.Status != ItemStatusCompleted {
+		t.Errorf("message status = %q, want %q (a bare disconnect with no finish reason is not treated as truncation)", items[0].Message.Status, ItemStatusCompleted)
+	}
+
+	assertIdentifierPrefixes(t, items)
+	assertAnnotationsPresentOnWire(t, events)
+	assertSequenceStrictlyIncreasing(t, events)
+
+	assertGolden(t, "cut_midstream", events)
 }
