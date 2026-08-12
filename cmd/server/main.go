@@ -184,7 +184,7 @@ func run() error {
 		slog.String("admin_addr", adminListener.Addr().String()),
 		slog.String("upstream", upstreamClient.Endpoint()),
 		slog.String("auth_mode", authenticator.Mode()),
-		slog.Bool("store", persistence != nil),
+		slog.Bool("store", persistence.Get() != nil),
 		slog.Bool("cache", hot.Enabled()),
 		slog.Int("max_concurrent_streams", cfg.MaxConcurrentStreams),
 		slog.String("revision", revision),

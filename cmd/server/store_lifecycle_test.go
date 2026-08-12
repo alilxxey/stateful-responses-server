@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/api"
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
@@ -30,8 +31,11 @@ func TestAttachStoreNoDSNServesWithoutStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attachStore(no dsn) = %v, want nil error", err)
 	}
-	if persistence != nil {
-		t.Fatalf("attachStore(no dsn) store = %v, want nil", persistence)
+	if persistence == nil {
+		t.Fatal("attachStore(no dsn) handle = nil, want a live (but empty) *api.StoreHandle: the caller must always get something to poll, never a nil it has to special-case")
+	}
+	if got := persistence.Get(); got != nil {
+		t.Fatalf("attachStore(no dsn) handle.Get() = %v, want nil", got)
 	}
 	closeStore()
 }
@@ -80,8 +84,8 @@ func TestAttachStoreUnreachableStartsDegradedAndNotReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attachStore(unreachable) = %v, want nil error (degrade, not fail)", err)
 	}
-	if persistence != nil {
-		t.Fatal("attachStore(unreachable) returned a non-nil store before any connection ever succeeded")
+	if got := persistence.Get(); got != nil {
+		t.Fatalf("attachStore(unreachable) handle.Get() = %v, want nil before any connection ever succeeded", got)
 	}
 
 	assertReadyz(t, readiness, http.StatusServiceUnavailable)
@@ -89,7 +93,13 @@ func TestAttachStoreUnreachableStartsDegradedAndNotReady(t *testing.T) {
 
 // This is the point of the whole change: once the outage that made the DSN
 // unreachable ends, readiness must flip to ready on its own, without the
-// process restarting and without a second attachStore call.
+// process restarting and without a second attachStore call. It is not
+// enough for readyz alone to flip: persistence (the exact *api.StoreHandle
+// api.Deps.Store would hold) must also start returning the recovered store,
+// or a pod could pass its own readiness probe while every stateful request
+// still hit errStoreUnavailable forever - readiness and the request path
+// agreeing was the entire reason attachStore hands back one shared handle
+// instead of a private copy.
 func TestAttachStoreRecoversWithoutRestart(t *testing.T) {
 	db := testpg.Open(t)
 
@@ -105,7 +115,7 @@ func TestAttachStoreRecoversWithoutRestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	_, closeStore, err := attachStore(ctx, discardLog(), readiness, config.Postgres{
+	persistence, closeStore, err := attachStore(ctx, discardLog(), readiness, config.Postgres{
 		DSN: withHost(t, db.DSN, relay.addr()),
 	})
 	t.Cleanup(closeStore)
@@ -113,12 +123,18 @@ func TestAttachStoreRecoversWithoutRestart(t *testing.T) {
 		t.Fatalf("attachStore(unreachable) = %v, want nil error", err)
 	}
 	assertReadyz(t, readiness, http.StatusServiceUnavailable)
+	if got := persistence.Get(); got != nil {
+		t.Fatalf("persistence.Get() = %v, want nil before the outage ends", got)
+	}
 
 	relay.up() // the outage ends; nothing about the running process changes
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if readyzCode(readiness) == http.StatusOK {
+			if got := persistence.Get(); got == nil {
+				t.Fatal("readyz reports ready but persistence.Get() is still nil: the API layer would keep answering errStoreUnavailable forever despite a healthy probe")
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -134,7 +150,7 @@ func TestRetryStoreConnectionStopsOnContextCancel(t *testing.T) {
 	defer restore()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	handle := &storeHandle{}
+	handle := &api.StoreHandle{}
 
 	// Nothing listens on port 1, so every attempt fails and the loop keeps
 	// retrying until cancellation, never until success.
@@ -154,7 +170,7 @@ func TestRetryStoreConnectionStopsOnContextCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("retryStoreConnection did not stop within 2s of context cancellation")
 	}
-	if handle.get() != nil {
+	if handle.Get() != nil {
 		t.Fatal("retryStoreConnection connected to an address nothing was listening on")
 	}
 }

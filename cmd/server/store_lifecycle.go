@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/api"
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
@@ -22,58 +23,50 @@ var postgresRetryInterval = 5 * time.Second
 // attempt or a background retry still in flight.
 var errPostgresNotConnected = errors.New("postgres: not yet connected")
 
-// storeHandle is set once by whichever goroutine connects first - the
-// background retry, since attachStore only spawns one once the synchronous
-// attempt has already failed - and read on every readiness probe and at
-// shutdown. A plain variable would only be safe for one of those callers, so
-// it carries its own lock.
-type storeHandle struct {
-	mu sync.Mutex
-	s  store.Store
-}
-
-func (h *storeHandle) get() store.Store {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.s
-}
-
-func (h *storeHandle) set(s store.Store) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.s = s
-}
-
-// attachStore resolves the store for this run and returns the value to hand
+// attachStore resolves the store for this run and returns the handle to hand
 // the API layer at construction time, a close function safe to defer
 // unconditionally, and an error that is fatal only for a misconfiguration a
 // retry could never fix.
 //
-// Three outcomes: no DSN configured, or no backend linked in this build, both
-// leave persistence nil and the store:false path serving in full. A DSN that
-// fails to parse or build a pool is a misconfiguration and returns an error,
-// which the caller must treat as fatal - starting degraded would hide a
-// mistake a human needs to act on. A DSN that parses but cannot be reached is
-// an outage: this starts the server without a store, marks readiness false
-// for the postgres check, and keeps retrying in the background so the pod
-// recovers with the database rather than staying down for a Kubernetes crash
-// backoff that has nothing to do with how long the outage actually lasted.
-func attachStore(ctx context.Context, log *slog.Logger, readiness *obs.Readiness, cfg config.Postgres) (store.Store, func(), error) {
+// The returned *api.StoreHandle is the SAME object the readiness check and
+// (once a background retry succeeds) the retry loop both publish into: a
+// prior version of this function handed the API layer a bare store.Store
+// captured once at startup, so a database that came back after a startup
+// outage never actually reached request handlers even though /readyz
+// correctly flipped healthy again - the retry loop's own success updated a
+// handle nothing else ever read. Every outcome below hands back a live
+// handle rather than nil precisely so that gap cannot reopen: a caller
+// checks readiness through persistence.Get(), never through whether the
+// variable itself is nil.
+//
+// Three outcomes: no DSN configured, or no backend linked in this build,
+// both leave the handle empty and the store:false path serving in full. A
+// DSN that fails to parse or build a pool is a misconfiguration and returns
+// an error, which the caller must treat as fatal - starting degraded would
+// hide a mistake a human needs to act on. A DSN that parses but cannot be
+// reached is an outage: this starts the server without a store, marks
+// readiness false for the postgres check, and keeps retrying in the
+// background so the pod recovers with the database rather than staying down
+// for a Kubernetes crash backoff that has nothing to do with how long the
+// outage actually lasted.
+func attachStore(ctx context.Context, log *slog.Logger, readiness *obs.Readiness, cfg config.Postgres) (*api.StoreHandle, func(), error) {
 	noop := func() {}
+	handle := &api.StoreHandle{}
 
 	switch {
 	case !cfg.Configured():
 		log.Warn("no postgres dsn configured, stateful request paths are unavailable")
-		return nil, noop, nil
+		return handle, noop, nil
 	case openStore == nil:
 		log.Warn("postgres dsn configured but no persistence backend is linked in this build")
-		return nil, noop, nil
+		return handle, noop, nil
 	}
 
 	s, err := openStore(ctx, cfg)
 	if err == nil {
+		handle.Set(s)
 		readiness.AddCheck("postgres", s.Ping)
-		return s, s.Close, nil
+		return handle, s.Close, nil
 	}
 	if !errors.Is(err, store.ErrUnreachable) {
 		return nil, noop, err
@@ -82,9 +75,8 @@ func attachStore(ctx context.Context, log *slog.Logger, readiness *obs.Readiness
 	log.Error("postgres unreachable at startup, serving store:false while retrying",
 		slog.Any("error", err))
 
-	handle := &storeHandle{}
 	readiness.AddCheck("postgres", func(ctx context.Context) error {
-		s := handle.get()
+		s := handle.Get()
 		if s == nil {
 			return errPostgresNotConnected
 		}
@@ -113,11 +105,11 @@ func attachStore(ctx context.Context, log *slog.Logger, readiness *obs.Readiness
 		// the end of run() - so it adds latency to shutdown teardown, never
 		// to draining the streams already in flight.
 		wg.Wait()
-		if s := handle.get(); s != nil {
+		if s := handle.Get(); s != nil {
 			s.Close()
 		}
 	}
-	return nil, closeStore, nil
+	return handle, closeStore, nil
 }
 
 // retryStoreConnection keeps trying to reach a database that was configured
@@ -125,8 +117,12 @@ func attachStore(ctx context.Context, log *slog.Logger, readiness *obs.Readiness
 // the outage ending instead of staying down until an operator restarts the
 // pod. It stops the moment ctx is cancelled - which closeStore guarantees
 // happens exactly once, however run() ends - so it can never outlive the
-// process or contend with anything else during shutdown.
-func retryStoreConnection(ctx context.Context, log *slog.Logger, cfg config.Postgres, handle *storeHandle) {
+// process or contend with anything else during shutdown. Publishing into
+// handle here is what actually lets a recovered database reach request
+// handlers: handle is the exact object api.Deps.Store holds, not a private
+// copy, so this Set call and every handler's own Store.Get() agree the
+// instant this line runs.
+func retryStoreConnection(ctx context.Context, log *slog.Logger, cfg config.Postgres, handle *api.StoreHandle) {
 	ticker := time.NewTicker(postgresRetryInterval)
 	defer ticker.Stop()
 
@@ -143,7 +139,7 @@ func retryStoreConnection(ctx context.Context, log *slog.Logger, cfg config.Post
 			continue
 		}
 
-		handle.set(s)
+		handle.Set(s)
 		log.Info("postgres connection established")
 		return
 	}
