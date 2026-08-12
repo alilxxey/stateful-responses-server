@@ -289,6 +289,19 @@ var (
 		Name:      "unknown_role_total",
 		Help:      "Input messages carrying a role the prompt template ignores.",
 	}, []string{"role"})
+
+	// UnknownCallIDTotal carries no label, unlike its two siblings above:
+	// a call id is a client- or model-minted identifier with no bounded
+	// vocabulary, so labelling by its value the way role and item type are
+	// would turn this series into unbounded cardinality instead of a
+	// vocabulary drift signal. The count alone is still the fact worth
+	// alerting on - a positional-replay contract (see internal/translate's
+	// RenderMessages) silently dropping a ghost tool result.
+	UnknownCallIDTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "unknown_call_id_total",
+		Help:      "function_call_output items dropped because their call id was never open.",
+	})
 )
 
 // BoolLabel renders a boolean as a stable metric label value.

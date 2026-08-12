@@ -537,3 +537,21 @@ func TestCountUnknownRoleKeepsRolesSeparate(t *testing.T) {
 		t.Fatalf("unknown_role_total{role=observer} = %v, want unchanged at %v after counting a different role", after, before)
 	}
 }
+
+// TestCountUnknownCallIDIncrementsWithoutALabel pins the one way
+// UnknownCallIDTotal deliberately differs from its two siblings above: two
+// distinct call ids must both land on the SAME series, since the value
+// itself is never a label (see UnknownCallIDTotal's own doc comment on
+// cardinality). Passing nil selects the lone unlabelled series rather than
+// a specific label combination.
+func TestCountUnknownCallIDIncrementsWithoutALabel(t *testing.T) {
+	before := obstest.CounterValue(t, "unknown_call_id_total", nil)
+
+	obs.CountUnknownCallID("call_abc123")
+	obs.CountUnknownCallID("call_xyz789")
+
+	after := obstest.CounterValue(t, "unknown_call_id_total", nil)
+	if after != before+2 {
+		t.Fatalf("unknown_call_id_total = %v, want %v: two distinct call ids must both count against the same unlabelled series", after, before+2)
+	}
+}

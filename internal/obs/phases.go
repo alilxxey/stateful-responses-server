@@ -278,3 +278,13 @@ func CountUnknownItemType(itemType string) {
 func CountUnknownRole(role string) {
 	UnknownRoleTotal.WithLabelValues(role).Inc()
 }
+
+// CountUnknownCallID records one function_call_output dropped because its
+// call id was never open (see RenderMessages' own Turn boundary rules for
+// what "open" means). Its signature matches CountUnknownRole and
+// CountUnknownItemType so all three satisfy the same translate.RenderOptions
+// callback shape, but the call id itself is discarded rather than used as a
+// label; see UnknownCallIDTotal's own doc comment for why.
+func CountUnknownCallID(string) {
+	UnknownCallIDTotal.Inc()
+}
