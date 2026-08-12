@@ -146,19 +146,23 @@ func errorFromStore(err error) *apiError {
 	return errInternal()
 }
 
-// errorFromUpstream renders a failed upstream call. Code and Type already
-// live on the closed enum classification performs (see upstream.Error's own
-// doc comment), so this only relays them onto the same wire vocabulary;
-// nothing here invents a code of its own. StatusCode 0 marks a call that
-// never produced an HTTP response at all (upstream.ClassifyTransport, for a
-// dial failure, a canceled or expired context, or a stream that broke
-// mid-read), which this layer answers with 502: the server did reach out on
-// the caller's behalf and got nothing usable back, and that is a gateway
-// failure, not the caller's request being malformed. An err that is not an
-// *upstream.Error at all — nothing in this tree produces one, but a caller
-// of this function should never be able to turn an unrelated error into a
-// panic — falls back to the same opaque 500 errInternal reports for any
-// other unclassified failure.
+// errorFromUpstream renders a failed create call: a failed upstream call
+// itself, or this service's own failure to turn a well-formed reply into
+// events. Code and Type already live on the closed enum classification
+// performs (see upstream.Error's own doc comment), so this only relays them
+// onto the same wire vocabulary; nothing here invents a code of its own.
+// StatusCode 0 marks a call that never produced an HTTP response at all
+// (upstream.ClassifyTransport, for a dial failure, a canceled or expired
+// context, or a stream that broke mid-read), which this layer answers with
+// 502: the server did reach out on the caller's behalf and got nothing
+// usable back, and that is a gateway failure, not the caller's request being
+// malformed. An err that is not an *upstream.Error at all falls back to the
+// same opaque 500 errInternal reports for any other unclassified failure -
+// reachable, not merely defensive: create_sync.go's own failCreate passes
+// TranslateCompletion's internal failure (an accumulator invariant
+// violation on an otherwise well-formed reply) through this same call, which
+// is genuinely never an *upstream.Error, so this fallback is what a caller
+// there relies on rather than a possibility it merely guards against.
 func errorFromUpstream(err error) *apiError {
 	var uerr *upstream.Error
 	if !errors.As(err, &uerr) {

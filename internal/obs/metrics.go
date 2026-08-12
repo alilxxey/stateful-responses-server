@@ -96,6 +96,17 @@ var (
 		Help:      "SSE streams currently in flight on this pod.",
 	})
 
+	// PersistAbandonedTotal counts detached persistence goroutines (see
+	// internal/api's persistTracker) still running when shutdown's own drain
+	// deadline expired: a turn a client already read as completed, whose
+	// store write had not yet landed the moment the process gave up waiting
+	// for it, and that the reaper will later retire as failed.
+	PersistAbandonedTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "persist_abandoned_total",
+		Help:      "Detached persistence goroutines still running when the shutdown drain deadline expired.",
+	})
+
 	EventsEmittedTotal = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Name:      "events_emitted_total",

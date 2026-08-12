@@ -98,6 +98,10 @@ type Deps struct {
 type Server struct {
 	deps Deps
 	log  *slog.Logger
+	// persist tracks detached persistence goroutines (see persist_tracker.go)
+	// so shutdown can wait for them; a plain zero value is already usable,
+	// there is nothing for New to default.
+	persist *persistTracker
 }
 
 // defaultMaxChainDepth, defaultMaxHistoryItems and defaultPrefixWalkDepth
@@ -129,7 +133,7 @@ func New(deps Deps) *Server {
 	if deps.PrefixWalkDepth <= 0 {
 		deps.PrefixWalkDepth = defaultPrefixWalkDepth
 	}
-	return &Server{deps: deps, log: deps.Logger}
+	return &Server{deps: deps, log: deps.Logger, persist: &persistTracker{}}
 }
 
 // Handler builds the public router. Health and metrics live on the admin
@@ -150,10 +154,19 @@ func (s *Server) Handler() http.Handler {
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Route("/responses", func(r chi.Router) {
-			// Creation and resumption are the two routes that can hold a stream
-			// open, so they are the two the concurrency limiter guards.
-			r.With(s.deps.Streams.Middleware).Post("/", s.createResponse)
-			r.With(s.deps.Streams.Middleware).Get("/{response_id}", s.getResponse)
+			// Neither route is wrapped in s.deps.Streams.Middleware: both serve a
+			// mix of streaming and non-streaming traffic, and whether a given
+			// call streams is only known after its own body is decoded (create)
+			// or its own query is read (a future resume on GET) - a route-level
+			// middleware runs before either exists, so it cannot tell which
+			// shape it is guarding and ends up gating the wrong one. The gate is
+			// acquired inside each handler instead, on exactly the branch that
+			// actually opens a stream: see createResponse's own streaming
+			// branch. GET does not acquire at all yet, since it only ever
+			// answers 501 today; it must start acquiring, conditionally, the
+			// moment retrieve gains a real resume body.
+			r.Post("/", s.createResponse)
+			r.Get("/{response_id}", s.getResponse)
 			r.Delete("/{response_id}", s.deleteResponse)
 			r.Get("/{response_id}/input_items", s.listInputItems)
 			r.Post("/{response_id}/cancel", s.cancelResponse)

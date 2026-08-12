@@ -56,36 +56,57 @@ func failResponse(t *turn, apiErr *apiError) *translate.Response {
 	return translate.AssembleResponse(opts)
 }
 
-// answerUpstreamFailure renders err as the OpenAI-shaped error a client of a
-// failed create call receives, and, for a stored turn, schedules the same
-// failure onto the row openTurn already opened in_progress: the two must
-// never disagree about whether this turn succeeded, so both are built from
-// the one apiError classification rather than from two independent reads of
-// err. Scheduling happens on a context detached from the request's own
-// cancellation, and is skipped outright for store:false, matching the
-// success path's own "the store=false path touches no store call" rule.
-func (s *Server) answerUpstreamFailure(ctx context.Context, w http.ResponseWriter, t *turn, err error) {
+// failCreate renders err as the OpenAI-shaped error a client of a failed
+// create call receives, and, for a stored turn, schedules the same failure
+// onto the row openTurn already opened in_progress: the two must never
+// disagree about whether this turn succeeded, so both are built from the one
+// apiError classification rather than from two independent reads of err. Two
+// distinct causes reach this, not one: err is either the upstream call
+// itself failing (a classified *upstream.Error) or TranslateCompletion's own
+// internal failure turning a well-formed reply into events (never a
+// *upstream.Error - see errorFromUpstream's own doc comment on the
+// distinction and why its fallback exists). "Upstream" would misname the
+// second half, which is this service's own accumulator, not anything the
+// call partner did. Scheduling happens on a context detached from the
+// request's own cancellation (see schedulePersist), and is skipped outright
+// for store:false, matching the success path's own "the store=false path
+// touches no store call" rule.
+func (s *Server) failCreate(ctx context.Context, w http.ResponseWriter, t *turn, err error) {
 	apiErr := errorFromUpstream(err)
 	if t.Req.Store {
-		go s.finishTurn(context.WithoutCancel(ctx), t, failResponse(t, apiErr), nil, nil)
+		s.schedulePersist(ctx, func(dctx context.Context) {
+			s.finishTurn(dctx, t, failResponse(t, apiErr), nil, nil)
+		})
 	}
 	apiErr.write(w)
 }
 
 // translateCompletion turns respBody, the exact bytes Complete returned, into
-// the Response object a client reads: unmarshal into the wire chunk shape,
-// run it through the accumulator (TranslateCompletion), then assemble the
-// outcome onto t's own request-echoing fields. A malformed body, or a chunk
-// TranslateCompletion cannot make sense of, returns a plain error rather
-// than a Response - the caller reports that as a failed call, never as a
-// response whose fields were guessed at.
+// the Response object a client reads: decode into the wire chunk shape, run
+// it through the accumulator (TranslateCompletion), then assemble the
+// outcome onto t's own request-echoing fields.
+//
+// A body that is not even JSON at all decodes into a nil chunk rather than
+// failing this call outright - chunk stays nil, and TranslateCompletion's own
+// malformed-input guard (chunk == nil) treats that identically to a
+// well-formed 2xx reply that carries no usable choice. Both are the same
+// underlying fault from a client's point of view: the upstream answered 2xx
+// and gave this service nothing to build a response from. Before this, the
+// two diverged into different contracts - a 500 for one, a 200 with
+// status:"failed" for the other - purely because one happened to be
+// syntactically valid JSON and the other did not; that distinction is not
+// something any client can act on; see failCreate's own note that reserves a
+// real (propagated) error here for TranslateCompletion's OWN internal
+// failure, a different and genuinely rarer fault than "the upstream sent
+// garbage".
 func (s *Server) translateCompletion(t *turn, respBody []byte) (*translate.Response, translate.CompletionResult, error) {
-	var chunk translate.ChatChunk
-	if err := json.Unmarshal(respBody, &chunk); err != nil {
-		return nil, translate.CompletionResult{}, err
+	var chunk *translate.ChatChunk
+	var decoded translate.ChatChunk
+	if err := json.Unmarshal(respBody, &decoded); err == nil {
+		chunk = &decoded
 	}
 
-	result, err := translate.TranslateCompletion(&chunk, translate.AccumulatorOptions{
+	result, err := translate.TranslateCompletion(chunk, translate.AccumulatorOptions{
 		MintID:        ids.Mint,
 		ReasoningMode: string(s.deps.Upstream.Options().ReasoningMode),
 	})
@@ -141,7 +162,7 @@ func (s *Server) createSync(w http.ResponseWriter, r *http.Request, ownerID, bea
 
 	respBody, upErr := s.deps.Upstream.Complete(ctx, upstream.ChatOptions{Bearer: t.Bearer, Body: body})
 	if upErr != nil {
-		s.answerUpstreamFailure(ctx, w, t, upErr)
+		s.failCreate(ctx, w, t, upErr)
 		return
 	}
 
@@ -156,14 +177,16 @@ func (s *Server) createSync(w http.ResponseWriter, r *http.Request, ownerID, bea
 	resp, result, tErr := s.translateCompletion(t, respBody)
 	timer.Stop()
 	if tErr != nil {
-		s.answerUpstreamFailure(ctx, w, t, tErr)
+		s.failCreate(ctx, w, t, tErr)
 		return
 	}
 
 	obs.ObserveCachedTokens(result.Usage.InputTokens, result.Usage.InputTokensDetails.CachedTokens)
 
 	if t.Req.Store {
-		go s.finishTurn(context.WithoutCancel(ctx), t, resp, result.Output, assistantMessagesFor(result.Output))
+		s.schedulePersist(ctx, func(dctx context.Context) {
+			s.finishTurn(dctx, t, resp, result.Output, assistantMessagesFor(result.Output))
+		})
 	}
 
 	writeJSON(w, http.StatusOK, resp)

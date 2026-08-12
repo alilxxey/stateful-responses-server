@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -203,20 +204,43 @@ func run() error {
 	stop()
 	log.Info("shutdown started",
 		slog.Int64("active_streams", streams.Active()),
+		slog.Int64("active_persist_goroutines", server.ActivePersistence()),
 		slog.Duration("drain_timeout", cfg.DrainTimeout),
 	)
 
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 	defer cancelDrain()
 
-	if abandoned := streams.Drain(drainCtx); abandoned > 0 {
+	// Streams and detached persistence goroutines are drained concurrently,
+	// each against the full drainCtx budget rather than splitting it: they
+	// bound two different things (an open SSE connection versus a turn's own
+	// store write already running in the background after its handler
+	// returned) and neither should be shortchanged by however long the other
+	// happens to take.
+	var abandonedStreams, abandonedPersist int64
+	var drainWG sync.WaitGroup
+	drainWG.Add(2)
+	go func() { defer drainWG.Done(); abandonedStreams = streams.Drain(drainCtx) }()
+	go func() { defer drainWG.Done(); abandonedPersist = server.DrainPersistence(drainCtx) }()
+	drainWG.Wait()
+
+	if abandonedStreams > 0 {
 		// Every stream still open at the deadline is one the client never saw
 		// terminated, which is exactly what the alert on non-terminated streams
 		// is looking for.
-		obs.StreamsUnterminatedTotal.Add(float64(abandoned))
-		obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationShutdownDeadline).Add(float64(abandoned))
+		obs.StreamsUnterminatedTotal.Add(float64(abandonedStreams))
+		obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationShutdownDeadline).Add(float64(abandonedStreams))
 		log.Error("drain deadline expired with streams still open",
-			slog.Int64("abandoned_streams", abandoned),
+			slog.Int64("abandoned_streams", abandonedStreams),
+		)
+	}
+	if abandonedPersist > 0 {
+		// Every goroutine still running at the deadline is a turn whose
+		// client already read "completed" but whose store write had not
+		// landed yet; the reaper will retire it as failed once it goes stale.
+		obs.PersistAbandonedTotal.Add(float64(abandonedPersist))
+		log.Error("drain deadline expired with persistence writes still in flight",
+			slog.Int64("abandoned_persist_goroutines", abandonedPersist),
 		)
 	}
 

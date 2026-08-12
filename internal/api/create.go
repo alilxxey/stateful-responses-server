@@ -171,6 +171,18 @@ func jsonFieldPresent(raw json.RawMessage) bool {
 // stream:false call in full, while a streaming one still gets the 501 this
 // whole handler used to answer unconditionally, until the streaming path has
 // its own place to dispatch to.
+//
+// The stream slot is acquired here, on this branch only, not by a route-level
+// middleware: whether this request streams is not knowable until decodeCreate
+// has already run, so a middleware sitting in front of both branches has no
+// way to gate one without also gating the other - which is exactly how a
+// non-streaming create came to hold a slot for the length of its own upstream
+// call, turning away a genuine streaming client while active_streams (the
+// documented autoscaling signal) read a number with no open stream behind it.
+// Acquiring here instead means the non-streaming branch below never touches
+// the gate at all. Release happens in the same instant as this branch's own
+// 501 today, via defer; once this answers a real stream instead, the release
+// must move with it to wherever the stream actually ends, not stay here.
 func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
 	ownerID, bearer, ok := s.ownerFor(w, r)
 	if !ok {
@@ -182,6 +194,10 @@ func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Stream {
+		if !s.deps.Streams.TryAcquireOrReject(w) {
+			return
+		}
+		defer s.deps.Streams.Release()
 		writeNotImplemented(w, "POST /v1/responses")
 		return
 	}

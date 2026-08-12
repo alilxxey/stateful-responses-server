@@ -68,14 +68,33 @@ func (g *StreamGate) Drain(ctx context.Context) int64 {
 	}
 }
 
+// TryAcquireOrReject takes a slot, or writes the 429 a caller that could not
+// get one owes its client and reports false. This is the one place
+// "rejected" is defined for this gate - the message, the status and the
+// rejected_over_limit reason all live here once, so a caller acquiring
+// inline (createResponse's own streaming branch) and Middleware below answer
+// a rejection identically rather than keeping two copies of the same wire
+// shape in step by convention.
+func (g *StreamGate) TryAcquireOrReject(w http.ResponseWriter) bool {
+	if g.TryAcquire() {
+		return true
+	}
+	obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationRejectedOverLimit).Inc()
+	writeTooManyStreams(w, "1")
+	return false
+}
+
 // Middleware admits a request only if a stream slot is free, answering 429
 // otherwise. The slot is held for the whole handler, which for a stream is the
-// whole stream.
+// whole stream. This is right only for a route that is UNAMBIGUOUSLY always a
+// stream for every request it serves - router.go wires neither of this
+// service's own routes through it today, for exactly that reason (see its own
+// comment on why a route serving both shapes must acquire inside the
+// handler instead), but it stays available, and covered by its own test,
+// for the route that is.
 func (g *StreamGate) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !g.TryAcquire() {
-			obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationRejectedOverLimit).Inc()
-			writeTooManyStreams(w, "1")
+		if !g.TryAcquireOrReject(w) {
 			return
 		}
 		defer g.Release()
