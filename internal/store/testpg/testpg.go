@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	// database/sql needs a driver registered under the "pgx" name for goose,
 	// which drives migrations through database/sql rather than through pgx's
@@ -119,6 +120,16 @@ func acquireCrossProcessLock(t *testing.T) *pgxpool.Conn {
 	ctx, cancel := context.WithTimeout(context.Background(), lockAcquireTimeout)
 	defer cancel()
 	if _, err := conn.Exec(ctx, "select pg_advisory_lock($1)", crossProcessLockKey); err != nil {
+		// The lock request and the timeout firing can race: if
+		// pg_advisory_lock actually granted the lock on the server just as
+		// ctx's deadline cancelled the query, the driver still reports an
+		// error here, but the session now holds the lock. Closing the
+		// physical connection first - not merely releasing it back to the
+		// pool - is what actually drops a session-level advisory lock;
+		// Release still has to run afterward so the pool's own bookkeeping
+		// (which checks IsClosed itself) destroys the slot instead of
+		// re-pooling a connection this code just closed.
+		_ = conn.Conn().Close(context.Background())
 		conn.Release()
 		t.Fatalf("testpg: acquire cross-process database lock (a sibling package's test binary may still be running): %v", err)
 	}
@@ -233,11 +244,22 @@ func Open(t *testing.T) *DB {
 // and opens the store the whole binary shares. sync.Once in Open runs this
 // at most once per binary, so whatever it decides - a handle, a skip, or an
 // error - is final for the run.
+//
+// A shared TEST_DATABASE_URL is migrated under the same crossProcessLockKey
+// Open's own per-test critical section uses: two binaries can both reach
+// this function at process startup, before either one's own pool exists to
+// take the usual lock through, and goose's own bookkeeping table is not
+// safe against two concurrent first-time migrations of the same database.
+// A container this binary started itself never reaches the locked branch,
+// on purpose - testcontainers hands back a fresh, private database nothing
+// else is migrating concurrently, so there is nothing to serialize against.
 func bootstrap() (*DB, string, error) {
 	ctx := context.Background()
 
 	dsn := os.Getenv(envDSN)
-	if dsn == "" {
+	sharedDatabase := dsn != ""
+
+	if !sharedDatabase {
 		if !dockerAvailable(ctx) {
 			return nil, fmt.Sprintf(
 				"testpg: no database available for this run; set %s=postgres://user:pass@host:port/db?sslmode=disable to point at a running Postgres, or make Docker reachable so testcontainers-go can start one",
@@ -252,6 +274,14 @@ func bootstrap() (*DB, string, error) {
 		dsn = started
 	}
 
+	if sharedDatabase {
+		unlock, err := acquireBootstrapLock(ctx, dsn)
+		if err != nil {
+			return nil, "", err
+		}
+		defer unlock()
+	}
+
 	if err := migrate(ctx, dsn); err != nil {
 		return nil, "", err
 	}
@@ -262,6 +292,30 @@ func bootstrap() (*DB, string, error) {
 	}
 
 	return &DB{Store: pg, Pool: pg.Pool(), DSN: dsn}, "", nil
+}
+
+// acquireBootstrapLock takes crossProcessLockKey on a standalone connection
+// outside any pool, since bootstrap runs before this binary's own pool
+// exists. Bounded by lockAcquireTimeout, the same bound Open's own acquire
+// uses, for the same reason: a sibling binary's own migration is the
+// ordinary reason to wait here, not a bug.
+func acquireBootstrapLock(ctx context.Context, dsn string) (func(), error) {
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("testpg: connect for the bootstrap lock: %w", err)
+	}
+
+	lockCtx, cancel := context.WithTimeout(ctx, lockAcquireTimeout)
+	defer cancel()
+	if _, err := conn.Exec(lockCtx, "select pg_advisory_lock($1)", crossProcessLockKey); err != nil {
+		_ = conn.Close(context.Background())
+		return nil, fmt.Errorf("testpg: acquire bootstrap lock (a sibling package's migration may still be running): %w", err)
+	}
+
+	return func() {
+		_, _ = conn.Exec(context.Background(), "select pg_advisory_unlock($1)", crossProcessLockKey)
+		_ = conn.Close(context.Background())
+	}, nil
 }
 
 // dockerAvailable reports whether a container can plausibly be started. It
