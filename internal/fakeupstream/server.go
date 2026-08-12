@@ -19,7 +19,31 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
+
+// Timing scripts how a streaming response unfolds in real time, on top of
+// what Chunks already scripts in content: FirstByte delays the first byte
+// of the response by that long, and HoldAfter, once that many Chunks have
+// been written, holds the connection open — neither closing it nor ever
+// sending the "[DONE]" sentinel — until Release is closed, the request's
+// own context ends, or the Server itself is closed. A Step with a nil
+// Timing behaves exactly as if this field did not exist: no delay, no
+// hold, Chunks (capped by TruncateAfter as before) followed by the
+// sentinel.
+//
+// Release is deliberately a channel a test closes, not a duration this
+// package waits out: a hold that ended on its own timer would be exactly
+// the kind of sequencing-by-sleep this package exists to avoid elsewhere.
+// A nil Release holds until the request's context ends on its own —
+// modelling a backend that goes silent and stays silent until the client
+// gives up — so a caller relying on that fallback never has to remember to
+// close anything.
+type Timing struct {
+	FirstByte time.Duration
+	HoldAfter int
+	Release   <-chan struct{}
+}
 
 // Step is one scripted response. A Status of zero, or anything in
 // [200,300), is a success: Chunks answers a streaming call, Completion a
@@ -44,6 +68,7 @@ type Step struct {
 	Chunks        []string
 	Completion    string
 	TruncateAfter int
+	Timing        *Timing
 }
 
 // stepAt clamps call (0-based) to the last Step once the scenario runs out,
@@ -89,6 +114,9 @@ type Server struct {
 	scenarios map[string]Scenario
 	calls     map[string]int
 	requests  []Request
+
+	closeOnce sync.Once
+	closed    chan struct{}
 }
 
 // New returns an empty Server with no models registered. Every model must
@@ -99,17 +127,21 @@ func New() *Server {
 	return &Server{
 		scenarios: make(map[string]Scenario),
 		calls:     make(map[string]int),
+		closed:    make(chan struct{}),
 	}
 }
 
 // validateStep panics on a Step whose fields have no coherent meaning
 // rather than letting Register accept it and having the misconfiguration
 // surface later as a confusing response to whatever request happens to
-// reach it: TruncateAfter counts frames, and a negative count has no
-// meaning to cap at.
+// reach it: TruncateAfter and Timing.HoldAfter both count frames, and a
+// negative count has no meaning to cap or hold at.
 func validateStep(model string, index int, step Step) {
 	if step.TruncateAfter < 0 {
 		panic(fmt.Sprintf("fakeupstream: Register(%q): Steps[%d].TruncateAfter is negative (%d)", model, index, step.TruncateAfter))
+	}
+	if step.Timing != nil && step.Timing.HoldAfter < 0 {
+		panic(fmt.Sprintf("fakeupstream: Register(%q): Steps[%d].Timing.HoldAfter is negative (%d)", model, index, step.Timing.HoldAfter))
 	}
 }
 
@@ -150,6 +182,29 @@ func (s *Server) Requests() []Request {
 	return out
 }
 
+// RequestCount reports how many requests this fake has received so far —
+// the same number Requests' own length would report, without paying for a
+// copy of the whole log just to check it.
+func (s *Server) RequestCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.requests)
+}
+
+// LastRequest returns the most recently received request and true, or the
+// zero Request and false if none has arrived yet. This is the loud-by-
+// default shape a test checking "did anything reach the fake" should use
+// instead of indexing Requests()[0] (which panics with no message naming
+// what went missing) or, worse, never checking Requests at all.
+func (s *Server) LastRequest() (Request, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.requests) == 0 {
+		return Request{}, false
+	}
+	return cloneRequest(s.requests[len(s.requests)-1]), true
+}
+
 // Reset clears the recorded request log and rewinds every registered
 // model's Scenario back to its first Step, without unregistering any
 // model. This is what lets one Server, and its Default eight models, be
@@ -161,6 +216,23 @@ func (s *Server) Reset() {
 	for model := range s.calls {
 		s.calls[model] = 0
 	}
+}
+
+// Close releases every request currently held open by a Step's Timing,
+// regardless of whether that Step's own Release channel was ever closed,
+// and makes every hold a no-op from then on. httptest.Server.Close blocks
+// until every handler it dispatched has returned, so a Timing-scripted
+// hold whose Release a caller forgot to close would otherwise wedge that
+// Close call — and the whole test binary along with it — with nothing in
+// the failure to point at why. Calling Close more than once is safe; only
+// the first call has any effect.
+//
+// A caller pairing this with an httptest.Server wrapping the same Server
+// must call this one first: `defer hs.Close(); defer srv.Close()` runs
+// srv.Close before hs.Close, in that order, since deferred calls run in
+// reverse of how they were registered.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() { close(s.closed) })
 }
 
 // requestEnvelope reads the two body fields this fake routes and records
@@ -273,7 +345,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.writeStream(w, step, status)
+	s.writeStream(w, r, step, status)
 }
 
 // notFoundBody is the JSON error envelope for a model nobody registered,
@@ -291,20 +363,41 @@ func notFoundBody(model string) string {
 // frame arrive as its own event, the same arrival pattern a real streaming
 // backend produces, rather than the whole body appearing at once the
 // moment the handler returns. TruncateAfter, when set, caps how many
-// Chunks are written and suppresses the closing "[DONE]" frame.
-func (s *Server) writeStream(w http.ResponseWriter, step Step, status int) {
+// Chunks are written and suppresses the closing "[DONE]" frame. Timing, if
+// set, delays the first write by FirstByte, then — after HoldAfter of the
+// (possibly TruncateAfter-capped) Chunks have been written — holds the
+// connection open on Release/the request context/the Server's own Close
+// instead of ever reaching the sentinel at all.
+func (s *Server) writeStream(w http.ResponseWriter, r *http.Request, step Step, status int) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(status)
 
 	rc := http.NewResponseController(w)
 
+	if step.Timing != nil && step.Timing.FirstByte > 0 {
+		if !s.wait(r, step.Timing.FirstByte) {
+			return
+		}
+	}
+
 	n := len(step.Chunks)
 	if step.TruncateAfter > 0 && step.TruncateAfter < n {
 		n = step.TruncateAfter
 	}
+	hold := n
+	if step.Timing != nil {
+		hold = min(step.Timing.HoldAfter, n)
+	}
 
-	for i := 0; i < n; i++ {
+	for i := 0; i <= n; i++ {
+		if step.Timing != nil && i == hold {
+			s.hold(r, step.Timing.Release)
+			return
+		}
+		if i == n {
+			break
+		}
 		io.WriteString(w, "data: "+step.Chunks[i]+"\n\n")
 		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			// The connection can no longer sustain more writes; continuing
@@ -315,8 +408,37 @@ func (s *Server) writeStream(w http.ResponseWriter, step Step, status int) {
 		}
 	}
 
-	if step.TruncateAfter == 0 {
+	if step.Timing == nil && step.TruncateAfter == 0 {
 		io.WriteString(w, "data: [DONE]\n\n")
 		rc.Flush()
+	}
+}
+
+// wait blocks for d or until r's context ends or the Server is closed,
+// reporting which happened: true only for the full delay elapsing. Used
+// for Timing.FirstByte, the one genuine time-based wait this package
+// performs — a scripted delay, not a sequencing mechanism, so nothing else
+// in this package needs to wait on real time to stay correct.
+func (s *Server) wait(r *http.Request, d time.Duration) bool {
+	select {
+	case <-time.After(d):
+		return true
+	case <-r.Context().Done():
+		return false
+	case <-s.closed:
+		return false
+	}
+}
+
+// hold blocks until release is closed, r's context ends, or the Server is
+// closed — whichever happens first. A nil release blocks forever on its
+// own case (a nil channel is never ready in a select), which is exactly
+// how "hold until the request context ends, with no other way out" is
+// expressed: the other two arms are what actually end it.
+func (s *Server) hold(r *http.Request, release <-chan struct{}) {
+	select {
+	case <-release:
+	case <-r.Context().Done():
+	case <-s.closed:
 	}
 }

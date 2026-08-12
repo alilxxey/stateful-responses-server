@@ -21,10 +21,17 @@ import (
 // automatically when t ends, so every test in this file exercises the same
 // real net/http round trip a production caller would: nothing here talks
 // to *Server directly through ServeHTTP as a bare function call.
+//
+// Cleanup registers srv.Close before hs.Close, in that order, so — since
+// t.Cleanup runs registered functions last-added-first-called — srv.Close
+// always runs first: any request a test left holding open via Timing is
+// released before hs.Close blocks waiting for it, so a test that forgets
+// to close its own Release channel cannot wedge the whole suite.
 func newFakeHTTPServer(t *testing.T, srv *Server) *httptest.Server {
 	t.Helper()
 	hs := httptest.NewServer(srv)
 	t.Cleanup(hs.Close)
+	t.Cleanup(srv.Close)
 	return hs
 }
 
@@ -1105,9 +1112,217 @@ func TestScenarioChunksDecodeAsTranslateChatChunkWithExpectedShape(t *testing.T)
 	})
 }
 
-// TestNotFoundBodyEscapesAdversarialModelNames proves notFoundBody's
-// escaping against adversarial input: every one of these must still decode
-// as valid JSON carrying the exact model name back out, not merely "not
+// TestServeHTTPTimingHoldsUntilReleased proves a Timing-held connection
+// genuinely stays open rather than ending immediately: after the scripted
+// HoldAfter frames arrive, a further read must still be blocked a bounded
+// interval later, and only unblocks once Release is closed — ending, as
+// documented, without the sentinel.
+func TestServeHTTPTimingHoldsUntilReleased(t *testing.T) {
+	const model = "fake-test-timing-hold"
+	release := make(chan struct{})
+	srv := New()
+	srv.Register(model, Scenario{Steps: []Step{{
+		Status: http.StatusOK,
+		Chunks: []string{
+			deltaChunk(model, chunkDelta{Role: "assistant"}),
+			deltaChunk(model, chunkDelta{Content: "before the hold"}),
+		},
+		Timing: &Timing{HoldAfter: 2, Release: release},
+	}}})
+	hs := newFakeHTTPServer(t, srv)
+	c := newUpstreamClient(t, hs, func(o *upstream.Options) { o.Timeout = 10 * time.Second })
+
+	st, err := c.Stream(context.Background(), upstream.ChatOptions{Body: chatBody(model, true)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the role delta; Err = %v", st.Err())
+	}
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the content delta; Err = %v", st.Err())
+	}
+
+	nextDone := make(chan bool, 1)
+	go func() { nextDone <- st.Next() }()
+
+	select {
+	case <-nextDone:
+		t.Fatal("Next() returned before Release was closed, want it still blocked on the hold")
+	case <-time.After(150 * time.Millisecond):
+		// still blocked, as required
+	}
+
+	close(release)
+
+	select {
+	case got := <-nextDone:
+		if got {
+			t.Fatal("Next() = true after Release, want false: a held stream ends without the sentinel")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Next() never returned after Release was closed")
+	}
+	if !errors.Is(st.Err(), upstream.ErrTruncated) {
+		t.Fatalf("errors.Is(Err(), ErrTruncated) = false, err = %v", st.Err())
+	}
+}
+
+// TestServeHTTPTimingFirstByteDelaysAtLeastConfigured proves FirstByte is
+// a genuine delay, asserted one-sided only (>=): CI scheduling jitter can
+// only make the observed delay longer than scripted, never shorter, so an
+// upper bound here would be a source of flakes this package exists to
+// avoid, not a stronger check. HoldAfter is set to the scenario's own
+// single chunk count on purpose: a Timing-scripted Step always ends in a
+// hold rather than the sentinel (see Step's own doc comment), so leaving
+// HoldAfter at its zero value would hold immediately, before the delayed
+// frame is ever written, rather than after it — this test cares about the
+// delay, not the hold, so it holds only once there is nothing left to
+// delay, and st.Close's deferred context cancellation ends that hold at
+// cleanup.
+func TestServeHTTPTimingFirstByteDelaysAtLeastConfigured(t *testing.T) {
+	const model = "fake-test-timing-delay"
+	const delay = 150 * time.Millisecond
+	srv := New()
+	srv.Register(model, Scenario{Steps: []Step{{
+		Status: http.StatusOK,
+		Chunks: []string{deltaChunk(model, chunkDelta{Content: "late"})},
+		Timing: &Timing{FirstByte: delay, HoldAfter: 1},
+	}}})
+	hs := newFakeHTTPServer(t, srv)
+	c := newUpstreamClient(t, hs, nil)
+
+	start := time.Now()
+	st, err := c.Stream(context.Background(), upstream.ChatOptions{Body: chatBody(model, true)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the first delayed frame; Err = %v", st.Err())
+	}
+	if elapsed := time.Since(start); elapsed < delay {
+		t.Fatalf("time to first frame = %v, want at least the scripted %v delay", elapsed, delay)
+	}
+}
+
+// TestServerCloseReleasesAHeldRequestEvenWithoutItsOwnRelease proves the
+// escape hatch: a Step whose Timing deliberately leaves Release nil (so
+// nothing but the request context or Server.Close can ever end the hold)
+// is still released the moment Server.Close runs, and the outer
+// httptest.Server can then close without wedging on the still-outstanding
+// handler.
+func TestServerCloseReleasesAHeldRequestEvenWithoutItsOwnRelease(t *testing.T) {
+	const model = "fake-test-timing-serverclose"
+	srv := New()
+	srv.Register(model, Scenario{Steps: []Step{{
+		Status: http.StatusOK,
+		Chunks: []string{deltaChunk(model, chunkDelta{Content: "x"})},
+		Timing: &Timing{HoldAfter: 1}, // Release deliberately left nil
+	}}})
+	hs := httptest.NewServer(srv)
+
+	c := newUpstreamClient(t, hs, func(o *upstream.Options) { o.Timeout = 10 * time.Second })
+	st, err := c.Stream(context.Background(), upstream.ChatOptions{Body: chatBody(model, true)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the one frame before the hold; Err = %v", st.Err())
+	}
+
+	nextDone := make(chan bool, 1)
+	go func() { nextDone <- st.Next() }()
+
+	select {
+	case <-nextDone:
+		t.Fatal("Next() returned before Server.Close, want it blocked on the hold")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	srv.Close()
+
+	select {
+	case <-nextDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Next() never returned after Server.Close: the escape hatch must free every held request")
+	}
+
+	closeDone := make(chan struct{})
+	go func() { hs.Close(); close(closeDone) }()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("httptest.Server.Close wedged even after Server.Close released the held handler")
+	}
+}
+
+// TestTextChunkRendersAReadyToWriteSSEFrame proves the exported helper
+// renders a complete, valid SSE frame ready for a caller to io.WriteString
+// directly with no further framing of its own: the "data: " prefix, a
+// chat.completion.chunk JSON body decodable as translate.ChatChunk
+// carrying exactly the given content, and the blank terminating line.
+func TestTextChunkRendersAReadyToWriteSSEFrame(t *testing.T) {
+	got := TextChunk("partial")
+	if !strings.HasPrefix(got, "data: ") {
+		t.Fatalf("TextChunk(...) = %q, want it to start with %q", got, "data: ")
+	}
+	if !strings.HasSuffix(got, "\n\n") {
+		t.Fatalf("TextChunk(...) = %q, want it to end with a blank line", got)
+	}
+	raw := strings.TrimSuffix(strings.TrimPrefix(got, "data: "), "\n\n")
+	var chunk translate.ChatChunk
+	if err := json.Unmarshal([]byte(raw), &chunk); err != nil {
+		t.Fatalf("decode TextChunk(...) payload into translate.ChatChunk: %v; raw = %s", err, raw)
+	}
+	if len(chunk.Choices) != 1 || chunk.Choices[0].Delta == nil {
+		t.Fatalf("decoded chunk = %+v, want exactly one choice carrying a delta", chunk)
+	}
+	if chunk.Choices[0].Delta.Content != "partial" {
+		t.Fatalf("decoded delta content = %q, want %q", chunk.Choices[0].Delta.Content, "partial")
+	}
+}
+
+// TestServerRequestCountAndLastRequestAreLoudByDefault proves both
+// convenience accessors report the true state instead of quietly looking
+// like "nothing happened yet" or "an unrelated call" — the loud-by-default
+// shape a test that just wants to know "did the fake receive anything"
+// should reach for instead of indexing Requests()[0] or skipping the check
+// entirely.
+func TestServerRequestCountAndLastRequestAreLoudByDefault(t *testing.T) {
+	srv := New()
+	if got := srv.RequestCount(); got != 0 {
+		t.Fatalf("RequestCount() before any call = %d, want 0", got)
+	}
+	if _, ok := srv.LastRequest(); ok {
+		t.Fatal("LastRequest() before any call: ok = true, want false")
+	}
+
+	srv.Register(ModelText, textScenario())
+	hs := newFakeHTTPServer(t, srv)
+	rawPost(t, hs, ModelText, false, "")
+	rawPost(t, hs, ModelText, true, "")
+
+	if got := srv.RequestCount(); got != 2 {
+		t.Fatalf("RequestCount() = %d, want 2", got)
+	}
+	last, ok := srv.LastRequest()
+	if !ok {
+		t.Fatal("LastRequest() ok = false after two calls, want true")
+	}
+	if !last.Stream {
+		t.Fatal("LastRequest().Stream = false, want true: the second, most recent call asked to stream")
+	}
+}
+
+// TestNotFoundBodyEscapesAdversarialModelNames proves the escaping a
+// review already checked by hand: every one of these must still decode as
+// valid JSON carrying the exact model name back out, not merely "not
 // crash".
 func TestNotFoundBodyEscapesAdversarialModelNames(t *testing.T) {
 	cases := []string{
@@ -1150,6 +1365,22 @@ func TestRegisterPanicsOnNegativeTruncateAfter(t *testing.T) {
 		Status:        http.StatusOK,
 		Chunks:        []string{"A"},
 		TruncateAfter: -1,
+	}}})
+}
+
+// TestRegisterPanicsOnNegativeTimingHoldAfter is
+// TestRegisterPanicsOnNegativeTruncateAfter's counterpart for the new
+// Timing field, which counts frames the same way.
+func TestRegisterPanicsOnNegativeTimingHoldAfter(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Register did not panic on a negative Timing.HoldAfter, want it to")
+		}
+	}()
+	New().Register("fake-test-negative-holdafter", Scenario{Steps: []Step{{
+		Status: http.StatusOK,
+		Chunks: []string{"A"},
+		Timing: &Timing{HoldAfter: -1},
 	}}})
 }
 

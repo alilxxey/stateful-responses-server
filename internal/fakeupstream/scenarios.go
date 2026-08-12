@@ -133,6 +133,16 @@ func mustMarshal(v any) string {
 	return string(b)
 }
 
+// TextChunk renders one ready-to-write SSE frame — "data: " plus a plain
+// content delta plus the blank terminating line — for a caller building
+// its own handler by hand instead of registering a Scenario: exactly what
+// a test standing up a bespoke stalling or malformed-response fixture
+// needs to write a single, realistic content frame without retyping the
+// chat.completion.chunk envelope itself.
+func TextChunk(content string) string {
+	return "data: " + deltaChunk(ModelText, chunkDelta{Content: content}) + "\n\n"
+}
+
 // Default returns a Server with all eight named models registered, ready
 // to answer for any test that reaches a behaviour by naming a model rather
 // than constructing its own Scenario.
