@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
 
@@ -45,12 +46,16 @@ func chatBody(model string, stream bool) []byte {
 
 // rawPost issues one POST against hs's chat.completions endpoint outside
 // of upstream.Client entirely, so a test can inspect the literal response
-// headers and bytes upstream.Client would otherwise parse away.
+// headers and bytes upstream.Client would otherwise parse away. It reports
+// every failure through t.Errorf rather than t.Fatalf/t.Fatal: this is
+// called from spawned goroutines in the concurrency test below, and Fatal*
+// is documented as legal only from the goroutine running the test itself.
 func rawPost(t *testing.T, hs *httptest.Server, model string, stream bool, bearer string) (status int, header http.Header, body string) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, hs.URL+"/chat/completions", bytes.NewReader(chatBody(model, stream)))
 	if err != nil {
-		t.Fatalf("build request: %v", err)
+		t.Errorf("build request: %v", err)
+		return 0, nil, ""
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if bearer != "" {
@@ -58,12 +63,14 @@ func rawPost(t *testing.T, hs *httptest.Server, model string, stream bool, beare
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("do request: %v", err)
+		t.Errorf("do request: %v", err)
+		return 0, nil, ""
 	}
 	defer resp.Body.Close()
 	got, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("read response body: %v", err)
+		t.Errorf("read response body: %v", err)
+		return resp.StatusCode, resp.Header, ""
 	}
 	return resp.StatusCode, resp.Header, string(got)
 }
@@ -163,6 +170,12 @@ func TestServeHTTPStreamingCleanRoundTripWireBytes(t *testing.T) {
 	}
 	if want := "Bearer secret-bearer-42"; reqs[0].Auth != want {
 		t.Fatalf("Requests()[0].Auth = %q, want %q", reqs[0].Auth, want)
+	}
+	if reqs[0].Method != http.MethodPost {
+		t.Fatalf("Requests()[0].Method = %q, want %q", reqs[0].Method, http.MethodPost)
+	}
+	if reqs[0].Path != "/chat/completions" {
+		t.Fatalf("Requests()[0].Path = %q, want %q", reqs[0].Path, "/chat/completions")
 	}
 }
 
@@ -593,8 +606,14 @@ func TestServeHTTPUnregisteredModelIs404(t *testing.T) {
 }
 
 // TestServerRequestsReturnsIndependentCopy proves Requests hands back a
-// snapshot, not a live view into the Server's own internal slice: mutating
-// what one call returns must never be visible to a later call.
+// snapshot, not a live view into the Server's own internal slice or a
+// shallow copy that still aliases the Body backing array. Model is
+// reassigned too, for documentation, but that alone would prove nothing:
+// a Go string is immutable, so a shallow struct copy can never fail that
+// half of the check regardless of whether Requests actually clones
+// anything. Body is a []byte-backed json.RawMessage, so writing through
+// its first element is the check that can actually fail if Requests ever
+// stops cloning it.
 func TestServerRequestsReturnsIndependentCopy(t *testing.T) {
 	srv := New()
 	srv.Register(ModelText, textScenario())
@@ -605,11 +624,19 @@ func TestServerRequestsReturnsIndependentCopy(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("Requests() = %v, want exactly 1", got)
 	}
+	if len(got[0].Body) == 0 {
+		t.Fatal("Requests()[0].Body is empty, want the recorded request payload")
+	}
+	originalFirstByte := got[0].Body[0]
+	got[0].Body[0] = originalFirstByte + 1
 	got[0].Model = "tampered"
 
 	again := srv.Requests()
 	if again[0].Model != ModelText {
 		t.Fatalf("Requests()[0].Model after mutating a previous copy = %q, want %q: the two calls must not share backing storage", again[0].Model, ModelText)
+	}
+	if again[0].Body[0] != originalFirstByte {
+		t.Fatalf("Requests()[0].Body[0] after writing through a previous copy's Body = %q, want the original %q: Body must be cloned per entry, not shared with the internal record", again[0].Body[0], originalFirstByte)
 	}
 }
 
@@ -713,5 +740,457 @@ func TestScenarioStepAtClampsToLastStepAndHandlesEmptyScenario(t *testing.T) {
 	got := empty.stepAt(0)
 	if got.Status != 0 || got.StatusBody != "" || got.Chunks != nil || got.Completion != "" || got.TruncateAfter != 0 {
 		t.Fatalf("empty Scenario stepAt(0) = %+v, want the zero Step", got)
+	}
+}
+
+// TestDefaultRegistersAllEightModelsAndAnswersEachOne is the direct proof
+// Default's own registration works end to end: every other test in this
+// file builds its own New() plus an explicit Register, so nothing else
+// would notice Default silently dropping one of its eight Register calls.
+func TestDefaultRegistersAllEightModelsAndAnswersEachOne(t *testing.T) {
+	srv := Default()
+	hs := newFakeHTTPServer(t, srv)
+
+	for _, model := range []string{
+		ModelText, ModelReasoning, ModelInlineThink, ModelTools,
+		ModelLength, ModelTruncate, ModelFlaky, ModelUnavailable,
+	} {
+		t.Run(model, func(t *testing.T) {
+			status, _, body := rawPost(t, hs, model, true, "")
+			if status == http.StatusNotFound {
+				t.Fatalf("status = 404, want %q to be registered by Default()", model)
+			}
+			if body == "" {
+				t.Fatal("body is empty, want a scripted response")
+			}
+		})
+	}
+}
+
+// TestServeHTTPRecordsRequestBodyByteForByte proves Requests' Body is the
+// exact bytes the caller posted, not merely a non-empty placeholder:
+// checked against a body carrying a marker string that only the real
+// posted bytes, not some fixed literal a mutation might substitute for
+// them, could ever contain.
+func TestServeHTTPRecordsRequestBodyByteForByte(t *testing.T) {
+	srv := New()
+	srv.Register(ModelText, textScenario())
+	hs := newFakeHTTPServer(t, srv)
+
+	const marker = "byte-fidelity-marker-4f2c9a1e"
+	sent, err := json.Marshal(map[string]any{
+		"model":    ModelText,
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": marker}},
+	})
+	if err != nil {
+		t.Fatalf("marshal request body: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, hs.URL+"/chat/completions", bytes.NewReader(sent))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	reqs := srv.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("Requests() = %v, want exactly 1", reqs)
+	}
+	if !bytes.Equal(reqs[0].Body, sent) {
+		t.Fatalf("Requests()[0].Body = %s, want exactly %s", reqs[0].Body, sent)
+	}
+	if !strings.Contains(string(reqs[0].Body), marker) {
+		t.Fatalf("Requests()[0].Body does not contain the marker %q; got %s", marker, reqs[0].Body)
+	}
+}
+
+// TestServeHTTPTruncateAfterCapsWhenShorterThanChunks proves the cap
+// itself, not merely the sentinel suppression truncateScenario alone
+// already pins (that scenario's TruncateAfter equals its own chunk count,
+// so the cap there is a no-op): a scenario with four chunks and
+// TruncateAfter:2 must stop after exactly the first two, never reaching
+// the third or fourth.
+func TestServeHTTPTruncateAfterCapsWhenShorterThanChunks(t *testing.T) {
+	const model = "fake-test-truncate-cap"
+	srv := New()
+	srv.Register(model, Scenario{Steps: []Step{{
+		Status:        http.StatusOK,
+		Chunks:        []string{"FRAME-A", "FRAME-B", "FRAME-C", "FRAME-D"},
+		TruncateAfter: 2,
+	}}})
+	hs := newFakeHTTPServer(t, srv)
+
+	_, _, body := rawPost(t, hs, model, true, "")
+	if n := strings.Count(body, "data: "); n != 2 {
+		t.Fatalf("body contains %d frames, want exactly 2: TruncateAfter=2 must cap the 4 scripted chunks", n)
+	}
+	if !strings.Contains(body, "data: FRAME-A\n\n") || !strings.Contains(body, "data: FRAME-B\n\n") {
+		t.Fatalf("body is missing one of the two capped frames; body = %q", body)
+	}
+	if strings.Contains(body, "FRAME-C") || strings.Contains(body, "FRAME-D") {
+		t.Fatalf("body contains a chunk past the cap; body = %q", body)
+	}
+}
+
+// flushRecorder wraps httptest.NewRecorder and records, at each Flush
+// call, how many bytes had been written to Body so far — letting a test
+// prove writeStream flushes after every individual frame rather than
+// buffering the whole response until the handler returns, without relying
+// on real network read timing or granularity.
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	flushLens []int
+}
+
+func (r *flushRecorder) Flush() {
+	r.flushLens = append(r.flushLens, r.Body.Len())
+}
+
+// TestServeHTTPFlushesAfterEveryIndividualFrame proves each scripted frame
+// is flushed the moment it is written, not accumulated and sent once at
+// the end: a Flush call's own recorded length must equal the cumulative
+// bytes through exactly that many frames, one Flush call per frame
+// including the final [DONE].
+func TestServeHTTPFlushesAfterEveryIndividualFrame(t *testing.T) {
+	srv := New()
+	srv.Register(ModelText, textScenario())
+
+	req := httptest.NewRequest(http.MethodPost, "/chat/completions", bytes.NewReader(chatBody(ModelText, true)))
+	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder()}
+
+	srv.ServeHTTP(rec, req)
+
+	full := rec.Body.String()
+	var frames []string
+	for _, part := range strings.Split(full, "\n\n") {
+		if part == "" {
+			continue
+		}
+		frames = append(frames, part+"\n\n")
+	}
+	const wantFrames = 5 // role, content, finish, usage, [DONE] -- see textScenario
+	if len(frames) != wantFrames {
+		t.Fatalf("got %d frames, want exactly %d", len(frames), wantFrames)
+	}
+	if len(rec.flushLens) != wantFrames {
+		t.Fatalf("Flush was called %d times, want exactly %d (one per frame)", len(rec.flushLens), wantFrames)
+	}
+
+	cum := 0
+	for i, f := range frames {
+		cum += len(f)
+		if rec.flushLens[i] != cum {
+			t.Fatalf("Flush #%d recorded length %d, want %d (cumulative bytes through frame %d): each frame must be flushed immediately after it is written, not batched", i, rec.flushLens[i], cum, i)
+		}
+	}
+}
+
+// TestServeHTTPWrongMethodOrPathIsRejectedButStillRecorded proves neither
+// the method nor the path is a formality: a GET must never receive the
+// scripted stream a POST would, a POST to the wrong path must never reach
+// any registered model, and both are still recorded so a suite can assert
+// on what actually happened rather than only on what should have.
+func TestServeHTTPWrongMethodOrPathIsRejectedButStillRecorded(t *testing.T) {
+	srv := New()
+	srv.Register(ModelText, textScenario())
+	hs := newFakeHTTPServer(t, srv)
+
+	t.Run("wrong_method", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, hs.URL+"/chat/completions", bytes.NewReader(chatBody(ModelText, true)))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+		got, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405: a GET must never receive the scripted stream", resp.StatusCode)
+		}
+		if strings.Contains(string(got), "[DONE]") {
+			t.Fatalf("GET response leaked the scripted stream body: %q", got)
+		}
+	})
+
+	t.Run("wrong_path", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, hs.URL+"/totally/wrong/path", bytes.NewReader(chatBody(ModelText, false)))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		defer resp.Body.Close()
+		got, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", resp.StatusCode)
+		}
+		if strings.Contains(string(got), "Hello") {
+			t.Fatalf("wrong-path response leaked the scripted completion: %q", got)
+		}
+	})
+
+	reqs := srv.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("Requests() = %v, want exactly 2: a misrouted call must still be recorded, not silently dropped", reqs)
+	}
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/chat/completions" {
+		t.Fatalf("Requests()[0] Method/Path = %q %q, want %q %q", reqs[0].Method, reqs[0].Path, http.MethodGet, "/chat/completions")
+	}
+	if reqs[1].Method != http.MethodPost || reqs[1].Path != "/totally/wrong/path" {
+		t.Fatalf("Requests()[1] Method/Path = %q %q, want %q %q", reqs[1].Method, reqs[1].Path, http.MethodPost, "/totally/wrong/path")
+	}
+}
+
+// decodeStepChunks decodes every element of step.Chunks into
+// translate.ChatChunk, the same type internal/translate's own golden tests
+// decode a recorded upstream into. Sharing the type this way, rather than
+// sharing the recorded golden bytes themselves, is what lets this catch a
+// scenario's shape drifting from the real wire contract without also
+// letting a failure here be silenced by regenerating that golden corpus:
+// the two stay two independent claims about the same contract.
+func decodeStepChunks(t *testing.T, step Step) []translate.ChatChunk {
+	t.Helper()
+	out := make([]translate.ChatChunk, len(step.Chunks))
+	for i, raw := range step.Chunks {
+		if err := json.Unmarshal([]byte(raw), &out[i]); err != nil {
+			t.Fatalf("decode chunk %d into translate.ChatChunk: %v; raw = %s", i, err, raw)
+		}
+	}
+	return out
+}
+
+func assembleChatContent(chunks []translate.ChatChunk) string {
+	var b strings.Builder
+	for _, c := range chunks {
+		for _, ch := range c.Choices {
+			if ch.Delta != nil {
+				b.WriteString(ch.Delta.Content)
+			}
+		}
+	}
+	return b.String()
+}
+
+func assembleChatReasoning(chunks []translate.ChatChunk) string {
+	var b strings.Builder
+	for _, c := range chunks {
+		for _, ch := range c.Choices {
+			if ch.Delta != nil && ch.Delta.ReasoningContent != nil {
+				b.WriteString(*ch.Delta.ReasoningContent)
+			}
+		}
+	}
+	return b.String()
+}
+
+func lastChatFinishReason(chunks []translate.ChatChunk) string {
+	for i := len(chunks) - 1; i >= 0; i-- {
+		for _, ch := range chunks[i].Choices {
+			if ch.FinishReason != nil && *ch.FinishReason != "" {
+				return *ch.FinishReason
+			}
+		}
+	}
+	return ""
+}
+
+// TestScenarioChunksDecodeAsTranslateChatChunkWithExpectedShape decodes
+// every registered scenario's Chunks into translate.ChatChunk and checks
+// the specific fields a caller acting on this fake's scripted behaviour
+// would depend on by name: fake-reasoning's reasoning_content,
+// fake-inline-think's reassembled think tag, fake-tools' two-turn
+// call-then-answer shape, and fake-length's own finish_reason, none of
+// which any earlier test in this file independently asserted.
+func TestScenarioChunksDecodeAsTranslateChatChunkWithExpectedShape(t *testing.T) {
+	t.Run(ModelText, func(t *testing.T) {
+		chunks := decodeStepChunks(t, textScenario().Steps[0])
+		if got := assembleChatContent(chunks); got != "Hello" {
+			t.Fatalf("assembled content = %q, want %q", got, "Hello")
+		}
+		if got := lastChatFinishReason(chunks); got != "stop" {
+			t.Fatalf("finish_reason = %q, want %q", got, "stop")
+		}
+	})
+
+	t.Run(ModelReasoning, func(t *testing.T) {
+		chunks := decodeStepChunks(t, reasoningScenario().Steps[0])
+		const wantReasoning = "Considering the request before answering."
+		if got := assembleChatReasoning(chunks); got != wantReasoning {
+			t.Fatalf("assembled reasoning_content = %q, want %q", got, wantReasoning)
+		}
+		if got := assembleChatContent(chunks); got != "Here is the answer." {
+			t.Fatalf("assembled content = %q, want %q", got, "Here is the answer.")
+		}
+		if got := lastChatFinishReason(chunks); got != "stop" {
+			t.Fatalf("finish_reason = %q, want %q", got, "stop")
+		}
+	})
+
+	t.Run(ModelInlineThink, func(t *testing.T) {
+		chunks := decodeStepChunks(t, inlineThinkScenario().Steps[0])
+		const want = "<think>weighing the options</think>Final answer."
+		if got := assembleChatContent(chunks); got != want {
+			t.Fatalf("assembled content = %q, want %q", got, want)
+		}
+	})
+
+	t.Run(ModelTools+"/turn1", func(t *testing.T) {
+		chunks := decodeStepChunks(t, toolsScenario().Steps[0])
+		var name, args string
+		for _, c := range chunks {
+			for _, ch := range c.Choices {
+				if ch.Delta == nil {
+					continue
+				}
+				for _, tc := range ch.Delta.ToolCalls {
+					if tc.Function.Name != "" {
+						name = tc.Function.Name
+					}
+					args += tc.Function.Arguments
+				}
+			}
+		}
+		if name != "get_weather" {
+			t.Fatalf("assembled tool call name = %q, want %q", name, "get_weather")
+		}
+		if args != `{"city":"Paris"}` {
+			t.Fatalf("assembled tool call arguments = %q, want %q", args, `{"city":"Paris"}`)
+		}
+		if got := lastChatFinishReason(chunks); got != "tool_calls" {
+			t.Fatalf("finish_reason = %q, want %q", got, "tool_calls")
+		}
+	})
+
+	t.Run(ModelTools+"/turn2", func(t *testing.T) {
+		chunks := decodeStepChunks(t, toolsScenario().Steps[1])
+		if got := assembleChatContent(chunks); got != "It is sunny in Paris." {
+			t.Fatalf("assembled content = %q, want %q", got, "It is sunny in Paris.")
+		}
+		if got := lastChatFinishReason(chunks); got != "stop" {
+			t.Fatalf("finish_reason = %q, want %q", got, "stop")
+		}
+	})
+
+	t.Run(ModelLength, func(t *testing.T) {
+		chunks := decodeStepChunks(t, lengthScenario().Steps[0])
+		if got := lastChatFinishReason(chunks); got != "length" {
+			t.Fatalf("finish_reason = %q, want %q", got, "length")
+		}
+	})
+
+	t.Run(ModelTruncate, func(t *testing.T) {
+		chunks := decodeStepChunks(t, truncateScenario().Steps[0])
+		if len(chunks) != 2 {
+			t.Fatalf("decoded %d chunks, want exactly 2", len(chunks))
+		}
+	})
+
+	t.Run(ModelFlaky, func(t *testing.T) {
+		chunks := decodeStepChunks(t, flakyScenario().Steps[1])
+		if got := assembleChatContent(chunks); got != "Succeeded on retry." {
+			t.Fatalf("assembled content = %q, want %q", got, "Succeeded on retry.")
+		}
+		if got := lastChatFinishReason(chunks); got != "stop" {
+			t.Fatalf("finish_reason = %q, want %q", got, "stop")
+		}
+	})
+}
+
+// TestNotFoundBodyEscapesAdversarialModelNames proves notFoundBody's
+// escaping against adversarial input: every one of these must still decode
+// as valid JSON carrying the exact model name back out, not merely "not
+// crash".
+func TestNotFoundBodyEscapesAdversarialModelNames(t *testing.T) {
+	cases := []string{
+		`a"b`,
+		"a\nb",
+		`a\b`,
+		"a\x00b",
+		"héllo-ünïcode",
+		`"},"x":{"`,
+	}
+	for _, model := range cases {
+		t.Run(model, func(t *testing.T) {
+			got := notFoundBody(model)
+			var decoded struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(got), &decoded); err != nil {
+				t.Fatalf("notFoundBody(%q) = %q, not valid JSON: %v", model, got, err)
+			}
+			if !strings.Contains(decoded.Error.Message, model) {
+				t.Fatalf("decoded message = %q, want it to contain the exact model name %q", decoded.Error.Message, model)
+			}
+		})
+	}
+}
+
+// TestRegisterPanicsOnNegativeTruncateAfter proves a negative TruncateAfter
+// is rejected loudly at Register time rather than silently writing every
+// chunk while still suppressing the sentinel, which is what the field used
+// to do for any non-zero value regardless of sign.
+func TestRegisterPanicsOnNegativeTruncateAfter(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Register did not panic on a negative TruncateAfter, want it to")
+		}
+	}()
+	New().Register("fake-test-negative-truncate", Scenario{Steps: []Step{{
+		Status:        http.StatusOK,
+		Chunks:        []string{"A"},
+		TruncateAfter: -1,
+	}}})
+}
+
+// TestServeHTTPNonStandard2xxStatusIsTreatedAsSuccess proves a Step
+// scripting a real but unusual success status (202) still answers with its
+// Completion, rather than being silently misrouted into the error branch
+// with an empty StatusBody the way any non-200 status used to be.
+func TestServeHTTPNonStandard2xxStatusIsTreatedAsSuccess(t *testing.T) {
+	const model = "fake-test-202-success"
+	srv := New()
+	srv.Register(model, Scenario{Steps: []Step{{
+		Status:     http.StatusAccepted,
+		Completion: `{"choices":[{"message":{"content":"accepted"}}]}`,
+	}}})
+	hs := newFakeHTTPServer(t, srv)
+
+	status, _, body := rawPost(t, hs, model, false, "")
+	if status != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", status)
+	}
+	if !strings.Contains(body, "accepted") {
+		t.Fatalf("body = %q, want the scripted Completion, not an empty StatusBody", body)
+	}
+}
+
+// TestServeHTTPNonStreamingWithNoCompletionScriptedIsLoud proves a success
+// Step that only scripted a streaming response answers a non-streaming
+// call with a loud failure, not a silent empty-body 200 that a caller
+// checking only the status code would read as success. fake-truncate is
+// exactly this shape: it never sets Completion, on purpose, since it
+// exists to script a mid-stream death.
+func TestServeHTTPNonStreamingWithNoCompletionScriptedIsLoud(t *testing.T) {
+	srv := New()
+	srv.Register(ModelTruncate, truncateScenario())
+	hs := newFakeHTTPServer(t, srv)
+
+	status, _, body := rawPost(t, hs, ModelTruncate, false, "")
+	if status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, not a silent empty success", status)
+	}
+	if body == "" {
+		t.Fatal("body is empty, want an error explaining the missing Completion")
 	}
 }
