@@ -292,8 +292,8 @@ func TestSplit_NestedOpeningMarker_TracksDepth(t *testing.T) {
 // pre-seed the opening marker into the assistant turn before the model's
 // own tokens start, so the streamed content never contains an opening
 // marker at all, only the closing one. This is the standard shape once the
-// engine's reasoning parser is off, the exact configuration the brief
-// names as the cause of a past leak incident. Run at one byte per chunk.
+// engine's reasoning parser is off, the exact configuration responsible for
+// a past leak incident. Run at one byte per chunk.
 // TestSplit_ErrIsStickyAfterFlushWithRealContent covers what used to be a
 // panic (IMPORTANT 3): Flush ends a Splitter's lifecycle, and a Split call
 // afterward that carries real content or field text is refused rather than

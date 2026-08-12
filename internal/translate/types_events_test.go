@@ -587,7 +587,7 @@ var eventPayloadInterfaceType = reflect.TypeOf((*eventPayload)(nil)).Elem()
 //     here: each composed type is caught even if none of them declares
 //     isEventPayload itself and none of their names end in "Payload".
 //
-// LIMITS ACCEPTED FOR THIS TASK, DELIBERATELY, NOT ACCIDENTALLY:
+// LIMITS ACCEPTED HERE, DELIBERATELY, NOT ACCIDENTALLY:
 //
 //  1. An unexported payload type is never added to the candidate set, even
 //     if it fully implements the marker, directly or via embedding. Only

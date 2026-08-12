@@ -745,8 +745,8 @@ func TestGoldenTextReasoning(t *testing.T) {
 		t.Errorf("FinishReason() = %q, want %q", got, wantFinishStop)
 	}
 
-	// 117 is the brief's own verbatim value, typed here independently of
-	// the fixture's own usage chunk rather than re-derived from it, so a
+	// 117 is typed here as an independent literal, not re-derived from
+	// the fixture's own usage chunk, so a
 	// mutation to the fixture's usage line and a mutation to whatever reads
 	// it cannot silently agree with each other. TotalTokens is deliberately
 	// NOT prompt+completion (58+149=207, not 205): every other usage-bearing

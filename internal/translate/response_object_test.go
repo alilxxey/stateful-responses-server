@@ -121,9 +121,8 @@ func TestAssembleResponseFullFieldEchoExactPayload(t *testing.T) {
 // --- AssembleResponse: zero-value defaults ---
 
 // The Go zero value of AssembleOptions (no Request, no ID, zero CreatedAt,
-// nil Output/Usage, empty Status) is exactly the shape the MEASURED FACTS
-// this task is built against warn about: omitempty eats a zero value more
-// often than any other, so this is the case most likely to regress silently.
+// nil Output/Usage, empty Status) is exactly the shape most likely to
+// regress silently: omitempty eats a zero value more often than any other.
 // Checked at both the Go-value level (before marshalling, matching the
 // argument echoRequest's own doc comment makes for a caller that reads
 // resp.Output before anything marshals it) and the wire level (decoding the

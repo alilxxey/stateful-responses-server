@@ -101,7 +101,7 @@ type reasoningState struct {
 // messageState is the live accumulation for the currently open message
 // item. refusal exists so closeMessage's documented contract (append a
 // refusal part when refusal text arrived) has somewhere to read from, but
-// nothing in this task's Ingest ever writes to it: ChatDelta carries no
+// nothing in this file's own Ingest ever writes to it: ChatDelta carries no
 // refusal field today. See the Accumulator doc comment's REFUSAL rule.
 type messageState struct {
 	outputIndex int
@@ -607,7 +607,7 @@ type callState struct {
 //     last real event already closed everything — closes with a status
 //     that depends on FinishReason(): ItemStatusIncomplete when it is
 //     exactly FinishLength (the model hit its output cap mid-item, a
-//     normal outcome per the brief's own contract, not an error), and
+//     normal, documented outcome, not an error), and
 //     ItemStatusCompleted for every other case (FinishStop, FinishToolCalls,
 //     FinishContentFilter, or the stream simply disconnecting with no
 //     finish reason at all) — the same status every mid-stream transition

@@ -20,7 +20,7 @@ import (
 //go:embed types_events.go
 var typesEventsSource string
 
-// --- helpers required by the brief ---
+// --- shared helpers for the scenario tests below ---
 
 // eventTypes projects a slice of Event down to its Type strings, for
 // asserting the ordered event-type skeleton independently of payload
@@ -219,8 +219,8 @@ func TestContentDeltaOpensMessageAtIndexZero(t *testing.T) {
 		{EventOutputTextDelta, `{"item_id":"` + id + `","output_index":0,"content_index":0,"delta":"Hi there","logprobs":[]}`},
 	})
 
-	// output_index/content_index 0 pinned explicitly, per the brief: zero is
-	// the value most likely to be dropped by an omitempty mistake.
+	// output_index/content_index 0 pinned explicitly: zero is the value most
+	// likely to be dropped by an omitempty mistake.
 	p := events[2].Payload.(OutputTextDeltaPayload)
 	if p.OutputIndex != 0 || p.ContentIndex != 0 {
 		t.Errorf("OutputIndex/ContentIndex = %d/%d, want 0/0", p.OutputIndex, p.ContentIndex)
@@ -517,7 +517,7 @@ func TestReasoningOnlyTurnLeavesSingleInProgressItemNoPadding(t *testing.T) {
 	}
 }
 
-// --- snapshot isolation: this is the aliasing bug class the brief warns about ---
+// --- snapshot isolation: guarding against an event's item snapshot silently reflecting LATER state instead of the state it was documented to carry ---
 
 // TestOutputItemAddedSnapshotIsImmuneToLaterMutation proves output_item.added
 // keeps showing the EMPTY item it was documented to carry even after later
@@ -1204,7 +1204,7 @@ func TestIDPrefixesMatchIDsPackage(t *testing.T) {
 	}
 }
 
-// --- unexported constructors named explicitly in the brief's interface list ---
+// --- unexported item constructors: pinned directly, since nothing else in this file exercises each one individually ---
 
 func TestNewReasoningItemShape(t *testing.T) {
 	item := newReasoningItem("rs_x")
@@ -1733,8 +1733,8 @@ func TestToolDeltaClosesOpenMessageBeforeOpeningCall(t *testing.T) {
 }
 
 // TestFunctionCallItemShape mirrors TestNewReasoningItemShape/
-// TestNewMessageItemShape for the third constructor named in the brief's
-// interface list.
+// TestNewMessageItemShape for the third of the three unexported item
+// constructors this file pins directly.
 func TestFunctionCallItemShape(t *testing.T) {
 	item := functionCallItem("fc_x", "call_x", "get_weather")
 	got, err := json.Marshal(item)

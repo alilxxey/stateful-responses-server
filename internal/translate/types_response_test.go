@@ -227,9 +227,9 @@ func TestStatusConstantsMatchTheClosedSet(t *testing.T) {
 	}
 }
 
-// finish_reason: length is the one measured client behaviour this task
-// exists to model correctly: it means the output token cap was hit, and the
-// client-visible reason string must be exactly max_output_tokens.
+// finish_reason: length must map correctly, since it is the one measured
+// client behaviour this affects: it means the output token cap was hit, and
+// the client-visible reason string must be exactly max_output_tokens.
 func TestIncompleteDetailsCarriesMaxOutputTokensReason(t *testing.T) {
 	if IncompleteReasonMaxOutputTokens != "max_output_tokens" {
 		t.Fatalf("IncompleteReasonMaxOutputTokens = %q, want %q", IncompleteReasonMaxOutputTokens, "max_output_tokens")

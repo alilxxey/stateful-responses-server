@@ -189,8 +189,9 @@ func responseFromRow(r sqlcgen.Response) Response {
 // (migrations/00001_core_schema.sql), so a nil NewResponse.Metadata must
 // become an empty object here, on the write path, or the insert raises
 // SQLSTATE 23502 for the ordinary case of a caller that never set metadata at
-// all. Usage, error and incomplete_details are not this task's job: those
-// columns are nullable and are not part of NewResponse in the first place.
+// all. Usage, error and incomplete_details are out of scope for this
+// function: those columns are nullable and are not part of NewResponse in
+// the first place.
 func insertResponseParams(in NewResponse) sqlcgen.InsertResponseParams {
 	return sqlcgen.InsertResponseParams{
 		ID:                 in.ID,
