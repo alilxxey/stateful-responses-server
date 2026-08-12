@@ -20,6 +20,14 @@ sql:
           - db_type: "jsonb"
             nullable: true
             go_type: "encoding/json.RawMessage"
+          # Postgres reports the built-in json type namespaced as
+          # pg_catalog.json (unlike jsonb above, which sqlc's own catalog
+          # resolves unqualified); the bare "json" key does not match it.
+          - db_type: "pg_catalog.json"
+            go_type: "encoding/json.RawMessage"
+          - db_type: "pg_catalog.json"
+            nullable: true
+            go_type: "encoding/json.RawMessage"
           - db_type: "timestamptz"
             go_type: "time.Time"
           - db_type: "timestamptz"

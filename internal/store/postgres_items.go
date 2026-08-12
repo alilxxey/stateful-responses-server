@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -36,50 +37,96 @@ func itemsFromRows(rows []sqlcgen.Item) []Item {
 	return out
 }
 
-// batchItem is the JSON shape queries/items.sql's InsertItems decodes back
-// into columns via jsonb_to_recordset; field names must match its column
-// list exactly, since jsonb_to_recordset matches by name, not position.
-type batchItem struct {
-	ID             string          `json:"id"`
-	ResponseID     string          `json:"response_id"`
-	ConversationID *string         `json:"conversation_id"`
-	OwnerID        string          `json:"owner_id"`
-	Origin         int16           `json:"origin"`
-	Seq            int32           `json:"seq"`
-	Type           string          `json:"type"`
-	Role           *string         `json:"role"`
-	CallID         *string         `json:"call_id"`
-	Payload        json.RawMessage `json:"payload"`
-	CreatedAt      time.Time       `json:"created_at"`
+// batchItemFieldOrder is the JSON shape queries/items.sql's InsertItems
+// decodes back into columns via json_to_recordset; the names must match its
+// column list exactly, since json_to_recordset matches by name, not
+// position. It exists as a named order (rather than a struct json.Marshal
+// could build from) because Payload cannot be built the same way as the
+// other fields; see marshalItemBatch.
+var batchItemFieldOrder = []string{
+	"id", "response_id", "conversation_id", "owner_id", "origin", "seq",
+	"type", "role", "call_id", "created_at",
 }
 
-// marshalItemBatch builds the single jsonb parameter InsertItems decodes via
-// jsonb_to_recordset. A zero CreatedAt means the caller never set the
+// marshalItemBatch builds the single json parameter InsertItems decodes via
+// json_to_recordset. A zero CreatedAt means the caller never set the
 // timestamp, so it is stamped here rather than left to the database: unlike
 // InsertItem's coalesce(..., now()), a batch insert has no per-row server
 // side default to fall back on.
+//
+// Every field but Payload is encoded through json.Marshal one at a time,
+// deliberately never as one json.Marshal(wholeBatch) call: encoding/json
+// compacts whatever bytes a nested json.Marshaler returns before splicing
+// them into the surrounding output, and json.RawMessage is exactly such a
+// Marshaler. Payload already IS the JSON this function is building, so
+// running it through that path would silently strip whatever insignificant
+// whitespace an unmodelled item was storing to replay unchanged - the same
+// byte-fidelity property migrations/00001_core_schema.sql's payload column
+// exists to preserve, undone one level up in the stack instead of in the
+// column type. Writing Payload's bytes straight into the buffer, after
+// every other field has gone through its own, isolated json.Marshal, keeps
+// that property regardless of what the column type does with it.
 func marshalItemBatch(items []Item) (json.RawMessage, error) {
-	batch := make([]batchItem, len(items))
+	var buf bytes.Buffer
+	buf.WriteByte('[')
 	for i, it := range items {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
 		createdAt := it.CreatedAt
 		if createdAt.IsZero() {
 			createdAt = time.Now().UTC()
 		}
-		batch[i] = batchItem{
-			ID:             it.ID,
-			ResponseID:     it.ResponseID,
-			ConversationID: it.ConversationID,
-			OwnerID:        it.OwnerID,
-			Origin:         int16(it.Origin),
-			Seq:            it.Seq,
-			Type:           it.Type,
-			Role:           it.Role,
-			CallID:         it.CallID,
-			Payload:        it.Payload,
-			CreatedAt:      createdAt,
+		if err := writeBatchItem(&buf, it, createdAt); err != nil {
+			return nil, fmt.Errorf("store: append items: encode item %q: %w", it.ID, err)
 		}
 	}
-	return json.Marshal(batch)
+	buf.WriteByte(']')
+	return json.RawMessage(buf.Bytes()), nil
+}
+
+// writeBatchItem appends one row object to buf, in batchItemFieldOrder's
+// field order plus payload last. See marshalItemBatch for why payload is
+// written separately from the rest.
+func writeBatchItem(buf *bytes.Buffer, it Item, createdAt time.Time) error {
+	values := map[string]any{
+		"id":              it.ID,
+		"response_id":     it.ResponseID,
+		"conversation_id": it.ConversationID,
+		"owner_id":        it.OwnerID,
+		"origin":          int16(it.Origin),
+		"seq":             it.Seq,
+		"type":            it.Type,
+		"role":            it.Role,
+		"call_id":         it.CallID,
+		"created_at":      createdAt,
+	}
+
+	buf.WriteByte('{')
+	for _, name := range batchItemFieldOrder {
+		encoded, err := json.Marshal(values[name])
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		buf.WriteByte('"')
+		buf.WriteString(name)
+		buf.WriteString(`":`)
+		buf.Write(encoded)
+		buf.WriteByte(',')
+	}
+
+	buf.WriteString(`"payload":`)
+	if len(it.Payload) == 0 {
+		// items.payload is not null; writing the JSON null literal here
+		// rather than nothing lets that constraint reject the row with an
+		// ordinary database error instead of this function handing
+		// json_to_recordset unparseable input.
+		buf.WriteString("null")
+	} else {
+		buf.Write(it.Payload)
+	}
+	buf.WriteByte('}')
+	return nil
 }
 
 // validateItemBatchOwner is the strongest guarantee AppendItems can enforce

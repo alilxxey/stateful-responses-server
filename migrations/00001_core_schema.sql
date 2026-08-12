@@ -57,7 +57,17 @@ create table items (
     role            text,
     -- Indexed column, never a jsonb search: the payload shape varies per item type.
     call_id         text,
-    payload         jsonb not null,
+    -- json, not jsonb: jsonb parses into a binary tree and always reserializes
+    -- canonically, which reorders keys, drops all but the last of a duplicate
+    -- key, and rewrites whitespace. json is stored as the input text and hands
+    -- it back unchanged. call_id above is the reason payload is never queried
+    -- into, so jsonb's indexing and containment buy nothing here, while its
+    -- normalisation actively breaks the byte-for-byte replay an unmodelled
+    -- item depends on. The neighbouring columns that carry a client's exact
+    -- bytes (tools_raw, request_raw on responses) are bytea for the same
+    -- reason; this one is json because it still has to parse as JSON on the
+    -- way in, just not be re-encoded on the way out.
+    payload         json not null,
     created_at      timestamptz not null default now(),
     primary key (id, created_at),
     constraint items_origin_check check (origin in (0, 1))

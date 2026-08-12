@@ -44,16 +44,31 @@ func ToStored(item Item) (StoredItem, error) {
 	switch {
 	case item.Message != nil:
 		out.Type = ItemTypeMessage
-		role := item.Message.Role
-		out.Role = &role
+		// An empty string is not a role any caller looks up by; treating it
+		// the same as absent keeps this column's nilness meaning the same
+		// thing CallID's does below, rather than "empty" being a third,
+		// pointer-shaped state neither column's readers expect.
+		if item.Message.Role != "" {
+			role := item.Message.Role
+			out.Role = &role
+		}
 	case item.FunctionCall != nil:
 		out.Type = ItemTypeFunctionCall
-		callID := item.FunctionCall.CallID
-		out.CallID = &callID
+		// items_call_id_idx is a partial index on "call_id is not null": a
+		// non-nil-but-empty call id would still occupy a slot in it despite
+		// matching no real GetItemByCallID lookup, so it must stay nil here
+		// rather than merely non-nil.
+		if item.FunctionCall.CallID != "" {
+			callID := item.FunctionCall.CallID
+			out.CallID = &callID
+		}
 	case item.FunctionCallOutput != nil:
 		out.Type = ItemTypeFunctionCallOutput
-		callID := item.FunctionCallOutput.CallID
-		out.CallID = &callID
+		// See the function_call case above: same index, same reason.
+		if item.FunctionCallOutput.CallID != "" {
+			callID := item.FunctionCallOutput.CallID
+			out.CallID = &callID
+		}
 	case item.Reasoning != nil:
 		out.Type = ItemTypeReasoning
 	case item.Reference != nil:
@@ -74,6 +89,18 @@ func ToStored(item Item) (StoredItem, error) {
 // comes back as an Unknown item carrying the raw payload rather than an
 // error. A read that could fail on one such row would take a client's
 // entire replayed history hostage to it.
+//
+// That guarantee is scoped to the read alone, not to everything a caller
+// does with the result afterward. When payload is not JSON at all, the
+// returned Item.Unknown holds those bytes verbatim and this function still
+// returns a nil error, but a later json.Marshal of that same Item then
+// fails: encoding/json validates and compacts whatever bytes a
+// MarshalJSON implementation returns, and Item.MarshalJSON's Unknown case
+// returns those bytes unchanged (types_items.go), which is no longer valid
+// JSON once compact rejects it. A caller that turns around and re-serves a
+// row FromStored just read still has to handle that error like any other
+// marshal failure; FromStored not erroring is not a promise that nothing
+// downstream can.
 //
 // The itemType argument is only ever used on that failure path: an
 // Unmarshal that succeeds recovers the item's type from the payload itself

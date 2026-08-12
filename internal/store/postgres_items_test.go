@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -116,6 +117,28 @@ func (f *fakeDBTX) QueryRow(_ context.Context, sql string, args ...any) pgx.Row 
 
 func newFakePostgres(db sqlcgen.DBTX) *Postgres {
 	return &Postgres{q: sqlcgen.New(db)}
+}
+
+// batchItem decodes one row of marshalItemBatch's output for the tests
+// below to inspect. Production code has no struct of this shape: it cannot
+// build the batch through one json.Marshal(wholeBatch) call the way this
+// type's field list implies, because that call would run Payload through
+// encoding/json's compaction of nested Marshaler output (see
+// marshalItemBatch's own doc comment). This type exists only as a decoding
+// target, matching queries/items.sql's InsertItems column list by field
+// name, the same names marshalItemBatch itself writes.
+type batchItem struct {
+	ID             string          `json:"id"`
+	ResponseID     string          `json:"response_id"`
+	ConversationID *string         `json:"conversation_id"`
+	OwnerID        string          `json:"owner_id"`
+	Origin         int16           `json:"origin"`
+	Seq            int32           `json:"seq"`
+	Type           string          `json:"type"`
+	Role           *string         `json:"role"`
+	CallID         *string         `json:"call_id"`
+	Payload        json.RawMessage `json:"payload"`
+	CreatedAt      time.Time       `json:"created_at"`
 }
 
 func sampleRow() sqlcgen.Item {
@@ -278,6 +301,36 @@ func TestMarshalItemBatchCarriesFieldsUnchanged(t *testing.T) {
 	}
 	if string(b.Payload) != `{"a":1}` {
 		t.Fatalf("marshalItemBatch(Payload) = %s, want passthrough", b.Payload)
+	}
+}
+
+// TestMarshalItemBatchPreservesPayloadBytesVerbatim is the regression case
+// for the bug marshalItemBatch's own doc comment names: an earlier version
+// built the whole batch through one json.Marshal([]batchItem) call, which
+// compacted every item's Payload on the way out, silently stripping the
+// insignificant whitespace an unmodelled item is stored to replay
+// unchanged. json.Unmarshal into a json.RawMessage field does not
+// re-compact (decoding a RawMessage is a verbatim sub-slice, unlike
+// encoding one), so comparing the decoded Payload against the original
+// bytes catches recompaction on the way into the batch even without a
+// database in the loop.
+func TestMarshalItemBatchPreservesPayloadBytesVerbatim(t *testing.T) {
+	payload := json.RawMessage("{\"score\":  1.50,\n  \"type\": \"x\",\t\"dup\":1,\"dup\":2,\"big\":9007199254740993}")
+	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: "message", Payload: payload}}
+
+	raw, err := marshalItemBatch(items)
+	if err != nil {
+		t.Fatalf("marshalItemBatch() = %v, want nil", err)
+	}
+	var got []batchItem
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("json.Unmarshal = %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("marshalItemBatch produced %d entries, want 1", len(got))
+	}
+	if !bytes.Equal(got[0].Payload, payload) {
+		t.Fatalf("marshalItemBatch(Payload) = %s, want byte-identical %s", got[0].Payload, payload)
 	}
 }
 

@@ -192,7 +192,7 @@ insert into items (
     created_at
 )
 select id, response_id, conversation_id, owner_id, origin, seq, type, role, call_id, payload, created_at
-from jsonb_to_recordset($1::jsonb) as t (
+from json_to_recordset($1::json) as t (
     id text,
     response_id text,
     conversation_id text,
@@ -202,7 +202,7 @@ from jsonb_to_recordset($1::jsonb) as t (
     type text,
     role text,
     call_id text,
-    payload jsonb,
+    payload json,
     created_at timestamptz
 )
 on conflict (id, created_at) do nothing
@@ -216,6 +216,12 @@ returning id, response_id, conversation_id, owner_id, origin, seq, type, role, c
 // multi-row insert costs nothing next to COPY and buys the conflict clause,
 // which the COPY protocol cannot express. RETURNING reports exactly the rows
 // that were actually written, so the caller can count metrics only for those.
+// json_to_recordset, not jsonb_to_recordset: casting @batch to jsonb would
+// parse and normalise the whole tree up front, corrupting each row's payload
+// before it ever reaches the payload column below (see that column's own
+// comment in the schema). json_to_recordset keeps the batch as text end to
+// end, so the substring it hands back for payload is exactly what the caller
+// put there.
 func (q *Queries) InsertItems(ctx context.Context, batch json.RawMessage) ([]Item, error) {
 	rows, err := q.db.Query(ctx, insertItems, batch)
 	if err != nil {

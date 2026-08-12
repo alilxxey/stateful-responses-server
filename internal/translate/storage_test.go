@@ -231,6 +231,37 @@ func TestToStoredDefaultsEmptyTypeToUnknownLabel(t *testing.T) {
 	}
 }
 
+// TestToStoredEmptyRoleOrCallIDLeavesColumnNil pins that a present-but-empty
+// role or call id does not become a non-nil pointer to "". items_call_id_idx
+// is a partial index on "call_id is not null", so a non-nil empty string
+// would still occupy a slot in it for a value no real GetItemByCallID
+// lookup can ever match; Role has no index today but is held to the same
+// rule so its nilness keeps meaning the same thing CallID's does.
+func TestToStoredEmptyRoleOrCallIDLeavesColumnNil(t *testing.T) {
+	tests := []struct {
+		name string
+		item Item
+	}{
+		{"message with empty role", Item{Message: &MessageItem{ID: "msg_1", Role: ""}}},
+		{"function_call with empty call_id", Item{FunctionCall: &FunctionCallItem{ID: "fc_1", CallID: ""}}},
+		{"function_call_output with empty call_id", Item{FunctionCallOutput: &FunctionCallOutputItem{ID: "fco_1", CallID: ""}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stored, err := ToStored(tc.item)
+			if err != nil {
+				t.Fatalf("ToStored: unexpected error: %v", err)
+			}
+			if stored.Role != nil {
+				t.Errorf("stored.Role = %v, want nil for an empty role", ptrDebug(stored.Role))
+			}
+			if stored.CallID != nil {
+				t.Errorf("stored.CallID = %v, want nil for an empty call id", ptrDebug(stored.CallID))
+			}
+		})
+	}
+}
+
 // TestToStoredErrorsWhenNoVariantAndNoUnknown pins that ToStored propagates
 // Item.MarshalJSON's error for a zero-value Item rather than writing a row
 // with an empty or null Payload a reader would then have to special-case.
@@ -265,16 +296,26 @@ func TestFromStoredNeverErrorsOnUnparseablePayload(t *testing.T) {
 
 // TestFromStoredFallbackWithNonJSONBytesCannotBeReMarshalled pins a limit of
 // the "never fails a read" guarantee: it covers the READ, not everything
-// downstream of it. encoding/json validates and compacts whatever bytes a
-// MarshalJSON implementation returns (see Item.MarshalJSON's Unknown case
-// in types_items.go, which is out of this file's scope to change), so an
-// Item whose Unknown holds bytes that are not JSON at all can be read back
-// by FromStored without error, yet still fails a later json.Marshal of that
+// downstream of it (see FromStored's own doc comment, which states this
+// same limit for anyone reading the exported API rather than this file).
+// encoding/json validates and compacts whatever bytes a MarshalJSON
+// implementation returns (see Item.MarshalJSON's Unknown case in
+// types_items.go, which is out of this file's scope to change), so an Item
+// whose Unknown holds bytes that are not JSON at all can be read back by
+// FromStored without error, yet still fails a later json.Marshal of that
 // same Item. This is a property of encoding/json's contract, not a bug this
 // file introduces, and it is why the storage column FromStored reads is
-// expected to already be validated JSON (a jsonb-typed column, or
-// equivalent) in every real deployment; genuinely non-JSON bytes reaching
-// this path means the column itself was written outside that guarantee.
+// expected to already be validated JSON in every real deployment: the
+// items.payload column is declared json (migrations/00001_core_schema.sql),
+// and Postgres's json type, like jsonb before it, refuses to store a value
+// that does not parse as JSON. This package cannot verify that against a
+// real column itself (see the package doc comment: no IO), so it is pinned
+// by TestItemsPayloadColumnRejectsNonJSONBytes in
+// internal/store/postgres_items_payload_integration_test.go instead, per
+// the CROSS-FILE JUSTIFICATIONS rule in accumulator.go. Genuinely non-JSON
+// bytes reaching FromStored means that guarantee was bypassed somehow, for
+// instance a row from a version of this service whose payload column was a
+// different, unvalidated type.
 func TestFromStoredFallbackWithNonJSONBytesCannotBeReMarshalled(t *testing.T) {
 	item, err := FromStored("message", json.RawMessage("not json"))
 	if err != nil {
