@@ -41,6 +41,19 @@ type ChatMessage struct {
 	Name             string          `json:"name,omitempty"`
 	ToolCalls        []ChatToolCall  `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
+
+	// Reasoning is the alternate spelling of the same thinking field,
+	// mirroring ChatDelta.Reasoning: two upstream dialects spell it
+	// differently, and a synchronous completion needs to model both exactly
+	// like a streamed one already does (see ChatDelta's own doc comment).
+	// Appended last, not inserted next to ReasoningContent, so it cannot
+	// move any EXISTING field's position in the JSON this struct renders
+	// for the stored prefix (see the struct's own byte-order warning
+	// above): nothing in this package ever sets this field when RENDERING
+	// an outbound message, only when READING one back from a synchronous
+	// completion, so omitempty keeps every already-stored prefix byte for
+	// byte unchanged.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 // ChatDelta is one streamed fragment of an assistant message.

@@ -86,26 +86,86 @@ type CompletionResult struct {
 // is that same already-argued default, not a new gap this file introduces,
 // and TestSyncPathCollapsesTextBeforeAMarkerWhereStreamingWouldNot pins it
 // against genuine streaming of the identical text rather than leaving it as
-// an unverified claim. It only matters for ModeInlineThink(Preseeded)
-// content that happens to carry prose before its first marker:
-// reasoning_content FIELD mode — this deployment's actual mode — never
-// merges anything, because content and the reasoning field are two
-// independent strings with no shared scan to collapse in the first place.
+// an unverified claim.
+//
+// This is NOT confined to an explicitly configured inline-think mode, and
+// an earlier version of this paragraph claimed otherwise on an unpinned
+// premise about which mode one particular deployment happens to run —
+// exactly the CROSS-FILE JUSTIFICATIONS mistake the accumulator's own doc
+// comment warns against, corrected here rather than repeated.
+// ModeContentField is the only branch of reasoning.Splitter.Split that
+// never scans content for a marker at all (see reasoning/split.go); every
+// other mode — ModeInlineThink(Preseeded), and ModeAuto despite trusting a
+// dedicated field for which signal resolves Mode() — still scans content on
+// every call regardless of whether the field is also populated
+// (`out, reasoning := s.scan(content); return Delta{Content: out,
+// Reasoning: field + reasoning}`). So this divergence is live under the
+// AUTO default too, whenever a backend's content happens to carry a raw
+// marker, not only under an operator's explicit choice of an inline-think
+// mode. TestReasoningAutoModeStillScansContentForMarkersEvenWithFieldPresent
+// pins that directly against the reasoning package, which is the only kind
+// of claim this file may rest a limitation on (see accumulator.go's own
+// CROSS-FILE JUSTIFICATIONS section): a fact about a leaf package this
+// package already depends on, not a fact about which mode any particular
+// deployment's configuration happens to select today.
+//
+// # Malformed input
+//
+// A nil chunk, an empty Choices slice or a nil Message is not a normal,
+// completed turn with nothing to say — it is upstream failing to return a
+// usable synchronous reply at all (a chunk.Choices == nil is the documented
+// shape a genuinely aborted generation upstream returns, alongside a
+// populated Usage the caller is still billed for; see the Usage note
+// below). Reporting StatusCompleted for it, as an earlier version of this
+// function did by routing it through StatusFromFinishReason(""), silently
+// told a client "your model answered with nothing" instead of "upstream
+// did not answer" — the two have very different correct client behaviour
+// (accept an empty answer versus retry) and must not share one status.
+// StatusFailed is used instead, decided here rather than deferred to
+// StatusFromFinishReason: that function's whole contract (see Task 18) is
+// a table keyed on a real finish reason string, and a malformed reply never
+// produced one to key on in the first place.
+//
+// # Refusal
+//
+// A synchronous message whose whole answer is a moderation refusal (real
+// chat.completions upstreams carry this in its own "refusal" field,
+// separate from "content") currently produces ZERO output items and
+// whatever status the turn's finish reason maps to — the refusal text
+// itself is lost, not merely unlabelled. This is a genuine, known gap, not
+// a silent one: ChatMessage has no field to decode "refusal" into
+// (TestChatMessageHasNoRefusalField pins the absence, mirroring
+// TestChatDeltaHasNoRefusalField in accumulator_test.go), which is a THIRD
+// instance of the same premise the accumulator's own REFUSAL section
+// already pins twice for ChatDelta and for the event payloads — stated and
+// pinned here rather than left as an implicit, unexamined assumption this
+// file would otherwise be quietly resting on. Fixing it properly needs a
+// field on ChatMessage AND ChatDelta (so streaming and synchronous stay in
+// step, per this file's own central requirement) AND a way for the
+// Accumulator to open a message item for refusal text alone, since
+// closeMessage today only ever appends a refusal part to a message that
+// textDelta already opened for real content — three changes spanning
+// accumulator.go's own state machine, not something a "carry the field
+// through" fix at this layer alone can safely make.
+// TestTranslateCompletionRefusalOnlyMessageProducesNoItemsDeclaredLimitation
+// pins the current, limited behaviour so it cannot silently get worse
+// (or silently get treated as fixed) before that work happens.
 func TranslateCompletion(chunk *ChatChunk, opts AccumulatorOptions) (CompletionResult, error) {
 	result := CompletionResult{Usage: UsageFromChat(nil)}
 
-	if chunk == nil || len(chunk.Choices) == 0 || chunk.Choices[0].Message == nil {
-		// Nothing to translate: the same "no error, no output" shape Ingest
-		// gives a chunk with no choices (see the accumulator doc comment's
-		// EMPTY DELTAS section). A malformed synchronous reply is an
-		// upstream problem the caller's own HTTP layer is positioned to
-		// report; this pure layer has no error vocabulary of its own to
-		// invent one with.
-		result.Status, result.Incomplete = StatusFromFinishReason("")
-		return result, nil
-	}
-	if chunk.Usage != nil {
+	// Usage is captured before the malformed-input guard below, not after:
+	// an aborted generation (see that section) is exactly the shape that
+	// has no choices AND a real, non-zero usage object the caller is still
+	// billed for. Capturing it only on the well-formed path silently
+	// zeroed a real token count on precisely the turn an accounting system
+	// most needs to see it.
+	if chunk != nil && chunk.Usage != nil {
 		result.Usage = UsageFromChat(chunk.Usage)
+	}
+
+	if chunk == nil || len(chunk.Choices) == 0 || chunk.Choices[0].Message == nil {
+		result.Status = StatusFailed
+		return result, nil
 	}
 
 	choice := chunk.Choices[0]
@@ -116,10 +176,39 @@ func TranslateCompletion(chunk *ChatChunk, opts AccumulatorOptions) (CompletionR
 		reasoningContent := msg.ReasoningContent
 		delta.ReasoningContent = &reasoningContent
 	}
+	// msg.Reasoning is the alternate dialect spelling (see ChatMessage's own
+	// doc comment on that field). BOTH are carried into the synthetic delta,
+	// exactly mirroring what a real streaming delta can carry, rather than
+	// this function pre-selecting one of the two the way an earlier version
+	// did by reading only ReasoningContent: pre-selecting here would make
+	// the accumulator's own by-value field-selection rule (see its EMPTY
+	// DELTAS section) something this file can never actually exercise for
+	// the alternate spelling, silently dropping any completion whose
+	// upstream happens to use it — the exact invisible-thinking failure
+	// class this project has already been bitten by more than once.
+	if msg.Reasoning != "" {
+		reasoning := msg.Reasoning
+		delta.Reasoning = &reasoning
+	}
 	for i, tc := range msg.ToolCalls {
 		idx := i
 		delta.ToolCalls = append(delta.ToolCalls, ChatToolCall{
-			Index: &idx, ID: tc.ID, Type: tc.Type, Function: tc.Function,
+			// Type is carried on the wire struct but not forwarded here as
+			// tc.Type: nothing downstream (functionCallItem, called from
+			// openCall) ever reads a tool call's Type at all, streamed or
+			// synchronous — every tool call this service opens becomes a
+			// function_call item regardless of what the wire said, the same
+			// declared stance render.go's own chatToolCallTypeFunction
+			// comment already takes for the replay direction. Passing
+			// tc.Type through here would look like it mattered without
+			// ever being read, which is worse than not passing it: a non-
+			// function tool call already cannot be represented as any Item
+			// variant this package models (see types_items.go), so nothing
+			// downstream of this function can tell the difference either
+			// way, and the literal makes that fact visible at the call site
+			// instead of implying a distinction the rest of this package
+			// does not honour.
+			Index: &idx, ID: tc.ID, Type: chatToolCallTypeFunction, Function: tc.Function,
 		})
 	}
 
@@ -154,9 +243,21 @@ func TranslateCompletion(chunk *ChatChunk, opts AccumulatorOptions) (CompletionR
 // rather than an error: a malformed content field on a completion this
 // service is about to translate and serve straight back is not reason
 // enough to fail every other field this function can still recover.
+//
+// The JSON literal null is checked explicitly, not left to fall through the
+// unrecognised-shape default by accident of 'n' matching neither '"' nor
+// '[': "content": null decoded into a json.RawMessage field is the literal
+// 4 bytes "null", not a nil or empty slice (encoding/json calls
+// RawMessage.UnmarshalJSON with that literal even for a JSON null), and it
+// is the ACTUAL wire shape a real tool-call-only completion sends — a
+// message whose whole answer is a tool call carries no visible text at all,
+// so upstreams commonly send content: null there rather than omitting the
+// key. Handled here as its own case so a future edit to the unrecognised-
+// shape default cannot reintroduce a phantom empty message on every such
+// turn without visibly touching this line.
 func completionText(content json.RawMessage) string {
 	trimmed := bytes.TrimSpace(content)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return ""
 	}
 	switch trimmed[0] {
