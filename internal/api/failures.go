@@ -1,0 +1,162 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+)
+
+// apiError is a failure a handler has already classified but not yet
+// rendered. Handlers return *apiError through several layers of function
+// calls (decodeCreate, ownerFor, history resolution, ...) so a single write
+// call at the top decides how the response actually looks, rather than
+// every intermediate layer needing its own http.ResponseWriter and its own
+// opinion about status codes.
+type apiError struct {
+	status  int
+	message string
+	errType string
+	code    string
+	// param names the offending field for a validation error. Left empty
+	// for a failure with no single field to blame, which write renders as
+	// a null param rather than an empty string one: see write's own
+	// comment for why that distinction matters to a client.
+	param string
+}
+
+// write renders e onto w as the OpenAI-shaped error envelope errors.go
+// defines. A non-empty param routes through WriteParamError; every apiError
+// built with an empty one (a body too large, an opaque store or upstream
+// failure) instead goes through WriteError, so the wire result is a null
+// param rather than an empty string one. ErrorBody's own field is
+// dereferenced unconditionally by real clients, so the two must stay
+// distinguishable: null means "no field to name", not "the field is named
+// the empty string".
+func (e *apiError) write(w http.ResponseWriter) {
+	if e.param != "" {
+		WriteParamError(w, e.status, e.message, e.errType, e.code, e.param)
+		return
+	}
+	WriteError(w, e.status, e.message, e.errType, e.code)
+}
+
+// errNotFound is the one 404 shape this API ever returns, for a resource
+// that is missing or belongs to somebody else: see internal/store's own
+// tenancy doc comment for why those two cases must answer identically.
+func errNotFound() *apiError {
+	return &apiError{
+		status:  http.StatusNotFound,
+		message: "Unknown request URL or object.",
+		errType: ErrorTypeNotFound,
+		code:    CodeNotFound,
+	}
+}
+
+// errBadRequest builds a 400 naming param, or naming nothing when param is
+// empty: see write's own comment for what that empty string becomes on the
+// wire.
+func errBadRequest(message, param string) *apiError {
+	return &apiError{
+		status:  http.StatusBadRequest,
+		message: message,
+		errType: ErrorTypeInvalidRequest,
+		code:    CodeInvalidRequest,
+		param:   param,
+	}
+}
+
+// errUnauthorized builds the 401 an unresolved credential produces.
+func errUnauthorized(message string) *apiError {
+	return &apiError{
+		status:  http.StatusUnauthorized,
+		message: message,
+		errType: ErrorTypeAuthentication,
+		code:    CodeInvalidAPIKey,
+	}
+}
+
+// errInternal is the one 500 shape this API returns. Its message stays as
+// opaque as writeInternal's own, on purpose: the two must read identically
+// to a client, since neither may reveal which internal call actually
+// failed.
+func errInternal() *apiError {
+	return &apiError{
+		status:  http.StatusInternalServerError,
+		message: "The server had an error while processing your request.",
+		errType: ErrorTypeServer,
+		code:    CodeServerError,
+	}
+}
+
+// errorFromStore renders a store failure for a client. store.ErrNotFound is
+// the only case with a more specific answer than 500, because it is the
+// only one internal/store's own contract distinguishes: everything else
+// covers a failure the caller can do nothing about by retrying differently,
+// which is exactly what 500 already means.
+func errorFromStore(err error) *apiError {
+	if errors.Is(err, store.ErrNotFound) {
+		return errNotFound()
+	}
+	return errInternal()
+}
+
+// errorFromUpstream renders a failed upstream call. Code and Type already
+// live on the closed enum classification performs (see upstream.Error's own
+// doc comment), so this only relays them onto the same wire vocabulary;
+// nothing here invents a code of its own. StatusCode 0 marks a call that
+// never produced an HTTP response at all (upstream.ClassifyTransport, for a
+// dial failure, a canceled or expired context, or a stream that broke
+// mid-read), which this layer answers with 502: the server did reach out on
+// the caller's behalf and got nothing usable back, and that is a gateway
+// failure, not the caller's request being malformed. An err that is not an
+// *upstream.Error at all — nothing in this tree produces one, but a caller
+// of this function should never be able to turn an unrelated error into a
+// panic — falls back to the same opaque 500 errInternal reports for any
+// other unclassified failure.
+func errorFromUpstream(err error) *apiError {
+	var uerr *upstream.Error
+	if !errors.As(err, &uerr) {
+		return errInternal()
+	}
+	status := uerr.StatusCode
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	return &apiError{status: status, message: uerr.Message, errType: uerr.Type, code: uerr.Code}
+}
+
+// listEnvelope is the Responses API's paginated list wrapper. Every field
+// carries no omitempty: a client reads first_id, last_id and has_more
+// straight off the object on an empty page exactly as it does on a full
+// one, so the shape must not change between the two.
+type listEnvelope struct {
+	Data    []translate.Item `json:"data"`
+	FirstID *string          `json:"first_id"`
+	LastID  *string          `json:"last_id"`
+	HasMore bool             `json:"has_more"`
+	Object  string           `json:"object"`
+}
+
+// newListEnvelope wraps items into the shape every list endpoint in this
+// API returns. A nil items becomes an empty array rather than null, mirroring
+// translate.Response's own MarshalJSON discipline for the same reason: a
+// client iterates data directly, with no nil check. first_id and last_id
+// stay null on an empty page rather than being omitted, since a client that
+// dereferences them unconditionally needs the key present either way.
+func newListEnvelope(items []translate.Item, hasMore bool) any {
+	data := items
+	if data == nil {
+		data = []translate.Item{}
+	}
+	env := listEnvelope{Data: data, HasMore: hasMore, Object: "list"}
+	if len(items) > 0 {
+		first := items[0].ID()
+		last := items[len(items)-1].ID()
+		env.FirstID = &first
+		env.LastID = &last
+	}
+	return env
+}

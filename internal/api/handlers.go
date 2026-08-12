@@ -5,10 +5,11 @@ import "net/http"
 // Handlers answer 501 until their milestone lands. The routes exist from the
 // first commit so that a client probing the surface gets a shaped error instead
 // of a bare 404 it cannot distinguish from a wrong base url.
-
-func (s *Server) createResponse(w http.ResponseWriter, _ *http.Request) {
-	writeNotImplemented(w, "POST /v1/responses")
-}
+//
+// createResponse is not among them: it validates its own request before
+// answering anything, so it lives in create.go next to the decoding logic
+// it depends on, rather than here with the handlers that only ever answer
+// 501 unconditionally.
 
 func (s *Server) getResponse(w http.ResponseWriter, _ *http.Request) {
 	writeNotImplemented(w, "GET /v1/responses/{response_id}")

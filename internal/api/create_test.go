@@ -1,0 +1,634 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/auth"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+)
+
+// decodeCreateRequest builds a POST /v1/responses request carrying body,
+// with a requestState attached exactly the way accessLog attaches one in
+// production (see context.go), so a test can read back what markStore,
+// markStreaming and markOwner actually recorded through st itself, not
+// through a second implementation of the same bookkeeping.
+func decodeCreateRequest(body string) (*http.Request, *requestState) {
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)).WithContext(ctx)
+	return req, st
+}
+
+// assertErrorEnvelope asserts every field of an OpenAI-shaped error body,
+// never merely that an error field is present: a wrong status, type, code,
+// message or param must each independently fail this call.
+func assertErrorEnvelope(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantType, wantCode, wantMessage, wantParam string) {
+	t.Helper()
+	if rec.Code != wantStatus {
+		t.Fatalf("status = %d, want %d (body=%s)", rec.Code, wantStatus, rec.Body.String())
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error body: %v (body=%s)", err, rec.Body.String())
+	}
+	if env.Error.Type != wantType {
+		t.Fatalf("error.type = %q, want %q", env.Error.Type, wantType)
+	}
+	if env.Error.Message != wantMessage {
+		t.Fatalf("error.message = %q, want %q", env.Error.Message, wantMessage)
+	}
+	if wantCode == "" {
+		if env.Error.Code != nil {
+			t.Fatalf("error.code = %q, want null", *env.Error.Code)
+		}
+	} else {
+		if env.Error.Code == nil || *env.Error.Code != wantCode {
+			t.Fatalf("error.code = %v, want %q", env.Error.Code, wantCode)
+		}
+	}
+	if wantParam == "" {
+		if env.Error.Param != nil {
+			t.Fatalf("error.param = %q, want null", *env.Error.Param)
+		}
+	} else {
+		if env.Error.Param == nil || *env.Error.Param != wantParam {
+			t.Fatalf("error.param = %v, want %q", env.Error.Param, wantParam)
+		}
+	}
+}
+
+func writeAPIError(t *testing.T, apiErr *apiError) *httptest.ResponseRecorder {
+	t.Helper()
+	if apiErr == nil {
+		t.Fatal("apiErr = nil, want a failure to render")
+	}
+	rec := httptest.NewRecorder()
+	apiErr.write(rec)
+	return rec
+}
+
+// --- decodeCreate ---
+
+func TestDecodeCreateRejectsOversizedBody(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 32})
+	body := `{"model":"` + strings.Repeat("x", 64) + `"}`
+	req, _ := decodeCreateRequest(body)
+
+	got, apiErr := s.decodeCreate(req)
+	if got != nil {
+		t.Fatalf("decodeCreate(...) createRequest = %+v, want nil on failure", got)
+	}
+	rec := writeAPIError(t, apiErr)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+		"Request body is too large.", "")
+}
+
+func TestDecodeCreateRejectsMissingModel(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, _ := decodeCreateRequest(`{"input":"hello"}`)
+
+	_, apiErr := s.decodeCreate(req)
+	rec := writeAPIError(t, apiErr)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+		"Missing required parameter: 'model'.", "model")
+}
+
+func TestDecodeCreateRejectsPreviousResponseIDWithConversation(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, _ := decodeCreateRequest(`{"model":"m","previous_response_id":"resp_1","conversation":"conv_1"}`)
+
+	_, apiErr := s.decodeCreate(req)
+	rec := writeAPIError(t, apiErr)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+		"'previous_response_id' and 'conversation' are mutually exclusive.", "conversation")
+}
+
+func TestDecodeCreateRejectsConversationAlone(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, _ := decodeCreateRequest(`{"model":"m","conversation":"conv_1"}`)
+
+	_, apiErr := s.decodeCreate(req)
+	rec := writeAPIError(t, apiErr)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+		"'conversation' is not implemented by this build.", "conversation")
+}
+
+// TestDecodeCreateTreatsNullConversationAsAbsent pins jsonFieldPresent's own
+// reason for existing: a client that sends an explicit "conversation":null
+// is making the same claim as one that omits the field, and must not be
+// rejected as if it had asked for the unimplemented feature.
+func TestDecodeCreateTreatsNullConversationAsAbsent(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, _ := decodeCreateRequest(`{"model":"m","conversation":null}`)
+
+	got, apiErr := s.decodeCreate(req)
+	if apiErr != nil {
+		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil: an explicit null conversation must be treated as absent", apiErr)
+	}
+	if got.Req.Model != "m" {
+		t.Fatalf("Req.Model = %q, want %q", got.Req.Model, "m")
+	}
+}
+
+func TestDecodeCreateRejectsBackground(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, _ := decodeCreateRequest(`{"model":"m","background":true}`)
+
+	_, apiErr := s.decodeCreate(req)
+	rec := writeAPIError(t, apiErr)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+		"'background' is not implemented by this build.", "background")
+}
+
+// TestDecodeCreateAcceptsValidBodyAndMarksStoreStreamingAndItems is the
+// well-formed case every rejection test above is measured against: it must
+// decode without error, parse every input item, and mark store/streaming
+// with the exact values the caller sent - not merely non-zero ones.
+func TestDecodeCreateAcceptsValidBodyAndMarksStoreStreamingAndItems(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	body := `{"model":"gpt-mini","store":false,"stream":true,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}`
+	req, st := decodeCreateRequest(body)
+
+	got, apiErr := s.decodeCreate(req)
+	if apiErr != nil {
+		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil", apiErr)
+	}
+	if got.Req.Model != "gpt-mini" {
+		t.Fatalf("Req.Model = %q, want %q", got.Req.Model, "gpt-mini")
+	}
+	if got.Store != false {
+		t.Fatalf("createRequest.Store = %v, want false", got.Store)
+	}
+	if got.Stream != true {
+		t.Fatalf("createRequest.Stream = %v, want true", got.Stream)
+	}
+	if len(got.InputItems) != 2 {
+		t.Fatalf("len(InputItems) = %d, want 2", len(got.InputItems))
+	}
+	if got.InputItems[0].Message == nil || got.InputItems[0].Message.Role != translate.ChatRoleUser {
+		t.Fatalf("InputItems[0] = %+v, want a user message", got.InputItems[0])
+	}
+	if got.InputItems[1].Message == nil || got.InputItems[1].Message.Role != translate.ChatRoleAssistant {
+		t.Fatalf("InputItems[1] = %+v, want an assistant message", got.InputItems[1])
+	}
+
+	store, storeOK := st.storeSnapshot()
+	if !storeOK || store != false {
+		t.Fatalf("storeSnapshot() = (%v, %v), want (false, true): markStore must record the caller's explicit store:false", store, storeOK)
+	}
+	streaming, streamingOK := st.streamingSnapshot()
+	if !streamingOK || streaming != true {
+		t.Fatalf("streamingSnapshot() = (%v, %v), want (true, true): markStreaming must record the caller's explicit stream:true", streaming, streamingOK)
+	}
+}
+
+// TestDecodeCreateDefaultsStoreToTrue pins Stateful()'s documented default
+// (store omitted means stateful) all the way through markStore, against an
+// independent literal rather than by re-reading translate.ResponseRequest's
+// own doc comment.
+func TestDecodeCreateDefaultsStoreToTrue(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, st := decodeCreateRequest(`{"model":"m"}`)
+
+	got, apiErr := s.decodeCreate(req)
+	if apiErr != nil {
+		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil", apiErr)
+	}
+	if got.Store != true {
+		t.Fatalf("createRequest.Store = %v, want true (store omitted defaults to stateful)", got.Store)
+	}
+	store, ok := st.storeSnapshot()
+	if !ok || store != true {
+		t.Fatalf("storeSnapshot() = (%v, %v), want (true, true)", store, ok)
+	}
+}
+
+// TestDecodeCreateStoreStreamingStayUnsetOnUnparsableBody proves the other
+// half of the "mark as soon as known" rule: a body that never successfully
+// decodes at all must leave store and streaming unset, not guessed false,
+// because nothing about them was ever actually learned.
+func TestDecodeCreateStoreStreamingStayUnsetOnUnparsableBody(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, st := decodeCreateRequest(`not json at all`)
+
+	_, apiErr := s.decodeCreate(req)
+	if apiErr == nil {
+		t.Fatal("decodeCreate(...) apiErr = nil, want a 400 for a non-JSON body")
+	}
+	if _, ok := st.storeSnapshot(); ok {
+		t.Fatal("storeSnapshot() ok = true, want false: a body that never parsed must never have decided store")
+	}
+	if _, ok := st.streamingSnapshot(); ok {
+		t.Fatal("streamingSnapshot() ok = true, want false: a body that never parsed must never have decided streaming")
+	}
+}
+
+// TestDecodeCreateWiresUnknownItemTypeMetric proves this layer actually owns
+// the drift callback translate.ParseOptions exposes: an input item of a type
+// translate does not model must be counted through obs.UnknownItemTypeTotal,
+// not silently dropped. It reads the metric by delta, since the registry is
+// process-global and shared with every other test in this package.
+func TestDecodeCreateWiresUnknownItemTypeMetric(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	const futureType = "future_tool_result_v9"
+	body := fmt.Sprintf(`{"model":"m","input":[{"type":%q,"payload":"opaque"}]}`, futureType)
+	req, _ := decodeCreateRequest(body)
+
+	labels := map[string]string{"type": futureType}
+	before := obstest.CounterValue(t, "unknown_item_type_total", labels)
+
+	got, apiErr := s.decodeCreate(req)
+	if apiErr != nil {
+		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil: an unmodelled item type must degrade, not fail the request", apiErr)
+	}
+	if len(got.InputItems) != 1 || got.InputItems[0].Type != futureType {
+		t.Fatalf("InputItems = %+v, want one item of type %q", got.InputItems, futureType)
+	}
+
+	after := obstest.CounterValue(t, "unknown_item_type_total", labels)
+	if after != before+1 {
+		t.Fatalf("unknown_item_type_total{type=%s} = %v, want %v: decodeCreate must wire translate.ParseOptions.OnUnknownType",
+			futureType, after, before+1)
+	}
+}
+
+// TestDecodeCreateAcceptsDuplicateKeysLastWins pins the hostile-input case
+// of a body repeating one top-level key: Go's own decoder resolves it by
+// last-value-wins for both StripInput's token walk and json.Unmarshal, and
+// this is the one place that resolution is actually observable end to end.
+func TestDecodeCreateAcceptsDuplicateKeysLastWins(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, _ := decodeCreateRequest(`{"model":"first","model":"second"}`)
+
+	got, apiErr := s.decodeCreate(req)
+	if apiErr != nil {
+		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil", apiErr)
+	}
+	if got.Req.Model != "second" {
+		t.Fatalf("Req.Model = %q, want %q (last duplicate key wins)", got.Req.Model, "second")
+	}
+}
+
+// TestDecodeCreateHostileBodies exercises the shapes decodeCreate must
+// reject with a 400 rather than panicking or hanging: not JSON at all, a
+// document truncated mid-object, a well-formed JSON value whose top level
+// is not an object, and a field present but of the wrong JSON type.
+func TestDecodeCreateHostileBodies(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		message string
+	}{
+		{"not json at all", `this is not json {{{`, "Request body must be a JSON object."},
+		{"truncated mid object", `{"model": "gpt-m`, "Request body must be a JSON object."},
+		{"top level array", `[1,2,3]`, "Request body must be a JSON object."},
+		{"top level string", `"just a string"`, "Request body must be a JSON object."},
+		{"top level number", `42`, "Request body must be a JSON object."},
+		{"model wrong type", `{"model": 123}`, "Request body could not be parsed."},
+		{"store wrong type", `{"model": "m", "store": "yes"}`, "Request body could not be parsed."},
+	}
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req, _ := decodeCreateRequest(c.body)
+			_, apiErr := s.decodeCreate(req)
+			rec := writeAPIError(t, apiErr)
+			assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest, c.message, "")
+		})
+	}
+}
+
+// TestDecodeCreateStripsInputFromRaw proves Raw is what StripInput promises:
+// every field byte-for-byte except input, which is dropped, not the whole
+// body handed through untouched.
+func TestDecodeCreateStripsInputFromRaw(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	req, _ := decodeCreateRequest(`{"model":"m","input":[{"role":"user","content":"hi"}],"store":false}`)
+
+	got, apiErr := s.decodeCreate(req)
+	if apiErr != nil {
+		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil", apiErr)
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(got.Raw, &fields); err != nil {
+		t.Fatalf("Raw is not valid JSON: %v (raw=%s)", err, got.Raw)
+	}
+	if _, present := fields["input"]; present {
+		t.Fatalf("Raw = %s, want no \"input\" key", got.Raw)
+	}
+	if string(fields["model"]) != `"m"` {
+		t.Fatalf("Raw[\"model\"] = %s, want %q", fields["model"], `"m"`)
+	}
+	if string(fields["store"]) != "false" {
+		t.Fatalf("Raw[\"store\"] = %s, want %q", fields["store"], "false")
+	}
+}
+
+// --- ownerFor ---
+
+func TestOwnerForRejectsMissingCredential(t *testing.T) {
+	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	s := New(Deps{Auth: authenticator})
+
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+	rec := httptest.NewRecorder()
+
+	ownerID, bearer, ok := s.ownerFor(rec, req)
+	if ok {
+		t.Fatalf("ownerFor(...) ok = true, want false: no Authorization header was sent")
+	}
+	if ownerID != "" || bearer != "" {
+		t.Fatalf("ownerFor(...) = (%q, %q), want (\"\", \"\") on failure", ownerID, bearer)
+	}
+	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey,
+		"Incorrect API key provided.", "")
+
+	if gotOwner, gotBearer := st.ownerSnapshot(); gotOwner != "" || gotBearer != "" {
+		t.Fatalf("ownerSnapshot() = (%q, %q), want (\"\", \"\"): a failed authentication must not mark an owner", gotOwner, gotBearer)
+	}
+}
+
+func TestOwnerForRejectsWrongCredential(t *testing.T) {
+	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	s := New(Deps{Auth: authenticator})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	rec := httptest.NewRecorder()
+
+	_, _, ok := s.ownerFor(rec, req)
+	if ok {
+		t.Fatal("ownerFor(...) ok = true, want false: the presented token is not in the table")
+	}
+	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey,
+		"Incorrect API key provided.", "")
+}
+
+func TestOwnerForAcceptsValidCredentialAndMarksOwner(t *testing.T) {
+	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	s := New(Deps{Auth: authenticator})
+
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer good-token")
+	rec := httptest.NewRecorder()
+
+	ownerID, bearer, ok := s.ownerFor(rec, req)
+	if !ok {
+		t.Fatalf("ownerFor(...) ok = false, want true (body=%s)", rec.Body.String())
+	}
+	if ownerID != "owner-1" {
+		t.Fatalf("ownerID = %q, want %q", ownerID, "owner-1")
+	}
+	if bearer != "good-token" {
+		t.Fatalf("bearer = %q, want %q", bearer, "good-token")
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("body = %q, want empty: ownerFor must not write anything on success", rec.Body.String())
+	}
+
+	gotOwner, gotBearer := st.ownerSnapshot()
+	if gotOwner != "owner-1" || gotBearer != "good-token" {
+		t.Fatalf("ownerSnapshot() = (%q, %q), want (%q, %q)", gotOwner, gotBearer, "owner-1", "good-token")
+	}
+}
+
+// --- createResponse (the wired handler) ---
+
+// TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding exercises
+// the real, router-wired handler rather than decodeCreate or ownerFor in
+// isolation, and pins that authentication runs first: an oversized,
+// malformed body must still answer 401, not a decode failure, when the
+// caller was never authenticated in the first place.
+func TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding(t *testing.T) {
+	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	s := New(Deps{Auth: authenticator, MaxRequestBytes: 1 << 20})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`not even json`))
+	rec := httptest.NewRecorder()
+
+	s.createResponse(rec, req)
+
+	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey,
+		"Incorrect API key provided.", "")
+}
+
+// TestCreateResponseHandlerRejectsInvalidBodyOnceAuthenticated proves the
+// second half of the handler's composition: once ownerFor succeeds,
+// decodeCreate's own failure reaches the client unchanged.
+func TestCreateResponseHandlerRejectsInvalidBodyOnceAuthenticated(t *testing.T) {
+	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	s := New(Deps{Auth: authenticator, MaxRequestBytes: 1 << 20})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer good-token")
+	rec := httptest.NewRecorder()
+
+	s.createResponse(rec, req)
+
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+		"Missing required parameter: 'model'.", "model")
+}
+
+// TestCreateResponseHandlerAnswersNotImplementedOnceValid documents today's
+// deliberately incomplete end state: a request that is both authenticated
+// and shaped correctly still gets 501, because nothing past validation is
+// built yet. This must change the moment a later milestone wires actual
+// generation into this handler.
+func TestCreateResponseHandlerAnswersNotImplementedOnceValid(t *testing.T) {
+	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	s := New(Deps{Auth: authenticator, MaxRequestBytes: 1 << 20})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer good-token")
+	rec := httptest.NewRecorder()
+
+	s.createResponse(rec, req)
+
+	assertErrorEnvelope(t, rec, http.StatusNotImplemented, ErrorTypeServer, CodeServerError,
+		"POST /v1/responses is not implemented by this build", "")
+}
+
+// --- failures.go ---
+
+func TestAPIErrorWriteRendersFullEnvelope(t *testing.T) {
+	rec := writeAPIError(t, errBadRequest("bad thing happened", "model"))
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest, "bad thing happened", "model")
+
+	rec = writeAPIError(t, errBadRequest("bad thing happened", ""))
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest, "bad thing happened", "")
+
+	rec = writeAPIError(t, errNotFound())
+	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
+
+	rec = writeAPIError(t, errInternal())
+	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+
+	rec = writeAPIError(t, errUnauthorized("nope"))
+	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey, "nope", "")
+}
+
+func TestErrorFromStoreMapsNotFoundTo404(t *testing.T) {
+	rec := writeAPIError(t, errorFromStore(store.ErrNotFound))
+	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
+}
+
+// TestErrorFromStoreUnwrapsNotFound proves the mapping goes through
+// errors.Is rather than a direct equality check, so a store method that
+// wraps ErrNotFound with extra context (fmt.Errorf("...: %w", ...)) still
+// classifies as 404.
+func TestErrorFromStoreUnwrapsNotFound(t *testing.T) {
+	wrapped := fmt.Errorf("get response: %w", store.ErrNotFound)
+	rec := writeAPIError(t, errorFromStore(wrapped))
+	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
+}
+
+func TestErrorFromStoreMapsEverythingElseTo500(t *testing.T) {
+	rec := writeAPIError(t, errorFromStore(errors.New("connection reset")))
+	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+}
+
+// TestErrorFromUpstreamRelaysClosedEnum pins that errorFromUpstream reads
+// Code, Type and StatusCode straight off a classified upstream failure
+// rather than re-deriving them, using upstream.Classify - the real
+// production classifier - to build the input rather than a hand-built
+// *upstream.Error.
+func TestErrorFromUpstreamRelaysClosedEnum(t *testing.T) {
+	uerr := upstream.Classify(http.StatusUnauthorized, nil)
+	rec := writeAPIError(t, errorFromUpstream(uerr))
+	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey,
+		"Incorrect API key provided.", "")
+}
+
+func TestErrorFromUpstreamMapsZeroStatusTo502(t *testing.T) {
+	uerr := upstream.ClassifyTransport(errors.New("dial tcp: connection refused"))
+	rec := writeAPIError(t, errorFromUpstream(uerr))
+	assertErrorEnvelope(t, rec, http.StatusBadGateway, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+}
+
+func TestErrorFromUpstreamFallsBackOnUnclassifiedError(t *testing.T) {
+	rec := writeAPIError(t, errorFromUpstream(errors.New("not an upstream.Error at all")))
+	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+}
+
+func TestNewListEnvelopeEmptyPage(t *testing.T) {
+	got, err := json.Marshal(newListEnvelope(nil, false))
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	want := `{"data":[],"first_id":null,"last_id":null,"has_more":false,"object":"list"}`
+	if string(got) != want {
+		t.Fatalf("newListEnvelope(nil, false) = %s, want %s", got, want)
+	}
+}
+
+func TestNewListEnvelopeEmptyPageHasMoreTrue(t *testing.T) {
+	got, err := json.Marshal(newListEnvelope(nil, true))
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	want := `{"data":[],"first_id":null,"last_id":null,"has_more":true,"object":"list"}`
+	if string(got) != want {
+		t.Fatalf("newListEnvelope(nil, true) = %s, want %s", got, want)
+	}
+}
+
+func TestNewListEnvelopeNonEmptyPage(t *testing.T) {
+	a := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		Role: translate.ChatRoleUser, Content: []translate.ContentPart{translate.NewInputText("hi")},
+	}}
+	a.SetID("item_a")
+	b := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		Role: translate.ChatRoleAssistant, Content: []translate.ContentPart{translate.NewOutputText("hello")},
+	}}
+	b.SetID("item_b")
+
+	env := newListEnvelope([]translate.Item{a, b}, true).(listEnvelope)
+	if len(env.Data) != 2 {
+		t.Fatalf("len(Data) = %d, want 2", len(env.Data))
+	}
+	if env.FirstID == nil || *env.FirstID != "item_a" {
+		t.Fatalf("FirstID = %v, want %q", env.FirstID, "item_a")
+	}
+	if env.LastID == nil || *env.LastID != "item_b" {
+		t.Fatalf("LastID = %v, want %q", env.LastID, "item_b")
+	}
+	if !env.HasMore {
+		t.Fatal("HasMore = false, want true")
+	}
+	if env.Object != "list" {
+		t.Fatalf("Object = %q, want %q", env.Object, "list")
+	}
+
+	raw, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if string(fields["first_id"]) != `"item_a"` {
+		t.Fatalf(`first_id = %s, want "item_a"`, fields["first_id"])
+	}
+	if string(fields["last_id"]) != `"item_b"` {
+		t.Fatalf(`last_id = %s, want "item_b"`, fields["last_id"])
+	}
+}
+
+// --- pin the closed enum against independent literals, never the constant it guards ---
+
+func TestDecodeCreateErrorsPinnedAgainstLiteralConstants(t *testing.T) {
+	if obs.PhaseAuth != "auth" {
+		t.Fatalf("obs.PhaseAuth = %q, want %q", obs.PhaseAuth, "auth")
+	}
+	if obs.PhaseValidate != "validate" {
+		t.Fatalf("obs.PhaseValidate = %q, want %q", obs.PhaseValidate, "validate")
+	}
+	if ErrorTypeInvalidRequest != "invalid_request_error" {
+		t.Fatalf("ErrorTypeInvalidRequest = %q, want %q", ErrorTypeInvalidRequest, "invalid_request_error")
+	}
+	if ErrorTypeAuthentication != "authentication_error" {
+		t.Fatalf("ErrorTypeAuthentication = %q, want %q", ErrorTypeAuthentication, "authentication_error")
+	}
+	if CodeInvalidAPIKey != "invalid_api_key" {
+		t.Fatalf("CodeInvalidAPIKey = %q, want %q", CodeInvalidAPIKey, "invalid_api_key")
+	}
+}
