@@ -564,8 +564,10 @@ func TestStreamMissingDoneMarkerYieldsTruncatedNotRetryableAndCountsOnce(t *test
 
 // TestStreamCloseWithoutAnyFrameSkipsTTFT covers the truncation branch
 // where nothing ever arrived at all (immediate close, no frames, no done
-// marker): still classified ErrTruncated as usual, but Close must not
-// report a time-to-first-byte that never happened.
+// marker): still classified ErrTruncated as usual, and OnLatency fires the
+// moment Next itself classifies that failure (see fail's call to finish),
+// not later from Close, while OnTTFT must never fire at all, since no
+// time-to-first-byte ever happened.
 func TestStreamCloseWithoutAnyFrameSkipsTTFT(t *testing.T) {
 	server := sseServer(t, nil, false)
 	defer server.Close()
@@ -590,28 +592,34 @@ func TestStreamCloseWithoutAnyFrameSkipsTTFT(t *testing.T) {
 	if !st.FirstByteAt().IsZero() {
 		t.Fatalf("FirstByteAt() = %v, want the zero Time: nothing ever arrived", st.FirstByteAt())
 	}
+	if ttftCalls != 0 {
+		t.Fatalf("OnTTFT fired %d times once Next classified the failure, want 0: no frame ever arrived", ttftCalls)
+	}
+	if latencyCalls != 1 {
+		t.Fatalf("OnLatency fired %d times once Next classified the failure, want exactly 1", latencyCalls)
+	}
 
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if ttftCalls != 0 {
-		t.Fatalf("OnTTFT fired %d times, want 0: no frame ever arrived", ttftCalls)
+		t.Fatalf("OnTTFT fired %d times after Close, want still 0", ttftCalls)
 	}
 	if latencyCalls != 1 {
-		t.Fatalf("OnLatency fired %d times, want exactly 1", latencyCalls)
+		t.Fatalf("OnLatency fired %d times after Close, want still exactly 1: Close must not re-report what Next already reported", latencyCalls)
 	}
 }
 
 // TestStreamCloseIsIdempotentAndRecordsTTFTAndLatency pins Close's
-// idempotency contract end to end. Both callbacks are checked for an exact
-// call count of 1 across TWO Close calls (not merely "no panic" on the
-// second call), OnLatency's own duration is checked against OnTTFT's
-// rather than only against zero, since a mutation that fed Close's own
-// start time into both callbacks identically would still pass a bare ">=
-// 0" check on each alone, and OnLatency is checked to have fired NEITHER
-// callback yet at the moment Stream itself returns — a successful
-// establishment reports through Close, once the stream's full lifetime is
-// known, never earlier.
+// idempotency contract end to end, now that a successful stream's own
+// latency observation fires the moment Next exhausts it (see finish), not
+// whenever Close eventually runs: both callbacks are already at their
+// final count of 1 by the time the draining loop returns, before Close is
+// ever called, and TWO Close calls afterward (not merely "no panic" on
+// the second) must not add a second observation of either. OnLatency's own
+// duration is checked against OnTTFT's rather than only against zero,
+// since a mutation that fed the same instant into both callbacks
+// identically would still pass a bare ">= 0" check on each alone.
 func TestStreamCloseIsIdempotentAndRecordsTTFTAndLatency(t *testing.T) {
 	server := sseServer(t, []string{"data: only\n\n"}, true)
 	defer server.Close()
@@ -631,12 +639,28 @@ func TestStreamCloseIsIdempotentAndRecordsTTFTAndLatency(t *testing.T) {
 		t.Fatalf("Stream: %v", err)
 	}
 	if latencyCalls != 0 {
-		t.Fatalf("OnLatency fired %d times before Close, want 0: a successful establishment must not report latency until the stream's full lifetime is known", latencyCalls)
+		t.Fatalf("OnLatency fired %d times before the stream was exhausted, want 0", latencyCalls)
 	}
 	for st.Next() {
 	}
 	if st.Err() != nil {
 		t.Fatalf("Err() = %v, want nil", st.Err())
+	}
+
+	if ttftCalls != 1 {
+		t.Fatalf("OnTTFT fired %d times once the stream was exhausted, want exactly 1", ttftCalls)
+	}
+	if gotTTFT < 0 {
+		t.Fatalf("OnTTFT duration = %v, want >= 0", gotTTFT)
+	}
+	if latencyCalls != 1 {
+		t.Fatalf("OnLatency fired %d times once the stream was exhausted, want exactly 1", latencyCalls)
+	}
+	if !gotStreaming {
+		t.Fatal("OnLatency streaming = false, want true: Stream is the streaming call path")
+	}
+	if gotLatency < gotTTFT {
+		t.Fatalf("OnLatency duration %v is shorter than OnTTFT duration %v, want the whole call to be at least as long as its own first byte", gotLatency, gotTTFT)
 	}
 
 	if err := st.Close(); err != nil {
@@ -647,19 +671,99 @@ func TestStreamCloseIsIdempotentAndRecordsTTFTAndLatency(t *testing.T) {
 	}
 
 	if ttftCalls != 1 {
-		t.Fatalf("OnTTFT fired %d times across two Close calls, want exactly 1", ttftCalls)
-	}
-	if gotTTFT < 0 {
-		t.Fatalf("OnTTFT duration = %v, want >= 0", gotTTFT)
+		t.Fatalf("OnTTFT fired %d times after two Close calls, want still exactly 1: Close must not re-report what exhaustion already reported", ttftCalls)
 	}
 	if latencyCalls != 1 {
-		t.Fatalf("OnLatency fired %d times across two Close calls, want exactly 1", latencyCalls)
+		t.Fatalf("OnLatency fired %d times after two Close calls, want still exactly 1: Close must not re-report what exhaustion already reported", latencyCalls)
+	}
+}
+
+// TestStreamLatencyObservedAtExhaustionNotInflatedByIdleBeforeClose is the
+// direct proof for the property that motivates finish existing at all: a
+// long idle between the stream's own exhaustion and whenever the caller
+// gets around to calling Close must not inflate the reported duration,
+// because OnLatency has already fired, with an already-fixed value,
+// before that idle even begins.
+func TestStreamLatencyObservedAtExhaustionNotInflatedByIdleBeforeClose(t *testing.T) {
+	server := sseServer(t, []string{"data: only\n\n"}, true)
+	defer server.Close()
+
+	var latencyCalls int
+	var gotLatency time.Duration
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.OnLatency = func(streaming bool, d time.Duration) { latencyCalls++; gotLatency = d }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for st.Next() {
+	}
+	if st.Err() != nil {
+		t.Fatalf("Err() = %v, want nil", st.Err())
+	}
+	if latencyCalls != 1 {
+		t.Fatalf("OnLatency fired %d times at exhaustion, want exactly 1", latencyCalls)
+	}
+	observedAtExhaustion := gotLatency
+
+	// The idle this test is pinning: nothing happens on the stream at all
+	// between exhaustion and the caller finally calling Close.
+	time.Sleep(150 * time.Millisecond)
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if latencyCalls != 1 {
+		t.Fatalf("OnLatency fired %d times total, want still exactly 1: Close must not add a second, inflated observation after a long idle", latencyCalls)
+	}
+	if gotLatency != observedAtExhaustion {
+		t.Fatalf("OnLatency duration changed from %v (at exhaustion) to %v (after the idle and Close), want unchanged", observedAtExhaustion, gotLatency)
+	}
+	if gotLatency >= 100*time.Millisecond {
+		t.Fatalf("OnLatency duration = %v, want well under the 150ms idle that followed exhaustion: the idle must not be included", gotLatency)
+	}
+}
+
+// TestStreamCloseIsFallbackLatencyObservationWhenNeverExhausted covers
+// finish's other call site: a stream Next has pulled one frame from, but
+// that the caller abandons via Close before it is ever exhausted (the
+// done marker never arrives, no failure is ever classified). OnLatency
+// must still fire, exactly once, from Close itself — proving Close really
+// is the fallback finish's own doc comment describes, not a path that
+// only ever finds the work already done.
+func TestStreamCloseIsFallbackLatencyObservationWhenNeverExhausted(t *testing.T) {
+	server := newStallingSSEServer(t, "data: only frame\n\n")
+	defer server.Close()
+
+	var latencyCalls int
+	var gotStreaming bool
+	c := newTestClient(t, server.URL+"/v1", func(o *Options) {
+		o.MaxRetries = 0
+		o.OnLatency = func(streaming bool, d time.Duration) { latencyCalls++; gotStreaming = streaming }
+	})
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the one frame sent before the stall; Err = %v", st.Err())
+	}
+	if latencyCalls != 0 {
+		t.Fatalf("OnLatency fired %d times before the stream was ever exhausted, want 0: it has not ended yet", latencyCalls)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if latencyCalls != 1 {
+		t.Fatalf("OnLatency fired %d times after Close abandoned an unexhausted stream, want exactly 1: Close must be the fallback observation", latencyCalls)
 	}
 	if !gotStreaming {
-		t.Fatal("OnLatency streaming = false, want true: Stream is the streaming call path")
-	}
-	if gotLatency < gotTTFT {
-		t.Fatalf("OnLatency duration %v is shorter than OnTTFT duration %v, want the whole call to be at least as long as its own first byte", gotLatency, gotTTFT)
+		t.Fatal("OnLatency streaming = false, want true")
 	}
 }
 
@@ -1056,9 +1160,12 @@ func TestStreamCloseUnblocksAConcurrentlyBlockedNextWithoutRacing(t *testing.T) 
 }
 
 // TestStreamConcurrentCloseCallsAreIdempotentAndRaceFree drives ten
-// concurrent Close calls on the same, already-drained Stream: every one
-// must return nil, and both callbacks must still fire exactly once between
-// all ten combined, not once per caller.
+// concurrent Close calls on the same, already-drained (and by now already
+// exhausted, so already reported by finish) Stream: every call must
+// return nil, and both callbacks must still have fired exactly once
+// between all ten combined, not once per caller — whether that one firing
+// already happened during the drain or is triggered by whichever Close
+// call gets there first.
 func TestStreamConcurrentCloseCallsAreIdempotentAndRaceFree(t *testing.T) {
 	server := sseServer(t, []string{"data: only\n\n"}, true)
 	defer server.Close()
@@ -1166,6 +1273,79 @@ func TestStreamCloseClosesResponseBody(t *testing.T) {
 	}
 	if got := closed.Load(); got != 1 {
 		t.Fatalf("response body Close count = %d after Close, want exactly 1", got)
+	}
+}
+
+// panicOnCloseBody's Close panics instead of returning an error, standing
+// in for a body implementation that fails catastrophically rather than
+// gracefully — exactly the shape that exposes whether pullMu's own unlock
+// survives a panic partway through Close's locked section.
+type panicOnCloseBody struct {
+	io.ReadCloser
+}
+
+func (b *panicOnCloseBody) Close() error {
+	panic("simulated panic from Body.Close")
+}
+
+type panicOnCloseTransport struct {
+	rt http.RoundTripper
+}
+
+func (t *panicOnCloseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.rt.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	resp.Body = &panicOnCloseBody{ReadCloser: resp.Body}
+	return resp, nil
+}
+
+// TestStreamClosePanicDoesNotWedgePullMu pins the one nit an explicit,
+// non-deferred pullMu.Unlock would leave open: Close's own resp.Body.Close
+// call panicking must not skip the unlock, or every later Next or Close
+// call on this same Stream would block on that lock forever, with
+// closeOnce already spent and nothing left able to run the cleanup that
+// would otherwise release it. The stream is deliberately left mid-flight
+// (one frame pulled, not drained to the done marker) before the panicking
+// Close, since an already-exhausted stream's own Next would return early
+// on its completed guard without ever touching pullMu at all, proving
+// nothing about the lock itself.
+func TestStreamClosePanicDoesNotWedgePullMu(t *testing.T) {
+	server := newStallingSSEServer(t, "data: only frame\n\n")
+	defer server.Close()
+
+	c := &Client{
+		httpClient: &http.Client{Transport: &panicOnCloseTransport{rt: http.DefaultTransport}},
+		opts:       Options{MaxRetries: 0},
+		endpoint:   server.URL + "/v1/chat/completions",
+	}
+
+	st, err := c.Stream(context.Background(), ChatOptions{Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if !st.Next() {
+		t.Fatalf("Next() = false, want the one frame sent before the stall; Err = %v", st.Err())
+	}
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("Close did not panic, want the simulated Body.Close panic to propagate")
+			}
+		}()
+		st.Close()
+	}()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- st.Next()
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Next never returned after a panic inside Close: pullMu must not stay locked across that panic")
 	}
 }
 

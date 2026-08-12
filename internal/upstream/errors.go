@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,17 +59,24 @@ const (
 	msgServerError    = "The server had an error while processing your request."
 )
 
-// The five transport classes Reason can report for a call that never
+// The six transport classes Reason can report for a call that never
 // produced a classified HTTP response. Together with the bounded HTTP
 // status set, this keeps Reason's output space fixed: a caller using it as
 // a metrics label cannot accidentally turn it into one series per distinct
-// error string.
+// error string. Five of the six are checked in ClassifyTransport against a
+// sentinel this package defines (ErrTruncated, ErrIncompleteBody) or one
+// the standard context package defines (context.Canceled,
+// context.DeadlineExceeded); reasonFrameTooLarge is the exception, checked
+// against the standard library's own bufio.ErrTooLong directly, since that
+// is the exact error the streaming reader's underlying scanner returns and
+// this package has no reason to wrap it in a sentinel of its own.
 const (
 	reasonTimeout        = "timeout"
 	reasonCanceled       = "canceled"
 	reasonConnection     = "connection"
 	reasonTruncated      = "truncated"
 	reasonIncompleteBody = "incomplete_body"
+	reasonFrameTooLarge  = "frame_too_large"
 )
 
 // ErrTruncated marks a stream that stopped before the upstream signalled
@@ -134,8 +142,14 @@ func (e *Error) Reason() string {
 // mid-request connection failure may succeed on a fresh attempt, whereas a
 // canceled or expired context will not (retrying under the same deadline
 // just times out again, and a canceled caller is not waiting for a
-// result), and ErrTruncated and ErrIncompleteBody are excluded for the
-// reasons their own doc comments give. An HTTP-status classification is
+// result). ErrTruncated and ErrIncompleteBody are excluded for the reasons
+// their own doc comments give; reasonFrameTooLarge is excluded for the
+// same underlying reason as both, stated directly here since it names no
+// sentinel of its own: by the time a frame can even be measured against
+// the size limit, the response has already been established and the
+// request has already reached the upstream, which may already be
+// generating — and billing for — output regardless of how much, if any,
+// of it has reached the client. An HTTP-status classification is
 // retryable for a request timeout, a rate limit, or any 5xx: the other
 // statuses this file classifies (400, 401, 403, 404, 422, 418, ...)
 // describe something wrong with the request itself, which resending
@@ -144,7 +158,7 @@ func (e *Error) retryable() bool {
 	switch e.reason {
 	case reasonConnection:
 		return true
-	case reasonTimeout, reasonCanceled, reasonTruncated, reasonIncompleteBody:
+	case reasonTimeout, reasonCanceled, reasonTruncated, reasonIncompleteBody, reasonFrameTooLarge:
 		return false
 	}
 	if e.StatusCode == http.StatusRequestTimeout || e.StatusCode == http.StatusTooManyRequests {
@@ -237,9 +251,11 @@ func detailError(status int, body []byte) error {
 // ClassifyTransport maps a failure this package cannot resolve into an HTTP
 // status: a canceled or expired context, a dial or mid-request connection
 // failure — neither of which ever produced a response to classify — a
-// truncated stream (ErrTruncated) and an incomplete non-streaming body
-// (ErrIncompleteBody), which are the two cases here that happen after a
-// response already started (see each sentinel's own doc comment). Every
+// truncated stream (ErrTruncated), an incomplete non-streaming body
+// (ErrIncompleteBody) and an oversized streamed frame (bufio.ErrTooLong) —
+// the three cases here that happen after a response has already started
+// (see ErrTruncated's and ErrIncompleteBody's own doc comments, and
+// retryable's own comment for why the third carries the same risk). Every
 // case collapses to the same opaque server-error Code and Type, mirroring
 // the choice internal/api's own writeInternal makes for handler-side
 // failures: none of these describe something the caller did wrong that
@@ -254,18 +270,20 @@ func detailError(status int, body []byte) error {
 // predicate any future caller of this package consults — would answer
 // retryable for the one failure that must never be retried.
 //
-// The two context cases are checked before ErrIncompleteBody on purpose,
-// not only for ErrTruncated's sake: a caller can legitimately produce an
-// error that wraps both — an incomplete body read that failed because its
-// context was canceled or timed out mid-read is exactly that shape. When
-// both are present, reporting canceled/timeout is the more accurate and
-// less alarming read: it names why the read actually stopped (an ordinary
-// client disconnect or a deadline, not the upstream) instead of the
-// generic "body incomplete" bucket, whose own doc comment describes a
-// billing risk that does not apply to a caller that simply walked away.
-// Both orders leave IsRetryable's answer unchanged — canceled, timeout and
-// incomplete_body are all non-retryable — so this ordering is purely about
-// which label a reader sees, not about correctness of the retry decision.
+// The two context cases are checked before ErrIncompleteBody and
+// bufio.ErrTooLong: a caller can legitimately produce an error that wraps
+// a context cause alongside either of them — an incomplete body read, or
+// an oversized-frame read, that failed because its context was canceled
+// or timed out mid-read, is exactly that shape. When both are present,
+// reporting canceled/timeout is the more accurate and less alarming read:
+// it names why the read actually stopped (an ordinary client disconnect
+// or a deadline, not the upstream) rather than a bucket whose own
+// reasoning describes a billing risk that does not apply to a caller that
+// simply walked away. The relative order among these four cases — the two
+// context ones, ErrIncompleteBody's and bufio.ErrTooLong's — never changes
+// IsRetryable's answer, since all four are non-retryable regardless of
+// which one wins the label; only which label a reader sees in
+// upstream_errors_total depends on it.
 func ClassifyTransport(err error) *Error {
 	if err == nil {
 		return nil
@@ -281,6 +299,8 @@ func ClassifyTransport(err error) *Error {
 		reason = reasonTimeout
 	case errors.Is(err, ErrIncompleteBody):
 		reason = reasonIncompleteBody
+	case errors.Is(err, bufio.ErrTooLong):
+		reason = reasonFrameTooLarge
 	}
 
 	return &Error{

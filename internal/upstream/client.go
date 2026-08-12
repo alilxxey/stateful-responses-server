@@ -51,17 +51,18 @@ type Options struct {
 
 	// OnUpstreamError fires once per failed call attempt, classified
 	// reason only (see (*Error).Reason): the numeric HTTP status, or one
-	// of the five transport classes ClassifyTransport can produce. It
+	// of the six transport classes ClassifyTransport can produce. It
 	// fires whether or not the attempt goes on to be retried, so a
 	// caller counting by reason sees real call volume rather than only
 	// the attempts this package decided were worth retrying.
 	OnUpstreamError func(reason string)
 
 	// OnUnknownTransportError fires when a call fails with a transport
-	// error ClassifyTransport could not place in one of its four named
+	// error ClassifyTransport could not place in one of its five named
 	// classes (a canceled or expired context, a truncated stream, an
-	// incomplete non-streaming body) and fell through to its fail-open
-	// default instead. That default is deliberately kept retryable — a
+	// incomplete non-streaming body, an oversized streamed frame) and
+	// fell through to its fail-open default instead. That default is
+	// deliberately kept retryable — a
 	// dial error, a DNS failure or a TLS handshake failure are all
 	// harmless to retry, since nothing was delivered — but without this
 	// hook the fallthrough is silent, so an ordinary dial error and a
@@ -81,20 +82,26 @@ type Options struct {
 	// the whole of Complete, covering every retry and backoff wait it
 	// took. For the streaming path (streaming true), it is Stream itself
 	// when a call never establishes a connection (there is no *Stream left
-	// to report through afterward), or otherwise the returned *Stream's
-	// own Close, which covers the stream's full lifetime rather than only
-	// how long establishing it took. Either way, a caller keeps one
-	// latency observation per call, split by shape.
+	// to report through afterward); otherwise it is the returned *Stream,
+	// the moment it is exhausted — the done marker arrived, or Next
+	// classified a terminal failure — covering the stream's full lifetime
+	// without waiting on whenever the caller gets around to calling Close.
+	// Close still fires it, as a fallback, for a stream the caller
+	// abandons before it was ever exhausted. Either way, a caller keeps
+	// one latency observation per call, split by shape.
 	OnLatency func(streaming bool, d time.Duration)
 
-	// OnTTFT fires once per stream that ever delivers a frame, when the
-	// stream is closed, carrying the time from the call starting to that
-	// first frame arriving. It never fires for a stream that failed
-	// before establishing a connection (there is no *Stream yet to close)
-	// or one that closes having received nothing (there is no first byte
-	// to time). Unlike OnLatency, which every call shape reports, this
-	// exists only for the streaming path: a non-streaming call's own
-	// latency already reports the time to its one and only byte.
+	// OnTTFT fires once for a stream that ever delivers a frame, the
+	// moment the stream is exhausted (or, for one abandoned before that,
+	// when Close runs instead — the same fallback OnLatency uses),
+	// carrying the time from the call starting to that first frame
+	// arriving. It never fires for a stream that failed before
+	// establishing a connection (there is no *Stream yet to report
+	// through) or one that ends having received nothing (there is no
+	// first byte to time). Unlike OnLatency, which every call shape
+	// reports, this exists only for the streaming path: a non-streaming
+	// call's own latency already reports the time to its one and only
+	// byte.
 	OnTTFT func(d time.Duration)
 }
 

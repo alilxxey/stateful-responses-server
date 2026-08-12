@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -197,6 +198,8 @@ func TestClassifyTransport(t *testing.T) {
 		{"canceled_wrapped", fmt.Errorf("Post url: %w", context.Canceled), "canceled", false},
 		{"deadline_exceeded_direct", context.DeadlineExceeded, "timeout", false},
 		{"deadline_exceeded_wrapped", fmt.Errorf("Post url: %w", context.DeadlineExceeded), "timeout", false},
+		{"frame_too_large_direct", bufio.ErrTooLong, "frame_too_large", false},
+		{"frame_too_large_wrapped", fmt.Errorf("parse event: %w", bufio.ErrTooLong), "frame_too_large", false},
 		{"dial_error_falls_to_connection", dialErr, "connection", true},
 	}
 
@@ -279,6 +282,47 @@ func TestClassifyTransportContextCauseOutranksIncompleteBody(t *testing.T) {
 	}
 }
 
+// TestClassifyTransportContextCauseOutranksFrameTooLarge is
+// TestClassifyTransportContextCauseOutranksIncompleteBody's counterpart
+// for bufio.ErrTooLong: an error that wraps both a context cause and an
+// oversized-frame failure — the shape a streamed read that failed because
+// its context was canceled or timed out while sse.Read's own scanner also
+// happened to be past the size limit would produce — must report the
+// context reason, not frame_too_large. errors.Is(got, bufio.ErrTooLong) is
+// asserted true throughout: the underlying cause is still reachable even
+// when a different reason wins the label.
+func TestClassifyTransportContextCauseOutranksFrameTooLarge(t *testing.T) {
+	cases := []struct {
+		name       string
+		cause      error
+		wantReason string
+	}{
+		{"canceled_outranks_frame_too_large", context.Canceled, "canceled"},
+		{"deadline_exceeded_outranks_frame_too_large", context.DeadlineExceeded, "timeout"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := fmt.Errorf("%w: %w", bufio.ErrTooLong, c.cause)
+
+			got := ClassifyTransport(err)
+
+			if got.Reason() != c.wantReason {
+				t.Fatalf("Reason() = %q, want %q: the context cause must outrank bufio.ErrTooLong in ClassifyTransport's switch", got.Reason(), c.wantReason)
+			}
+			if !errors.Is(got, bufio.ErrTooLong) {
+				t.Fatalf("errors.Is(got, bufio.ErrTooLong) = false, want true: the underlying cause must still be reachable through Unwrap even when a different reason wins the label")
+			}
+			if !errors.Is(got, c.cause) {
+				t.Fatalf("errors.Is(got, %v) = false, want true: the context cause must survive the wrap into the error chain", c.cause)
+			}
+			if IsRetryable(got) {
+				t.Fatalf("IsRetryable() = true, want false: both orderings are non-retryable, this test only pins which label wins")
+			}
+		})
+	}
+}
+
 // TestIsRetryable exercises IsRetryable's own dispatch: raw errors that
 // were never run through Classify or ClassifyTransport first (the common
 // case for a caller that just got an error back from an HTTP round trip),
@@ -344,6 +388,23 @@ func TestRetryableTruncatedIsFalseRegardlessOfStatusCode(t *testing.T) {
 // is what actually pins the case.
 func TestRetryableIncompleteBodyIsFalseRegardlessOfStatusCode(t *testing.T) {
 	e := &Error{StatusCode: http.StatusInternalServerError, reason: reasonIncompleteBody}
+	if IsRetryable(e) {
+		t.Fatalf("IsRetryable() = true for reason %q with StatusCode %d, want false", e.Reason(), e.StatusCode)
+	}
+}
+
+// TestRetryableFrameTooLargeIsFalseRegardlessOfStatusCode is
+// TestRetryableTruncatedIsFalseRegardlessOfStatusCode's counterpart for
+// reasonFrameTooLarge, closing the identical gap: every *Error
+// ClassifyTransport builds for this reason has StatusCode 0 (it never sets
+// one), which alone already fails every retryable range check below and
+// would mask reasonFrameTooLarge's membership in retryable()'s
+// non-retryable group being dropped. Constructing the shape
+// ClassifyTransport itself never produces (a non-zero StatusCode paired
+// with this reason) is what actually pins the case, rather than the
+// coincidence of StatusCode's zero value.
+func TestRetryableFrameTooLargeIsFalseRegardlessOfStatusCode(t *testing.T) {
+	e := &Error{StatusCode: http.StatusInternalServerError, reason: reasonFrameTooLarge}
 	if IsRetryable(e) {
 		t.Fatalf("IsRetryable() = true for reason %q with StatusCode %d, want false", e.Reason(), e.StatusCode)
 	}
