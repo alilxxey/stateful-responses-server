@@ -10,4 +10,24 @@
 // rendered message array is stored as a prefix blob and reused on the next turn,
 // so a rendering that varies between two runs of the same input silently costs
 // an upstream prefix-cache hit.
+//
+// # Layering
+//
+// internal/reasoning is this package's only production import among this
+// module's own internal packages: it stays a leaf, and must never import
+// internal/api, internal/store or internal/obs. internal/ids is not
+// imported at all — the id prefixes and length ceiling this package mints
+// under (see accumulator.go's reasoningItemPrefix and toolCallIDMaxLen) are
+// copied literals, pinned against internal/ids's own constants only from
+// this package's own tests, so a caller assembling AccumulatorOptions is
+// still free to pass ids.Mint in without this package depending on the
+// package that defines it.
+//
+// This package raises no metrics and owns no counters of its own: every
+// drift it detects while rendering — an unrecognised role, an item kind it
+// does not model, a function_call_output answering no open call — is
+// reported through RenderOptions' OnUnknownRole, OnUnknownItem and
+// OnUnknownCallID callbacks instead, so the caller decides what "drift"
+// means for its own metrics rather than this package hardcoding an
+// opinion about it.
 package translate
