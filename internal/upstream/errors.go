@@ -1,0 +1,255 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+)
+
+// codeInvalidRequest, codeInvalidAPIKey, codeNotFound, codeRateLimitExceeded
+// and codeServerError duplicate internal/translate's Code* constants rather
+// than importing them. internal/api imports this package for its Client
+// type, so an import running the other way would cycle; internal/translate
+// is the actual source of those five values (internal/api only re-exports
+// them), and it never imports this package, so errors_test.go pins these
+// against internal/translate's real constants instead of a shared symbol.
+// A code that falls off this list can never reach a client, because the
+// classification below only ever assigns one of these five.
+const (
+	codeInvalidRequest    = "invalid_request_error"
+	codeInvalidAPIKey     = "invalid_api_key"
+	codeNotFound          = "not_found"
+	codeRateLimitExceeded = "rate_limit_exceeded"
+	codeServerError       = "server_error"
+)
+
+// typeInvalidRequest, typeAuthentication, typeNotFound, typeRateLimit and
+// typeServer duplicate the five internal/api.ErrorType* values the
+// classification below ever produces (internal/api.ErrorTypePermission has
+// no counterpart here: nothing in this file maps to it). The same cycle
+// that rules out importing internal/translate's Code* from internal/api
+// rules out importing internal/api's Type* here. Two of the five happen to
+// share a literal with a Code constant above and are pinned against
+// internal/translate the same way; the other three have no leaf package to
+// import, so errors_test.go pins them against a literal string directly.
+const (
+	typeInvalidRequest = "invalid_request_error"
+	typeAuthentication = "authentication_error"
+	typeNotFound       = "not_found_error"
+	typeRateLimit      = "rate_limit_error"
+	typeServer         = "server_error"
+)
+
+// Fixed, non-body-derived messages. Message is client-facing; the upstream
+// response body is not, because a gateway sitting in front of the upstream
+// can answer with anything from a stack trace to a leaked prompt fragment,
+// and none of that belongs on the wire to a caller. That detail still
+// matters for debugging, so Classify keeps it on Err instead.
+const (
+	msgAuthentication = "The upstream rejected the request's credentials."
+	msgNotFound       = "The upstream reported that the requested resource does not exist."
+	msgInvalidRequest = "The upstream rejected the request."
+	msgRateLimit      = "The upstream is rate limiting this request."
+	msgServerError    = "The upstream returned a server error."
+)
+
+// The four transport classes Reason can report for a call that never
+// produced a classified HTTP response. Together with the bounded HTTP
+// status set, this keeps Reason's output space fixed: a caller using it as
+// a metrics label cannot accidentally turn it into one series per distinct
+// error string.
+const (
+	reasonTimeout    = "timeout"
+	reasonCanceled   = "canceled"
+	reasonConnection = "connection"
+	reasonTruncated  = "truncated"
+)
+
+// ErrTruncated marks a stream that stopped before the upstream signalled
+// completion. It is deliberately not retryable: by the time it is
+// observed, chunks have already been translated and written to the client,
+// so retrying would re-send output the client already received rather than
+// recover anything.
+var ErrTruncated = errors.New("upstream: response truncated mid-stream")
+
+// Error is the outcome of classifying a failed upstream call, either an
+// HTTP response Classify examined or a failure ClassifyTransport examined
+// before any response existed. Code and Type mirror the OpenAI error
+// vocabulary so a caller can hand them straight to a client-facing
+// envelope without inventing its own mapping. Err carries the part that
+// must never reach a client — the upstream response body, or the raw
+// transport failure — kept only so a log can show it.
+type Error struct {
+	StatusCode int
+	Code       string
+	Type       string
+	Message    string
+	Err        error
+
+	// reason is empty for an HTTP-status classification (Reason falls back
+	// to the numeric status) and one of the four transport classes above
+	// for a ClassifyTransport result, which never has a real status code.
+	reason string
+}
+
+func (e *Error) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("upstream: %s: %v", e.Type, e.Err)
+	}
+	return "upstream: " + e.Type
+}
+
+// Unwrap exposes Err so errors.Is/errors.As can see through a *Error to
+// whatever produced it — a sentinel like ErrTruncated, a context error, or
+// a plain transport failure.
+func (e *Error) Unwrap() error { return e.Err }
+
+// Reason names the specific bucket a caller can use as a bounded metrics
+// label: the numeric HTTP status for a classified response, or one of the
+// four transport classes for a call that never got one.
+func (e *Error) Reason() string {
+	if e.reason != "" {
+		return e.reason
+	}
+	return strconv.Itoa(e.StatusCode)
+}
+
+// retryable decides IsRetryable's answer for this classification. A
+// transport class is retryable only for reasonConnection: a dial or
+// mid-request connection failure may succeed on a fresh attempt, whereas a
+// canceled or expired context will not (retrying under the same deadline
+// just times out again, and a canceled caller is not waiting for a
+// result), and ErrTruncated is excluded for the reason its own doc comment
+// gives. An HTTP-status classification is retryable for a request timeout,
+// a rate limit, or any 5xx: the other statuses this file classifies (400,
+// 401, 403, 404, 422, 418, ...) describe something wrong with the request
+// itself, which resending unchanged will not fix.
+func (e *Error) retryable() bool {
+	switch e.reason {
+	case reasonConnection:
+		return true
+	case reasonTimeout, reasonCanceled, reasonTruncated:
+		return false
+	}
+	if e.StatusCode == http.StatusRequestTimeout || e.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	return e.StatusCode >= 500 && e.StatusCode < 600
+}
+
+// IsRetryable reports whether a failed upstream call is worth attempting
+// again. err need not already be a *Error: anything else is run through
+// ClassifyTransport first, so a caller can pass whatever the HTTP round
+// trip itself returned without classifying it up front.
+func IsRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var uerr *Error
+	if !errors.As(err, &uerr) {
+		uerr = ClassifyTransport(err)
+	}
+	return uerr.retryable()
+}
+
+// Classify maps a non-2xx upstream HTTP response onto the closed error
+// enum. body is the raw response body exactly as received; it is never
+// assumed to be OpenAI-shaped JSON (see upstreamDetail), so classification
+// itself does not touch it beyond logging.
+func Classify(status int, body []byte) *Error {
+	code, typ, message := classifyStatus(status)
+	return &Error{
+		StatusCode: status,
+		Code:       code,
+		Type:       typ,
+		Message:    message,
+		Err:        detailError(status, body),
+	}
+}
+
+func classifyStatus(status int) (code, typ, message string) {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return codeInvalidAPIKey, typeAuthentication, msgAuthentication
+	case http.StatusNotFound:
+		return codeNotFound, typeNotFound, msgNotFound
+	case http.StatusTooManyRequests:
+		return codeRateLimitExceeded, typeRateLimit, msgRateLimit
+	}
+	if status >= 500 {
+		return codeServerError, typeServer, msgServerError
+	}
+	// Every other 4xx (400, 422, 418, ...) and anything else unrecognised
+	// below 500 falls here: the upstream API's own error code set is not
+	// something this file can enumerate exhaustively, so an unlisted 4xx
+	// is treated the same as a malformed request rather than dropped.
+	return codeInvalidRequest, typeInvalidRequest, msgInvalidRequest
+}
+
+const maxDetailBytes = 512
+
+// upstreamDetail pulls error.message out of a JSON-shaped body. A gateway
+// sitting in front of the upstream can just as easily answer with HTML, an
+// empty body, or its own envelope that has no "error" object at all, so a
+// body that fails to parse as JSON, or parses but carries no message, is
+// truncated instead of dropped: whoever reads the log still gets to see
+// what actually came back, capped so one oversized body cannot dominate a
+// log line.
+func upstreamDetail(body []byte) string {
+	var envelope struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error.Message != "" {
+		return envelope.Error.Message
+	}
+	if len(body) > maxDetailBytes {
+		return string(body[:maxDetailBytes])
+	}
+	return string(body)
+}
+
+func detailError(status int, body []byte) error {
+	detail := upstreamDetail(body)
+	if detail == "" {
+		return fmt.Errorf("upstream: status %d", status)
+	}
+	return fmt.Errorf("upstream: status %d: %s", status, detail)
+}
+
+// ClassifyTransport maps a failure that happened before any HTTP response
+// existed to classify: a canceled or expired context, a dial or
+// mid-request connection failure, or a truncated stream (ErrTruncated).
+// Every case collapses to the same opaque server-error Code and Type,
+// mirroring the choice internal/api's own writeInternal makes for
+// handler-side failures: none of these describe something the caller did
+// wrong that resending differently would fix, so there is nothing more
+// specific to tell it. Reason and retryable are what actually distinguish
+// them; the detail stays on Err for the log.
+func ClassifyTransport(err error) *Error {
+	if err == nil {
+		return nil
+	}
+
+	reason := reasonConnection
+	switch {
+	case errors.Is(err, ErrTruncated):
+		reason = reasonTruncated
+	case errors.Is(err, context.Canceled):
+		reason = reasonCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = reasonTimeout
+	}
+
+	return &Error{
+		Code:    codeServerError,
+		Type:    typeServer,
+		Message: msgServerError,
+		Err:     err,
+		reason:  reason,
+	}
+}

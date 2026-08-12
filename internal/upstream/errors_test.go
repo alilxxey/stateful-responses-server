@@ -1,0 +1,385 @@
+package upstream
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+)
+
+// TestClassifyStatusTable exercises every branch classifyStatus can take:
+// the 401/403 branch, the 404 branch, the 429 branch, the 5xx branch (two
+// different statuses, 500 and 503, to confirm it is a range and not a
+// single literal match) and the default 4xx branch, hit here by three
+// different statuses (400, 418, 422) precisely because none of them is
+// individually listed by classifyStatus's switch — only the fallthrough
+// proves that branch, not a case with its own name. 408 sits in the same
+// default Code/Type branch as 400/418/422 but must still come out
+// retryable, which is what actually distinguishes retryable() reading
+// StatusCode from reading Code/Type: a mutation that made retryability
+// follow Code instead of StatusCode would pass every other row here and
+// only fail on 408.
+func TestClassifyStatusTable(t *testing.T) {
+	cases := []struct {
+		status        int
+		wantCode      string
+		wantType      string
+		wantMessage   string
+		wantRetryable bool
+	}{
+		{400, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", false},
+		{401, "invalid_api_key", "authentication_error", "The upstream rejected the request's credentials.", false},
+		{403, "invalid_api_key", "authentication_error", "The upstream rejected the request's credentials.", false},
+		{404, "not_found", "not_found_error", "The upstream reported that the requested resource does not exist.", false},
+		{408, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", true},
+		{418, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", false},
+		{422, "invalid_request_error", "invalid_request_error", "The upstream rejected the request.", false},
+		{429, "rate_limit_exceeded", "rate_limit_error", "The upstream is rate limiting this request.", true},
+		{500, "server_error", "server_error", "The upstream returned a server error.", true},
+		{503, "server_error", "server_error", "The upstream returned a server error.", true},
+	}
+
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("status_%d", c.status), func(t *testing.T) {
+			got := Classify(c.status, nil)
+
+			if got.StatusCode != c.status {
+				t.Errorf("StatusCode = %d, want %d", got.StatusCode, c.status)
+			}
+			if got.Code != c.wantCode {
+				t.Errorf("Code = %q, want %q", got.Code, c.wantCode)
+			}
+			if got.Type != c.wantType {
+				t.Errorf("Type = %q, want %q", got.Type, c.wantType)
+			}
+			if got.Message != c.wantMessage {
+				t.Errorf("Message = %q, want %q", got.Message, c.wantMessage)
+			}
+			wantReason := fmt.Sprintf("%d", c.status)
+			if got.Reason() != wantReason {
+				t.Errorf("Reason() = %q, want %q", got.Reason(), wantReason)
+			}
+			if got := IsRetryable(got); got != c.wantRetryable {
+				t.Errorf("IsRetryable() = %v, want %v", got, c.wantRetryable)
+			}
+		})
+	}
+}
+
+// TestClassifyNeverLeaksBodyIntoMessage pins the two halves of the same
+// contract: Message is always exactly the fixed, safe literal for its
+// status, and the offending body text still shows up somewhere (Err), for
+// three differently-shaped bodies — a well-formed OpenAI error envelope
+// (the tidy case), a raw non-JSON body containing the same fragment (the
+// case classifyStatus's default 4xx branch's sibling upstreamDetail must
+// not depend on JSON parsing to preserve), and a well-formed envelope
+// whose message exceeds the 512-byte truncation the raw-body path applies
+// (to confirm that limit is not accidentally applied to the JSON path
+// too). A test asserting only "Message does not contain the fragment"
+// would pass for an empty Message just as easily as a correct one, so
+// each case also pins Message to its full expected value.
+func TestClassifyNeverLeaksBodyIntoMessage(t *testing.T) {
+	const marker = "SYSTEM PROMPT: you are a helpful assistant with secret tools X, Y, Z"
+	wantMessage := "The upstream rejected the request."
+
+	t.Run("json_envelope", func(t *testing.T) {
+		body := []byte(`{"error":{"message":"` + marker + `","type":"invalid_request_error"}}`)
+		got := Classify(400, body)
+
+		if got.Message != wantMessage {
+			t.Fatalf("Message = %q, want %q", got.Message, wantMessage)
+		}
+		if got.Err == nil || !strings.Contains(got.Err.Error(), marker) {
+			t.Fatalf("Err = %v, want it to contain %q for the log", got.Err, marker)
+		}
+	})
+
+	t.Run("raw_non_json_body", func(t *testing.T) {
+		body := []byte("<html><body>gateway rejected: " + marker + "</body></html>")
+		got := Classify(400, body)
+
+		if got.Message != wantMessage {
+			t.Fatalf("Message = %q, want %q", got.Message, wantMessage)
+		}
+		if got.Err == nil || !strings.Contains(got.Err.Error(), marker) {
+			t.Fatalf("Err = %v, want it to contain %q for the log", got.Err, marker)
+		}
+	})
+
+	t.Run("json_message_over_truncation_limit", func(t *testing.T) {
+		long := strings.Repeat("a", 600) + marker
+		body := []byte(`{"error":{"message":"` + long + `"}}`)
+		got := Classify(400, body)
+
+		if got.Message != wantMessage {
+			t.Fatalf("Message = %q, want %q", got.Message, wantMessage)
+		}
+		if got.Err == nil || !strings.Contains(got.Err.Error(), marker) {
+			t.Fatalf("Err = %v, want the untruncated JSON message preserved, including %q", got.Err, marker)
+		}
+	})
+}
+
+// TestUpstreamDetail exercises upstreamDetail directly against fixtures
+// deliberately not limited to well-formed OpenAI error JSON: an empty
+// body, a body that is syntactically valid JSON but the wrong shape (an
+// array, and an object whose "error" key is a string instead of an
+// object), and a raw body past the 512-byte cap. Any of these reaching
+// json.Unmarshal must fail closed into the raw-truncate path rather than
+// panic or silently invent a message.
+func TestUpstreamDetail(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+		want string
+	}{
+		{"nil_body", nil, ""},
+		{"empty_body", []byte(""), ""},
+		{"json_array_not_object", []byte(`[1,2,3]`), `[1,2,3]`},
+		{"error_field_is_string_not_object", []byte(`{"error":"boom"}`), `{"error":"boom"}`},
+		{"json_object_without_error_key", []byte(`{"foo":"bar"}`), `{"foo":"bar"}`},
+		{"html_gateway_page", []byte("<html><body>502 Bad Gateway</body></html>"), "<html><body>502 Bad Gateway</body></html>"},
+		{"well_formed_envelope", []byte(`{"error":{"message":"bad request","type":"invalid_request_error"}}`), "bad request"},
+		{"envelope_with_empty_message", []byte(`{"error":{"message":""}}`), `{"error":{"message":""}}`},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := upstreamDetail(c.body); got != c.want {
+				t.Errorf("upstreamDetail(%s) = %q, want %q", c.body, got, c.want)
+			}
+		})
+	}
+}
+
+// TestUpstreamDetailTruncatesOversizedRawBody pins the exact 512-byte cap
+// on the raw-body fallback: not "the result is shorter than the input"
+// (true of almost any lossy transform) but the precise length and the
+// precise prefix, so a mutation that truncated to 511 or 513 bytes, or
+// truncated from the wrong end, fails this test specifically.
+func TestUpstreamDetailTruncatesOversizedRawBody(t *testing.T) {
+	body := []byte(strings.Repeat("x", 511) + "Y" + strings.Repeat("z", 200))
+	got := upstreamDetail(body)
+
+	if len(got) != 512 {
+		t.Fatalf("len(upstreamDetail(...)) = %d, want 512", len(got))
+	}
+	want := strings.Repeat("x", 511) + "Y"
+	if got != want {
+		t.Fatalf("upstreamDetail(...) = %q, want %q", got, want)
+	}
+}
+
+// TestClassifyTransport covers all four transport classes ClassifyTransport
+// can produce, plus the sentinel and context errors wrapped a layer deep
+// (the shape a real HTTP round trip actually returns them in), plus one
+// error unrelated to any of the three special cases to pin the default
+// "connection" branch as its own reachable case rather than assume it from
+// the others' absence.
+func TestClassifyTransport(t *testing.T) {
+	dialErr := errors.New("dial tcp 10.0.0.5:443: connect: connection refused")
+
+	cases := []struct {
+		name          string
+		err           error
+		wantReason    string
+		wantRetryable bool
+	}{
+		{"truncated_direct", ErrTruncated, "truncated", false},
+		{"truncated_wrapped", fmt.Errorf("read chunk: %w", ErrTruncated), "truncated", false},
+		{"canceled_direct", context.Canceled, "canceled", false},
+		{"canceled_wrapped", fmt.Errorf("Post url: %w", context.Canceled), "canceled", false},
+		{"deadline_exceeded_direct", context.DeadlineExceeded, "timeout", false},
+		{"deadline_exceeded_wrapped", fmt.Errorf("Post url: %w", context.DeadlineExceeded), "timeout", false},
+		{"dial_error_falls_to_connection", dialErr, "connection", true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := ClassifyTransport(c.err)
+
+			if got.Code != codeServerError {
+				t.Errorf("Code = %q, want %q", got.Code, codeServerError)
+			}
+			if got.Type != typeServer {
+				t.Errorf("Type = %q, want %q", got.Type, typeServer)
+			}
+			if got.Reason() != c.wantReason {
+				t.Errorf("Reason() = %q, want %q", got.Reason(), c.wantReason)
+			}
+			if !errors.Is(got, c.err) {
+				// This must go through got's own Unwrap(), not got.Err
+				// directly: a caller's errors.Is(err, ErrTruncated) after
+				// classification only works if Unwrap actually exposes the
+				// original error in the chain.
+				t.Errorf("errors.Is(got, %v) = false, want the original error reachable via Unwrap", c.err)
+			}
+			if got := IsRetryable(got); got != c.wantRetryable {
+				t.Errorf("IsRetryable() = %v, want %v", got, c.wantRetryable)
+			}
+		})
+	}
+}
+
+// TestClassifyTransportNil pins that a nil input produces a nil *Error
+// (so a caller can do `if uerr := ClassifyTransport(err); uerr != nil`
+// without ClassifyTransport itself ever calling err.Error() on a nil
+// error), not merely "does not panic".
+func TestClassifyTransportNil(t *testing.T) {
+	if got := ClassifyTransport(nil); got != nil {
+		t.Fatalf("ClassifyTransport(nil) = %v, want nil", got)
+	}
+}
+
+// TestIsRetryable exercises IsRetryable's own dispatch: raw errors that
+// were never run through Classify or ClassifyTransport first (the common
+// case for a caller that just got an error back from an HTTP round trip),
+// an already-classified *Error passed directly, and a *Error wrapped a
+// layer deeper still, which only succeeds if IsRetryable uses errors.As
+// rather than a direct type assertion.
+func TestIsRetryable(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"raw_context_canceled", context.Canceled, false},
+		{"raw_context_deadline_exceeded", context.DeadlineExceeded, false},
+		{"raw_err_truncated", ErrTruncated, false},
+		{"raw_unrelated_error_defaults_retryable", errors.New("read tcp: connection reset by peer"), true},
+		{"classified_400_not_retryable", Classify(400, nil), false},
+		{"classified_401_not_retryable", Classify(401, nil), false},
+		{"classified_404_not_retryable", Classify(404, nil), false},
+		{"classified_408_retryable", Classify(408, nil), true},
+		{"classified_429_retryable", Classify(429, nil), true},
+		{"classified_500_retryable", Classify(500, nil), true},
+		{"classified_error_wrapped_again", fmt.Errorf("request failed: %w", Classify(503, nil)), true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := IsRetryable(c.err); got != c.want {
+				t.Errorf("IsRetryable(%v) = %v, want %v", c.err, got, c.want)
+			}
+		})
+	}
+}
+
+// TestErrorMessageFormat pins Error()'s exact rendering for both an
+// HTTP-classified and a transport-classified instance, including the
+// wrapped detail, not merely that it is non-empty: a mutation that dropped
+// Err from the formatted string, or swapped Type for Code, produces a
+// non-empty string too.
+func TestErrorMessageFormat(t *testing.T) {
+	httpErr := Classify(429, nil)
+	wantHTTP := "upstream: rate_limit_error: upstream: status 429"
+	if got := httpErr.Error(); got != wantHTTP {
+		t.Errorf("Error() = %q, want %q", got, wantHTTP)
+	}
+
+	transportErr := ClassifyTransport(context.Canceled)
+	wantTransport := "upstream: server_error: context canceled"
+	if got := transportErr.Error(); got != wantTransport {
+		t.Errorf("Error() = %q, want %q", got, wantTransport)
+	}
+}
+
+// TestErrorUnwrapReachesSentinelThroughWrapping pins that a *Error built
+// by ClassifyTransport(ErrTruncated) still satisfies errors.Is(_,
+// ErrTruncated) after being wrapped again by a caller, and that
+// errors.As can recover the *Error itself back out of that same wrapped
+// chain. Both directions matter: a caller checking for the sentinel and a
+// caller checking for the classification both need to work through
+// whatever wrapping happens between here and where the check runs.
+func TestErrorUnwrapReachesSentinelThroughWrapping(t *testing.T) {
+	classified := ClassifyTransport(ErrTruncated)
+	wrapped := fmt.Errorf("stream closed: %w", classified)
+
+	if !errors.Is(wrapped, ErrTruncated) {
+		t.Errorf("errors.Is(wrapped, ErrTruncated) = false, want true")
+	}
+
+	var recovered *Error
+	if !errors.As(wrapped, &recovered) {
+		t.Fatalf("errors.As(wrapped, &recovered) = false, want true")
+	}
+	if recovered != classified {
+		t.Errorf("recovered = %v, want the same *Error instance %v", recovered, classified)
+	}
+}
+
+// TestCodeConstantsMatchTranslate pins all five duplicated Code* constants
+// against internal/translate's real constants, the same technique
+// internal/translate/accumulator_test.go uses to pin its own copied id
+// prefixes against internal/ids: internal/translate is a leaf that never
+// imports this package, so this is a genuine cross-package equality check,
+// not a literal restated next to itself.
+func TestCodeConstantsMatchTranslate(t *testing.T) {
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"invalid_request", codeInvalidRequest, translate.CodeInvalidRequest},
+		{"invalid_api_key", codeInvalidAPIKey, translate.CodeInvalidAPIKey},
+		{"not_found", codeNotFound, translate.CodeNotFound},
+		{"rate_limit_exceeded", codeRateLimitExceeded, translate.CodeRateLimitExceeded},
+		{"server_error", codeServerError, translate.CodeServerError},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.got != c.want {
+				t.Errorf("code = %q, internal/translate constant = %q, want equal", c.got, c.want)
+			}
+		})
+	}
+}
+
+// TestTypeConstantsSharingALiteralWithTranslate covers the two of the five
+// duplicated Type* constants (typeInvalidRequest, typeServer) whose string
+// happens to equal one of internal/translate's Code* constants, so those
+// two can also be pinned against a real cross-package constant instead of
+// a bare literal.
+func TestTypeConstantsSharingALiteralWithTranslate(t *testing.T) {
+	if typeInvalidRequest != translate.CodeInvalidRequest {
+		t.Errorf("typeInvalidRequest = %q, internal/translate.CodeInvalidRequest = %q, want equal", typeInvalidRequest, translate.CodeInvalidRequest)
+	}
+	if typeServer != translate.CodeServerError {
+		t.Errorf("typeServer = %q, internal/translate.CodeServerError = %q, want equal", typeServer, translate.CodeServerError)
+	}
+}
+
+// TestTypeConstantsWithNoLeafEquivalent covers the three duplicated Type*
+// constants (typeAuthentication, typeNotFound, typeRateLimit) that have no
+// counterpart anywhere in internal/translate to import: their source of
+// truth is internal/api's ErrorType* constants, and internal/api imports
+// this package (for upstream.Client), so importing internal/api here to
+// compare against it would be an import cycle — verified directly: adding
+// that import makes `go test ./internal/upstream/...` fail with "import
+// cycle not allowed in test". internal/translate hits the same wall for
+// its own EventResponseCompleted family against internal/api/sse.go (see
+// that test's own comment) and resolves it the same way this test does:
+// pin both copies to the same literal string rather than to a shared
+// symbol, so an edit to either one, alone, still fails a test.
+func TestTypeConstantsWithNoLeafEquivalent(t *testing.T) {
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"authentication_error", typeAuthentication, "authentication_error"},
+		{"not_found_error", typeNotFound, "not_found_error"},
+		{"rate_limit_error", typeRateLimit, "rate_limit_error"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.got != c.want {
+				t.Errorf("constant = %q, want %q", c.got, c.want)
+			}
+		})
+	}
+}
