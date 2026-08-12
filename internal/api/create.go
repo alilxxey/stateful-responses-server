@@ -166,17 +166,24 @@ func jsonFieldPresent(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && string(trimmed) != "null"
 }
 
-// createResponse serves POST /v1/responses. Only the request's own
-// identity and shape are handled here; turning a validated request into an
-// upstream call and a response object is work later milestones add to this
-// function, not a rewrite of it.
+// createResponse serves POST /v1/responses. Identity and shape are settled
+// here, then dispatched by req.Stream: create_sync.go's createSync answers a
+// stream:false call in full, while a streaming one still gets the 501 this
+// whole handler used to answer unconditionally, until the streaming path has
+// its own place to dispatch to.
 func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.ownerFor(w, r); !ok {
+	ownerID, bearer, ok := s.ownerFor(w, r)
+	if !ok {
 		return
 	}
-	if _, apiErr := s.decodeCreate(r); apiErr != nil {
+	req, apiErr := s.decodeCreate(r)
+	if apiErr != nil {
 		apiErr.write(w)
 		return
 	}
-	writeNotImplemented(w, "POST /v1/responses")
+	if req.Stream {
+		writeNotImplemented(w, "POST /v1/responses")
+		return
+	}
+	s.createSync(w, r, ownerID, bearer, req)
 }
