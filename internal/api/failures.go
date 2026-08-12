@@ -57,13 +57,22 @@ func errNotFound() *apiError {
 
 // errBadRequest builds a 400 naming param, or naming nothing when param is
 // empty: see write's own comment for what that empty string becomes on the
-// wire.
+// wire. code is left unset on purpose, which renders as null the same way
+// param does when empty: the real API leaves code null on a 400 with no
+// more specific classification, and CodeInvalidRequest is textually
+// identical to ErrorTypeInvalidRequest, so setting it here would only ever
+// repeat what type already said. A validation failure this build names for
+// itself - a parameter this milestone does not implement, say - still gets
+// no code of its own for the same reason errors.go's closed enum exists at
+// all: inventing one here would start a second, build-specific vocabulary
+// next to the real one. Callers with an actual OpenAI code to report (the
+// 401 path's invalid_api_key, for instance) go through their own
+// constructor instead of this one.
 func errBadRequest(message, param string) *apiError {
 	return &apiError{
 		status:  http.StatusBadRequest,
 		message: message,
 		errType: ErrorTypeInvalidRequest,
-		code:    CodeInvalidRequest,
 		param:   param,
 	}
 }

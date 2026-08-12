@@ -18,6 +18,11 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
 
+// goodBearer is the one credential newAuthedTestServer accepts, shared by
+// every test that needs a request to clear ownerFor without that
+// credential itself being what the test is about.
+const goodBearer = "good-token"
+
 // decodeCreateRequest builds a POST /v1/responses request carrying body,
 // with a requestState attached exactly the way accessLog attaches one in
 // production (see context.go), so a test can read back what markStore,
@@ -28,6 +33,40 @@ func decodeCreateRequest(body string) (*http.Request, *requestState) {
 	ctx := withRequestState(context.Background(), st)
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)).WithContext(ctx)
 	return req, st
+}
+
+// newAuthedTestServer builds a *Server whose only accepted credential is
+// goodBearer, for a test that needs ownerFor to succeed on the way to
+// exercising decodeCreate or the response createResponse itself writes.
+func newAuthedTestServer(t *testing.T, maxRequestBytes int64) *Server {
+	t.Helper()
+	authenticator, err := auth.NewStatic(map[string]string{goodBearer: "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	return New(Deps{Auth: authenticator, MaxRequestBytes: maxRequestBytes})
+}
+
+// serveCreateResponseWithState drives the real, router-wired createResponse
+// handler with a valid bearer credential already attached, rather than
+// decodeCreate's own rendering in isolation, so a test asserting on the
+// wire shape it produces exercises the full dispatch (ownerFor then
+// decodeCreate, in that order) instead of a copy of it. The requestState is
+// returned for the rare test that also needs to read back what a marker
+// call recorded.
+func serveCreateResponseWithState(s *Server, body string) (*httptest.ResponseRecorder, *requestState) {
+	st := &requestState{}
+	ctx := withRequestState(context.Background(), st)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+goodBearer)
+	rec := httptest.NewRecorder()
+	s.createResponse(rec, req)
+	return rec, st
+}
+
+func serveCreateResponse(s *Server, body string) *httptest.ResponseRecorder {
+	rec, _ := serveCreateResponseWithState(s, body)
+	return rec
 }
 
 // assertErrorEnvelope asserts every field of an OpenAI-shaped error body,
@@ -78,56 +117,49 @@ func writeAPIError(t *testing.T, apiErr *apiError) *httptest.ResponseRecorder {
 	return rec
 }
 
-// --- decodeCreate ---
+// --- decodeCreate, exercised through the real handler wherever a test only
+// needs the wire shape of the response and not decodeCreate's own return
+// value ---
 
 func TestDecodeCreateRejectsOversizedBody(t *testing.T) {
-	s := New(Deps{MaxRequestBytes: 32})
+	s := newAuthedTestServer(t, 32)
 	body := `{"model":"` + strings.Repeat("x", 64) + `"}`
-	req, _ := decodeCreateRequest(body)
 
-	got, apiErr := s.decodeCreate(req)
-	if got != nil {
-		t.Fatalf("decodeCreate(...) createRequest = %+v, want nil on failure", got)
-	}
-	rec := writeAPIError(t, apiErr)
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+	rec := serveCreateResponse(s, body)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"Request body is too large.", "")
 }
 
 func TestDecodeCreateRejectsMissingModel(t *testing.T) {
-	s := New(Deps{MaxRequestBytes: 1 << 20})
-	req, _ := decodeCreateRequest(`{"input":"hello"}`)
+	s := newAuthedTestServer(t, 1<<20)
 
-	_, apiErr := s.decodeCreate(req)
-	rec := writeAPIError(t, apiErr)
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+	rec := serveCreateResponse(s, `{"input":"hello"}`)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"Missing required parameter: 'model'.", "model")
 }
 
 func TestDecodeCreateRejectsPreviousResponseIDWithConversation(t *testing.T) {
-	s := New(Deps{MaxRequestBytes: 1 << 20})
-	req, _ := decodeCreateRequest(`{"model":"m","previous_response_id":"resp_1","conversation":"conv_1"}`)
+	s := newAuthedTestServer(t, 1<<20)
 
-	_, apiErr := s.decodeCreate(req)
-	rec := writeAPIError(t, apiErr)
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+	rec := serveCreateResponse(s, `{"model":"m","previous_response_id":"resp_1","conversation":"conv_1"}`)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"'previous_response_id' and 'conversation' are mutually exclusive.", "conversation")
 }
 
 func TestDecodeCreateRejectsConversationAlone(t *testing.T) {
-	s := New(Deps{MaxRequestBytes: 1 << 20})
-	req, _ := decodeCreateRequest(`{"model":"m","conversation":"conv_1"}`)
+	s := newAuthedTestServer(t, 1<<20)
 
-	_, apiErr := s.decodeCreate(req)
-	rec := writeAPIError(t, apiErr)
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+	rec := serveCreateResponse(s, `{"model":"m","conversation":"conv_1"}`)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"'conversation' is not implemented by this build.", "conversation")
 }
 
 // TestDecodeCreateTreatsNullConversationAsAbsent pins jsonFieldPresent's own
 // reason for existing: a client that sends an explicit "conversation":null
 // is making the same claim as one that omits the field, and must not be
-// rejected as if it had asked for the unimplemented feature.
+// rejected as if it had asked for the unimplemented feature. It calls
+// decodeCreate directly because the assertion is about Req.Model, which the
+// handler's own response never exposes.
 func TestDecodeCreateTreatsNullConversationAsAbsent(t *testing.T) {
 	s := New(Deps{MaxRequestBytes: 1 << 20})
 	req, _ := decodeCreateRequest(`{"model":"m","conversation":null}`)
@@ -142,19 +174,19 @@ func TestDecodeCreateTreatsNullConversationAsAbsent(t *testing.T) {
 }
 
 func TestDecodeCreateRejectsBackground(t *testing.T) {
-	s := New(Deps{MaxRequestBytes: 1 << 20})
-	req, _ := decodeCreateRequest(`{"model":"m","background":true}`)
+	s := newAuthedTestServer(t, 1<<20)
 
-	_, apiErr := s.decodeCreate(req)
-	rec := writeAPIError(t, apiErr)
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+	rec := serveCreateResponse(s, `{"model":"m","background":true}`)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"'background' is not implemented by this build.", "background")
 }
 
 // TestDecodeCreateAcceptsValidBodyAndMarksStoreStreamingAndItems is the
 // well-formed case every rejection test above is measured against: it must
 // decode without error, parse every input item, and mark store/streaming
-// with the exact values the caller sent - not merely non-zero ones.
+// with the exact values the caller sent - not merely non-zero ones. It
+// calls decodeCreate directly because the assertions are about the decoded
+// createRequest, which createResponse's own response never exposes.
 func TestDecodeCreateAcceptsValidBodyAndMarksStoreStreamingAndItems(t *testing.T) {
 	s := New(Deps{MaxRequestBytes: 1 << 20})
 	body := `{"model":"gpt-mini","store":false,"stream":true,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}`
@@ -217,14 +249,15 @@ func TestDecodeCreateDefaultsStoreToTrue(t *testing.T) {
 // TestDecodeCreateStoreStreamingStayUnsetOnUnparsableBody proves the other
 // half of the "mark as soon as known" rule: a body that never successfully
 // decodes at all must leave store and streaming unset, not guessed false,
-// because nothing about them was ever actually learned.
+// because nothing about them was ever actually learned. Driven through the
+// real handler, with the authentication that must succeed first for
+// decodeCreate to run at all.
 func TestDecodeCreateStoreStreamingStayUnsetOnUnparsableBody(t *testing.T) {
-	s := New(Deps{MaxRequestBytes: 1 << 20})
-	req, st := decodeCreateRequest(`not json at all`)
+	s := newAuthedTestServer(t, 1<<20)
 
-	_, apiErr := s.decodeCreate(req)
-	if apiErr == nil {
-		t.Fatal("decodeCreate(...) apiErr = nil, want a 400 for a non-JSON body")
+	rec, st := serveCreateResponseWithState(s, `not json at all`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusBadRequest, rec.Body.String())
 	}
 	if _, ok := st.storeSnapshot(); ok {
 		t.Fatal("storeSnapshot() ok = true, want false: a body that never parsed must never have decided store")
@@ -238,7 +271,9 @@ func TestDecodeCreateStoreStreamingStayUnsetOnUnparsableBody(t *testing.T) {
 // the drift callback translate.ParseOptions exposes: an input item of a type
 // translate does not model must be counted through obs.UnknownItemTypeTotal,
 // not silently dropped. It reads the metric by delta, since the registry is
-// process-global and shared with every other test in this package.
+// process-global and shared with every other test in this package. It calls
+// decodeCreate directly because the assertion needs InputItems, which the
+// handler's own response never exposes.
 func TestDecodeCreateWiresUnknownItemTypeMetric(t *testing.T) {
 	s := New(Deps{MaxRequestBytes: 1 << 20})
 	const futureType = "future_tool_result_v9"
@@ -263,11 +298,18 @@ func TestDecodeCreateWiresUnknownItemTypeMetric(t *testing.T) {
 	}
 }
 
-// TestDecodeCreateAcceptsDuplicateKeysLastWins pins the hostile-input case
-// of a body repeating one top-level key: Go's own decoder resolves it by
-// last-value-wins for both StripInput's token walk and json.Unmarshal, and
-// this is the one place that resolution is actually observable end to end.
-func TestDecodeCreateAcceptsDuplicateKeysLastWins(t *testing.T) {
+// TestDecodeCreateDuplicateKeysRawPreservesBothDecodeResolvesLast pins two
+// facts about a body that repeats one top-level key, and they disagree on
+// purpose: StripInput's token walk has no dedup logic at all, so Raw carries
+// every occurrence exactly as the caller sent it, while json.Unmarshal into
+// the typed struct - the one place this layer settles on a single meaning -
+// resolves the same repetition to whichever occurrence came last, matching
+// both Go's own decoder and the reference API. Raw's own doc comment states
+// this as the reason nothing may re-parse Raw expecting it to agree with
+// Req; this test is what pins that on the actual bytes rather than only on
+// Req.Model, which cannot tell "Raw agrees" from "Raw silently disagrees"
+// apart.
+func TestDecodeCreateDuplicateKeysRawPreservesBothDecodeResolvesLast(t *testing.T) {
 	s := New(Deps{MaxRequestBytes: 1 << 20})
 	req, _ := decodeCreateRequest(`{"model":"first","model":"second"}`)
 
@@ -276,14 +318,35 @@ func TestDecodeCreateAcceptsDuplicateKeysLastWins(t *testing.T) {
 		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil", apiErr)
 	}
 	if got.Req.Model != "second" {
-		t.Fatalf("Req.Model = %q, want %q (last duplicate key wins)", got.Req.Model, "second")
+		t.Fatalf("Req.Model = %q, want %q: json.Unmarshal must resolve the repeated key to its last occurrence", got.Req.Model, "second")
 	}
+	wantRaw := `{"model":"first","model":"second"}`
+	if string(got.Raw) != wantRaw {
+		t.Fatalf("Raw = %s, want %s: StripInput must preserve every occurrence of a repeated key, not only the one Req resolved to", got.Raw, wantRaw)
+	}
+}
+
+// TestDecodeCreateDuplicateKeysDisagreeingTypeRejected is the hostile sibling
+// of the last-wins case above: two occurrences of the same key whose values
+// disagree in JSON type, not merely in value, still leave the whole body a
+// well-formed JSON object (StripInput's own gate has nothing to reject), so
+// the failure surfaces exactly where a single wrong-typed field already
+// does, at json.Unmarshal.
+func TestDecodeCreateDuplicateKeysDisagreeingTypeRejected(t *testing.T) {
+	s := newAuthedTestServer(t, 1<<20)
+
+	rec := serveCreateResponse(s, `{"model":"m","store":true,"store":"not a bool"}`)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
+		"Request body could not be parsed.", "")
 }
 
 // TestDecodeCreateHostileBodies exercises the shapes decodeCreate must
 // reject with a 400 rather than panicking or hanging: not JSON at all, a
 // document truncated mid-object, a well-formed JSON value whose top level
-// is not an object, and a field present but of the wrong JSON type.
+// is not an object, and a field present but of the wrong JSON type. Driven
+// through the real, router-wired createResponse handler rather than
+// decodeCreate in isolation, so what is asserted is the response a caller
+// actually receives.
 func TestDecodeCreateHostileBodies(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -295,23 +358,23 @@ func TestDecodeCreateHostileBodies(t *testing.T) {
 		{"top level array", `[1,2,3]`, "Request body must be a JSON object."},
 		{"top level string", `"just a string"`, "Request body must be a JSON object."},
 		{"top level number", `42`, "Request body must be a JSON object."},
+		{"empty body", ``, "Request body must be a JSON object."},
 		{"model wrong type", `{"model": 123}`, "Request body could not be parsed."},
 		{"store wrong type", `{"model": "m", "store": "yes"}`, "Request body could not be parsed."},
 	}
-	s := New(Deps{MaxRequestBytes: 1 << 20})
+	s := newAuthedTestServer(t, 1<<20)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			req, _ := decodeCreateRequest(c.body)
-			_, apiErr := s.decodeCreate(req)
-			rec := writeAPIError(t, apiErr)
-			assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest, c.message, "")
+			rec := serveCreateResponse(s, c.body)
+			assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "", c.message, "")
 		})
 	}
 }
 
 // TestDecodeCreateStripsInputFromRaw proves Raw is what StripInput promises:
 // every field byte-for-byte except input, which is dropped, not the whole
-// body handed through untouched.
+// body handed through untouched. It calls decodeCreate directly because the
+// assertion needs Raw, which the handler's own response never exposes.
 func TestDecodeCreateStripsInputFromRaw(t *testing.T) {
 	s := New(Deps{MaxRequestBytes: 1 << 20})
 	req, _ := decodeCreateRequest(`{"model":"m","input":[{"role":"user","content":"hi"}],"store":false}`)
@@ -339,11 +402,7 @@ func TestDecodeCreateStripsInputFromRaw(t *testing.T) {
 // --- ownerFor ---
 
 func TestOwnerForRejectsMissingCredential(t *testing.T) {
-	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
-	if err != nil {
-		t.Fatalf("auth.NewStatic: %v", err)
-	}
-	s := New(Deps{Auth: authenticator})
+	s := newAuthedTestServer(t, 0)
 
 	st := &requestState{}
 	ctx := withRequestState(context.Background(), st)
@@ -366,11 +425,7 @@ func TestOwnerForRejectsMissingCredential(t *testing.T) {
 }
 
 func TestOwnerForRejectsWrongCredential(t *testing.T) {
-	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
-	if err != nil {
-		t.Fatalf("auth.NewStatic: %v", err)
-	}
-	s := New(Deps{Auth: authenticator})
+	s := newAuthedTestServer(t, 0)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	req.Header.Set("Authorization", "Bearer wrong-token")
@@ -385,16 +440,12 @@ func TestOwnerForRejectsWrongCredential(t *testing.T) {
 }
 
 func TestOwnerForAcceptsValidCredentialAndMarksOwner(t *testing.T) {
-	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
-	if err != nil {
-		t.Fatalf("auth.NewStatic: %v", err)
-	}
-	s := New(Deps{Auth: authenticator})
+	s := newAuthedTestServer(t, 0)
 
 	st := &requestState{}
 	ctx := withRequestState(context.Background(), st)
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
-	req.Header.Set("Authorization", "Bearer good-token")
+	req.Header.Set("Authorization", "Bearer "+goodBearer)
 	rec := httptest.NewRecorder()
 
 	ownerID, bearer, ok := s.ownerFor(rec, req)
@@ -404,32 +455,27 @@ func TestOwnerForAcceptsValidCredentialAndMarksOwner(t *testing.T) {
 	if ownerID != "owner-1" {
 		t.Fatalf("ownerID = %q, want %q", ownerID, "owner-1")
 	}
-	if bearer != "good-token" {
-		t.Fatalf("bearer = %q, want %q", bearer, "good-token")
+	if bearer != goodBearer {
+		t.Fatalf("bearer = %q, want %q", bearer, goodBearer)
 	}
 	if rec.Body.Len() != 0 {
 		t.Fatalf("body = %q, want empty: ownerFor must not write anything on success", rec.Body.String())
 	}
 
 	gotOwner, gotBearer := st.ownerSnapshot()
-	if gotOwner != "owner-1" || gotBearer != "good-token" {
-		t.Fatalf("ownerSnapshot() = (%q, %q), want (%q, %q)", gotOwner, gotBearer, "owner-1", "good-token")
+	if gotOwner != "owner-1" || gotBearer != goodBearer {
+		t.Fatalf("ownerSnapshot() = (%q, %q), want (%q, %q)", gotOwner, gotBearer, "owner-1", goodBearer)
 	}
 }
 
 // --- createResponse (the wired handler) ---
 
-// TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding exercises
-// the real, router-wired handler rather than decodeCreate or ownerFor in
-// isolation, and pins that authentication runs first: an oversized,
-// malformed body must still answer 401, not a decode failure, when the
-// caller was never authenticated in the first place.
+// TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding pins that
+// authentication runs first: an oversized, malformed body must still answer
+// 401, not a decode failure, when the caller was never authenticated in the
+// first place.
 func TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding(t *testing.T) {
-	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
-	if err != nil {
-		t.Fatalf("auth.NewStatic: %v", err)
-	}
-	s := New(Deps{Auth: authenticator, MaxRequestBytes: 1 << 20})
+	s := newAuthedTestServer(t, 1<<20)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`not even json`))
 	rec := httptest.NewRecorder()
@@ -444,19 +490,10 @@ func TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding(t *testing.T)
 // second half of the handler's composition: once ownerFor succeeds,
 // decodeCreate's own failure reaches the client unchanged.
 func TestCreateResponseHandlerRejectsInvalidBodyOnceAuthenticated(t *testing.T) {
-	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
-	if err != nil {
-		t.Fatalf("auth.NewStatic: %v", err)
-	}
-	s := New(Deps{Auth: authenticator, MaxRequestBytes: 1 << 20})
+	s := newAuthedTestServer(t, 1<<20)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"hi"}`))
-	req.Header.Set("Authorization", "Bearer good-token")
-	rec := httptest.NewRecorder()
-
-	s.createResponse(rec, req)
-
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest,
+	rec := serveCreateResponse(s, `{"input":"hi"}`)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"Missing required parameter: 'model'.", "model")
 }
 
@@ -466,18 +503,9 @@ func TestCreateResponseHandlerRejectsInvalidBodyOnceAuthenticated(t *testing.T) 
 // built yet. This must change the moment a later milestone wires actual
 // generation into this handler.
 func TestCreateResponseHandlerAnswersNotImplementedOnceValid(t *testing.T) {
-	authenticator, err := auth.NewStatic(map[string]string{"good-token": "owner-1"})
-	if err != nil {
-		t.Fatalf("auth.NewStatic: %v", err)
-	}
-	s := New(Deps{Auth: authenticator, MaxRequestBytes: 1 << 20})
+	s := newAuthedTestServer(t, 1<<20)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"m"}`))
-	req.Header.Set("Authorization", "Bearer good-token")
-	rec := httptest.NewRecorder()
-
-	s.createResponse(rec, req)
-
+	rec := serveCreateResponse(s, `{"model":"m"}`)
 	assertErrorEnvelope(t, rec, http.StatusNotImplemented, ErrorTypeServer, CodeServerError,
 		"POST /v1/responses is not implemented by this build", "")
 }
@@ -486,10 +514,10 @@ func TestCreateResponseHandlerAnswersNotImplementedOnceValid(t *testing.T) {
 
 func TestAPIErrorWriteRendersFullEnvelope(t *testing.T) {
 	rec := writeAPIError(t, errBadRequest("bad thing happened", "model"))
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest, "bad thing happened", "model")
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "", "bad thing happened", "model")
 
 	rec = writeAPIError(t, errBadRequest("bad thing happened", ""))
-	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, CodeInvalidRequest, "bad thing happened", "")
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "", "bad thing happened", "")
 
 	rec = writeAPIError(t, errNotFound())
 	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
@@ -500,6 +528,29 @@ func TestAPIErrorWriteRendersFullEnvelope(t *testing.T) {
 
 	rec = writeAPIError(t, errUnauthorized("nope"))
 	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey, "nope", "")
+}
+
+// TestErrBadRequestCodeIsAlwaysNull pins the deliberate choice behind every
+// 400 this layer produces: a validation failure with no established OpenAI
+// code renders code as null on the wire, never as a value that just repeats
+// type. param is still present, proving the two fields are independent -
+// this is about code specifically, not about errBadRequest losing param.
+func TestErrBadRequestCodeIsAlwaysNull(t *testing.T) {
+	rec := writeAPIError(t, errBadRequest("irrelevant text for this check", "some_param"))
+
+	var env ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if env.Error.Code != nil {
+		t.Fatalf("error.code = %q, want null: errBadRequest must never duplicate type into code", *env.Error.Code)
+	}
+	if env.Error.Type != "invalid_request_error" {
+		t.Fatalf("error.type = %q, want %q", env.Error.Type, "invalid_request_error")
+	}
+	if env.Error.Param == nil || *env.Error.Param != "some_param" {
+		t.Fatalf("error.param = %v, want %q", env.Error.Param, "some_param")
+	}
 }
 
 func TestErrorFromStoreMapsNotFoundTo404(t *testing.T) {

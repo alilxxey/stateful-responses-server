@@ -21,6 +21,15 @@ type createRequest struct {
 	// byte otherwise: see translate.StripInput's own doc comment for why
 	// input, routinely the largest field in the body, is not stored a
 	// second time on top of the items it was already parsed into.
+	//
+	// Raw is audit material, not a second source of meaning: it can contain
+	// bytes Req does not agree with, most visibly a key repeated with two
+	// different values, which StripInput passes through verbatim while
+	// json.Unmarshal resolves the same repetition to whichever occurrence
+	// came last when it built Req. Nothing in this service may parse Raw a
+	// second time expecting it to agree field for field with Req or
+	// InputItems; the validated meaning of a request lives in those two,
+	// never in Raw.
 	Raw        []byte
 	Req        *translate.ResponseRequest
 	InputItems []translate.Item
