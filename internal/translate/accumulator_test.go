@@ -1,6 +1,7 @@
 package translate
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -11,6 +12,13 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 )
+
+// typesEventsSource is types_events.go's own text, embedded at BUILD time
+// (not read at runtime) — see TestNoRefusalEventFamilyDeclaredInTypesEvents
+// for why that distinction is load-bearing for this specific pin.
+//
+//go:embed types_events.go
+var typesEventsSource string
 
 // --- helpers required by the brief ---
 
@@ -2187,5 +2195,50 @@ func TestToolDeltaTwoIndexlessFragmentsMergeAcceptedRisk(t *testing.T) {
 	}
 	if call.Arguments != "ab" {
 		t.Errorf("merged arguments = %q, want %q (both fragments concatenated)", call.Arguments, "ab")
+	}
+}
+
+// --- fix round 3: the REFUSAL section's own cross-file premise, pinned ---
+
+// TestChatDeltaHasNoRefusalField is the twin of
+// TestChatRequestHasNoChoiceCountField, for the REFUSAL section's own
+// premise, per CROSS-FILE JUSTIFICATIONS: it argues from ChatDelta naming
+// no field for a streamed refusal fragment. If ChatDelta ever gains one,
+// this test fails immediately rather than the doc comment quietly
+// outliving its own premise — and outliving it here would be worse than
+// silent: textDelta's empty-content no-op would start silently dropping a
+// refusal-only fragment the moment someone wired the new field straight
+// into textDelta's content parameter, exactly the footgun the doc comment
+// already warns against.
+func TestChatDeltaHasNoRefusalField(t *testing.T) {
+	typ := reflect.TypeOf(ChatDelta{})
+	for i := 0; i < typ.NumField(); i++ {
+		name := strings.Split(typ.Field(i).Tag.Get("json"), ",")[0]
+		if name == "refusal" {
+			t.Fatalf("ChatDelta gained a %q field: the doc comment's REFUSAL section argues from its absence and must be revisited — wire it through its own explicit call into whatever ensures a message is open, never through textDelta's content parameter as-is (see the doc comment's own warning) — now that the premise no longer holds", name)
+		}
+	}
+}
+
+// TestNoRefusalEventFamilyDeclaredInTypesEvents pins the SECOND half of the
+// REFUSAL section's premise, which TestChatDeltaHasNoRefusalField alone
+// does not cover: "no refusal event family declared in types_events.go at
+// all." A refusal event family is a set of new EventXxx constants and/or
+// payload structs, not one named field, so this checks that file's own
+// source text directly via typesEventsSource (a //go:embed of the file
+// itself, deliberately NOT an os.ReadFile-at-runtime lookup: embedding
+// resolves at BUILD time through the same file view the compiler uses,
+// which is what makes this pin actually observe a source change made
+// through a build-time overlay — a runtime filesystem read of the file's
+// real on-disk path would silently miss exactly that case, reading past
+// the overlay back to the tracked file underneath it, which is worse than
+// not having the pin: a check that looks like it verified something and
+// did not is the failure mode CROSS-FILE JUSTIFICATIONS exists to prevent).
+// Any mention of "refusal" anywhere in types_events.go — a constant, a
+// type name, even a comment planning one — is exactly the signal this
+// premise needs revisiting, regardless of what a future author calls it.
+func TestNoRefusalEventFamilyDeclaredInTypesEvents(t *testing.T) {
+	if strings.Contains(strings.ToLower(typesEventsSource), "refusal") {
+		t.Fatalf("types_events.go now mentions %q: the doc comment's REFUSAL section argues from there being no refusal event family declared there at all, and must be revisited now that the premise no longer holds", "refusal")
 	}
 }

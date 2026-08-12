@@ -269,7 +269,14 @@ type callState struct {
 // family declared in types_events.go at all, but is still owed work: a
 // client that streams a refusal token by token, rather than receiving it
 // only once the item closes, needs a delta event family this half does not
-// have and does not invent.
+// have and does not invent. Per CROSS-FILE JUSTIFICATIONS above, BOTH
+// halves of this premise are pinned, not merely asserted:
+// TestChatDeltaHasNoRefusalField fails the instant ChatDelta gains a
+// "refusal" field, and TestNoRefusalEventFamilyDeclaredInTypesEvents fails
+// the instant types_events.go so much as mentions "refusal" anywhere in its
+// source — a stricter check than one specific constant name, since a new
+// event family could arrive under any name and this still needs to be
+// revisited regardless of what the author called it.
 //
 // Whoever wires a real refusal field into ChatDelta must NOT simply pass it
 // to textDelta's content parameter: textDelta's empty-content check (see
