@@ -669,8 +669,8 @@ func TestGoldenTextPlain(t *testing.T) {
 		wantEventOutputItemDone,
 	})
 
-	if got := acc.FinishReason(); got != FinishStop {
-		t.Errorf("FinishReason() = %q, want %q", got, FinishStop)
+	if got := acc.FinishReason(); got != wantFinishStop {
+		t.Errorf("FinishReason() = %q, want %q", got, wantFinishStop)
 	}
 
 	wantUsage := Usage{
