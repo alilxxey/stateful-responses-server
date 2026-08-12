@@ -91,6 +91,7 @@ type syncStore struct {
 	created  []store.NewResponse
 	statuses []store.StatusUpdate
 	blobs    []store.PrefixBlob
+	items    []store.Item
 	done     chan struct{}
 }
 
@@ -105,7 +106,16 @@ func (s *syncStore) CreateResponse(_ context.Context, in store.NewResponse) (sto
 	return store.Response{ID: in.ID, OwnerID: in.OwnerID, Status: in.Status}, nil
 }
 
-func (s *syncStore) AppendItems(_ context.Context, _ []store.Item) error { return nil }
+// AppendItems records every row it is called with, not merely that it was
+// called: a caller that persists a stored turn's own output must be able to
+// tell that its own item rows - not merely its terminal status or its
+// materialised prefix blob - actually reached the store.
+func (s *syncStore) AppendItems(_ context.Context, items []store.Item) error {
+	s.mu.Lock()
+	s.items = append(s.items, items...)
+	s.mu.Unlock()
+	return nil
+}
 
 func (s *syncStore) SetResponseUsage(_ context.Context, _, _ string, _ json.RawMessage) error {
 	return nil
@@ -165,6 +175,12 @@ func (s *syncStore) createdResponses() []store.NewResponse {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]store.NewResponse(nil), s.created...)
+}
+
+func (s *syncStore) appendedItems() []store.Item {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]store.Item(nil), s.items...)
 }
 
 // --- the whole path, over real HTTP, against the scriptable fake upstream ---

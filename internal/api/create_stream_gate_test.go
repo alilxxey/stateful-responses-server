@@ -1,6 +1,9 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/auth"
+	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
@@ -31,17 +35,39 @@ import (
 // not a sleep: this test knows the call is genuinely mid-flight because the
 // fake upstream handler itself says so, not because it waited long enough
 // and hoped.
+//
+// The streaming probe itself now runs against a real, quick-answering
+// streaming model (fakeupstream.ModelText) rather than the 501 stub this
+// test predates: the two calls share one upstream client, so the slow
+// handler below only holds a request open for the model this test names
+// explicitly ("slow-model"), and delegates every other model - including
+// the streaming probe's own - to a real fakeupstream.Server underneath.
 func TestCreateResponseNonStreamingCreateNeverConsumesAStreamSlot(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
 
+	fake := fakeupstream.Default()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		close(started)
-		<-release
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var env struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &env)
+		if env.Model == "slow-model" {
+			close(started)
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		fake.ServeHTTP(w, r)
 	})
 	hs := httptest.NewServer(mux)
 	t.Cleanup(hs.Close)
@@ -107,7 +133,8 @@ func TestCreateResponseNonStreamingCreateNeverConsumesAStreamSlot(t *testing.T) 
 
 	rejectedBefore := obstest.CounterValue(t, "stream_terminations_total", map[string]string{"reason": obs.TerminationRejectedOverLimit})
 
-	streamReq, err := http.NewRequest(http.MethodPost, hsRouter.URL+"/v1/responses", strings.NewReader(`{"model":"m","stream":true}`))
+	streamBodyReq := fmt.Sprintf(`{"model":%q,"store":false,"stream":true,"input":"hi"}`, fakeupstream.ModelText)
+	streamReq, err := http.NewRequest(http.MethodPost, hsRouter.URL+"/v1/responses", strings.NewReader(streamBodyReq))
 	if err != nil {
 		t.Fatalf("build streaming request: %v", err)
 	}
@@ -122,9 +149,12 @@ func TestCreateResponseNonStreamingCreateNeverConsumesAStreamSlot(t *testing.T) 
 	if streamRes.StatusCode == http.StatusTooManyRequests {
 		t.Fatalf("streaming request rejected with 429 while only a non-streaming create was in flight (body=%s)", streamBody)
 	}
-	if streamRes.StatusCode != http.StatusNotImplemented {
-		t.Fatalf("streaming request status = %d, want %d (the gate must have admitted it; streaming itself is still a 501 stub) (body=%s)",
-			streamRes.StatusCode, http.StatusNotImplemented, streamBody)
+	if streamRes.StatusCode != http.StatusOK {
+		t.Fatalf("streaming request status = %d, want %d (the gate must have admitted it, and the stream itself must complete normally) (body=%s)",
+			streamRes.StatusCode, http.StatusOK, streamBody)
+	}
+	if !bytes.Contains(streamBody, []byte("response.completed")) {
+		t.Fatalf("streaming response body never carried a response.completed event: %s", streamBody)
 	}
 
 	rejectedAfter := obstest.CounterValue(t, "stream_terminations_total", map[string]string{"reason": obs.TerminationRejectedOverLimit})

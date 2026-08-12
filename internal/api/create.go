@@ -168,9 +168,8 @@ func jsonFieldPresent(raw json.RawMessage) bool {
 
 // createResponse serves POST /v1/responses. Identity and shape are settled
 // here, then dispatched by req.Stream: create_sync.go's createSync answers a
-// stream:false call in full, while a streaming one still gets the 501 this
-// whole handler used to answer unconditionally, until the streaming path has
-// its own place to dispatch to.
+// stream:false call in full, create_stream.go's createStreaming a stream:true
+// one.
 //
 // The stream slot is acquired here, on this branch only, not by a route-level
 // middleware: whether this request streams is not knowable until decodeCreate
@@ -180,9 +179,13 @@ func jsonFieldPresent(raw json.RawMessage) bool {
 // call, turning away a genuine streaming client while active_streams (the
 // documented autoscaling signal) read a number with no open stream behind it.
 // Acquiring here instead means the non-streaming branch below never touches
-// the gate at all. Release happens in the same instant as this branch's own
-// 501 today, via defer; once this answers a real stream instead, the release
-// must move with it to wherever the stream actually ends, not stay here.
+// the gate at all. Release is createStreaming's own responsibility, not a
+// defer here: that function runs synchronously against this same
+// ResponseWriter and does not return until its own emitter has closed the
+// stream, so releasing inside it - after the stream has genuinely ended,
+// never merely once a handler happened to return - is releasing at exactly
+// the same point a defer registered here would, with the added benefit of
+// staying next to the emitter it is actually paired with.
 func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
 	ownerID, bearer, ok := s.ownerFor(w, r)
 	if !ok {
@@ -197,8 +200,7 @@ func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
 		if !s.deps.Streams.TryAcquireOrReject(w) {
 			return
 		}
-		defer s.deps.Streams.Release()
-		writeNotImplemented(w, "POST /v1/responses")
+		s.createStreaming(w, r, ownerID, bearer, req)
 		return
 	}
 	s.createSync(w, r, ownerID, bearer, req)

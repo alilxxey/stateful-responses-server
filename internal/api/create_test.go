@@ -497,20 +497,12 @@ func TestCreateResponseHandlerRejectsInvalidBodyOnceAuthenticated(t *testing.T) 
 		"Missing required parameter: 'model'.", "model")
 }
 
-// TestCreateResponseHandlerAnswersNotImplementedForStreaming documents
-// today's deliberately incomplete end state: a streaming request that is
-// both authenticated and shaped correctly still gets 501, because the
-// streaming path has nowhere to dispatch to yet. This must change the
-// moment a later milestone wires SSE generation into this handler. The
-// stream:false counterpart is create_sync_test.go's own suite, since a
-// valid non-streaming request now reaches createSync in full.
-func TestCreateResponseHandlerAnswersNotImplementedForStreaming(t *testing.T) {
-	s := newAuthedTestServer(t, 1<<20)
-
-	rec := serveCreateResponse(s, `{"model":"m","stream":true}`)
-	assertErrorEnvelope(t, rec, http.StatusNotImplemented, ErrorTypeServer, CodeServerError,
-		"POST /v1/responses is not implemented by this build", "")
-}
+// createResponse's own streaming dispatch (req.Stream == true, once
+// decodeCreate and the stream gate have both accepted the request) is
+// covered by create_stream_test.go's suite, which drives createStreaming
+// end to end against a real upstream rather than asserting on a stub
+// answer here; the stream:false counterpart is create_sync_test.go's own
+// suite.
 
 // --- failures.go ---
 
