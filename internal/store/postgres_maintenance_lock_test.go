@@ -211,3 +211,134 @@ func TestRunMaintenanceLockedAppliesMaintenanceTimeoutNotPoolTimeout(t *testing.
 		t.Fatalf("runMaintenanceLocked error = %v, want a Postgres query_canceled error from statement_timeout", err)
 	}
 }
+
+// TestSharedRetentionLockKeyExcludesBothOperations proves DropExpiredPartitions
+// and DeleteExpiredConversations actually contend for the same advisory lock
+// key, not merely that the source names lockKeyRetention in both places. A
+// comment asserting a shared key is not evidence a shared key is really
+// used: this holds lockKeyRetention via the same primitive
+// TestRunMaintenanceLockedExcludesConcurrentCallers already proves excludes a
+// second caller, then calls both real store methods against genuine
+// candidate rows/partitions while the lock is held, and again once it is
+// released, so "returned nothing because the lock was unavailable" and
+// "returned nothing because there was nothing to do" cannot be confused with
+// each other for either operation.
+func TestSharedRetentionLockKeyExcludesBothOperations(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+
+	pg, err := OpenPostgres(ctx, PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	t.Cleanup(pg.Close)
+
+	// A genuine drop candidate: a partition for a month over 24h in the
+	// past. srs_create_month_partition is called directly (the same
+	// function EnsurePartitions itself calls) rather than through
+	// EnsurePartitions, which only ever creates partitions at or after the
+	// current month.
+	const owner = "owner-shared-retention-lock"
+	pastMonth := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
+	var partitionName string
+	if err := pg.pool.QueryRow(ctx, "select srs_create_month_partition('responses', $1::date)", pastMonth).Scan(&partitionName); err != nil {
+		t.Fatalf("seed old partition: %v", err)
+	}
+	t.Cleanup(func() {
+		if partitionName != "" {
+			_, _ = pg.pool.Exec(context.Background(), "drop table if exists "+pgIdent(partitionName))
+		}
+	})
+	if partitionName == "" {
+		t.Fatalf("srs_create_month_partition('responses', %s) returned no name; a partition for this month may already exist from a previous run", pastMonth)
+	}
+
+	// A genuine delete candidate for DeleteExpiredConversations.
+	conv, err := pg.CreateConversation(ctx, NewConversation{
+		ID: "conv-shared-retention-lock", OwnerID: owner, CreatedAt: time.Now().Add(-48 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteConversation(context.Background(), owner, conv.ID) })
+
+	holding := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		_, err := runMaintenanceLocked(ctx, pg.pool, lockKeyRetention, func(ctx context.Context, tx pgx.Tx) (struct{}, error) {
+			close(holding)
+			<-release
+			return struct{}{}, nil
+		})
+		if err != nil {
+			t.Errorf("lock-holding runMaintenanceLocked: %v", err)
+		}
+	}()
+
+	select {
+	case <-holding:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("lock holder never acquired lockKeyRetention")
+	}
+
+	dropped, err := pg.DropExpiredPartitions(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("DropExpiredPartitions (lock held): %v", err)
+	}
+	if len(dropped) != 0 {
+		t.Fatalf("DropExpiredPartitions dropped %v while lockKeyRetention was held by another caller: it is not actually gated by that key", dropped)
+	}
+
+	deleted, err := pg.DeleteExpiredConversations(ctx, 24*time.Hour, 10)
+	if err != nil {
+		t.Fatalf("DeleteExpiredConversations (lock held): %v", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("DeleteExpiredConversations deleted %d row(s) while lockKeyRetention was held by another caller: it is not actually gated by that key", deleted)
+	}
+
+	close(release)
+	select {
+	case <-holderDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("lock holder did not finish after release")
+	}
+
+	// Positive control: with the lock free, both operations now find and
+	// act on the exact rows/partitions seeded above.
+	dropped, err = pg.DropExpiredPartitions(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("DropExpiredPartitions (lock free): %v", err)
+	}
+	if !containsString(dropped, partitionName) {
+		t.Fatalf("DropExpiredPartitions (lock free) = %v, want it to include the seeded partition %q now that the lock is free", dropped, partitionName)
+	}
+	partitionName = "" // already dropped; cleanup has nothing left to do
+
+	deleted, err = pg.DeleteExpiredConversations(ctx, 24*time.Hour, 10)
+	if err != nil {
+		t.Fatalf("DeleteExpiredConversations (lock free): %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("DeleteExpiredConversations (lock free) deleted %d, want 1 (the seeded conversation) now that the lock is free", deleted)
+	}
+}
+
+// pgIdent quotes an identifier for interpolation into DDL. Only ever used in
+// this file's own cleanup against a name this same file just generated via
+// srs_create_month_partition, never against anything client-supplied.
+func pgIdent(name string) string { return `"` + name + `"` }
+
+func containsString(haystack []string, needle string) bool {
+	for _, s := range haystack {
+		if s == needle {
+			return true
+		}
+	}
+	return false
+}

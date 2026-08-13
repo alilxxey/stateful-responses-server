@@ -176,14 +176,33 @@ var maintenanceStatementTimeout = 5 * time.Minute
 // precedent internal/store/testpg's crossProcessLockKey documents: a
 // session/transaction-scoped Postgres advisory lock lives on the server, not
 // in any one replica's memory, which is what actually excludes a concurrent
-// destructive run across pods rather than only within one process. Picked
-// well clear of testpg's own 913621175 so a test binary sharing the same
-// database can never collide with these.
+// destructive run across pods rather than only within one process.
+//
+// lockKeyBase anchors the whole block well clear of testpg's own 913621175,
+// so a test binary sharing the same database can never collide with these;
+// every key is then lockKeyBase plus a fixed, sequential offset, so a future
+// addition takes the next offset in the block below rather than a
+// freestanding literal a reviewer has to cross-check by hand against every
+// other advisory lock key in the module. lockKeyRetention is shared, on
+// purpose, by both DropExpiredPartitions and DeleteExpiredConversations - a
+// single retention tick calls both in sequence, and they must not be picked
+// up by two different replicas at once - which
+// TestSharedRetentionLockKeyExcludesBothOperations pins directly, along with
+// a test that every key in the block is distinct.
+const lockKeyBase = 913700000
+
 const (
-	lockKeyReaper               = 913700001
-	lockKeyPartitionMaintenance = 913700002
-	lockKeyRetention            = 913700003
+	lockKeyReaper lockKeyOffset = lockKeyBase + 1 + iota
+	lockKeyPartitionMaintenance
+	lockKeyRetention
+	lockKeyJobRetention
 )
+
+// lockKeyOffset is int64 under the hood (runMaintenanceLocked's own
+// parameter type), named only so the iota block above cannot silently widen
+// into an untyped constant a future addition forgets to keep in the same
+// family.
+type lockKeyOffset = int64
 
 // runMaintenanceLocked runs fn inside a transaction on a dedicated pool
 // connection whose statement_timeout has been raised for maintenance work,
@@ -315,9 +334,17 @@ func (p *Postgres) DeleteExpiredConversations(ctx context.Context, retention tim
 	return rows, nil
 }
 
+// DeleteFinishedJobs has no caller today - internal/jobs.Runner never
+// touches the JobStore claim queue, since nothing in this build enqueues
+// background-response work for it to retire - but it is still a delete
+// against a table replicas would otherwise race on, so it goes through
+// runMaintenanceLocked like every other maintenance operation rather than
+// being the one exception a future caller has to notice and fix.
 func (p *Postgres) DeleteFinishedJobs(ctx context.Context, retention time.Duration) (int64, error) {
 	start := time.Now()
-	rows, err := p.q.DeleteFinishedJobs(ctx, retention.Seconds())
+	rows, err := runMaintenanceLocked(ctx, p.pool, lockKeyJobRetention, func(ctx context.Context, tx pgx.Tx) (int64, error) {
+		return sqlcgen.New(tx).DeleteFinishedJobs(ctx, retention.Seconds())
+	})
 	if err := observe("delete_finished_jobs", start, err); err != nil {
 		return 0, err
 	}

@@ -368,3 +368,82 @@ func TestEnsurePartitionsConcurrentReplicasBothSucceed(t *testing.T) {
 		t.Fatalf("EnsurePartitions (verify) created = %v, want none: the concurrent pair above should already have created the full window", names)
 	}
 }
+
+// --- DeleteFinishedJobs: behavioural replacement for the removed fake-driver tests ---
+
+// seedFinishedJob inserts a jobs row directly (no Store method can set
+// created_at or land a row in a terminal state without a real claim/finish
+// round trip that itself stamps created_at at now()), the same direct-SQL
+// setup this file already uses for old partitions and dated conversations.
+func seedFinishedJob(t *testing.T, ctx context.Context, db *testpg.DB, responseID, state string, createdAt time.Time) {
+	t.Helper()
+	_, err := db.Pool.Exec(ctx,
+		"insert into jobs (response_id, state, created_at) values ($1, $2, $3)",
+		responseID, state, createdAt,
+	)
+	if err != nil {
+		t.Fatalf("seed jobs row %s: %v", responseID, err)
+	}
+}
+
+func jobExists(t *testing.T, ctx context.Context, db *testpg.DB, responseID string) bool {
+	t.Helper()
+	var exists bool
+	if err := db.Pool.QueryRow(ctx, "select exists(select 1 from jobs where response_id = $1)", responseID).Scan(&exists); err != nil {
+		t.Fatalf("query jobs row %s: %v", responseID, err)
+	}
+	return exists
+}
+
+// TestDeleteFinishedJobsPassesSubDayRetentionExactly is the behavioural
+// replacement for the fake-driver test of the same name: a truncate-to-days
+// conversion of a 12h window into 0 would delete everything already
+// inserted rather than nothing.
+func TestDeleteFinishedJobsPassesSubDayRetentionExactly(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+
+	seedFinishedJob(t, ctx, db, "resp-jobs-subday-older", "done", time.Now().Add(-13*time.Hour))
+	seedFinishedJob(t, ctx, db, "resp-jobs-subday-newer", "done", time.Now().Add(-11*time.Hour))
+
+	if _, err := db.Store.DeleteFinishedJobs(ctx, 12*time.Hour); err != nil {
+		t.Fatalf("DeleteFinishedJobs: %v", err)
+	}
+
+	if jobExists(t, ctx, db, "resp-jobs-subday-older") {
+		t.Fatalf("13h-old finished job survived a 12h retention window: a 12h window truncated to 0 would delete nothing at all instead")
+	}
+	if !jobExists(t, ctx, db, "resp-jobs-subday-newer") {
+		t.Fatalf("11h-old finished job was deleted by a 12h retention window; it is still inside the window")
+	}
+}
+
+// TestDeleteFinishedJobsLeavesQueuedAndRunningJobsAlone proves the state
+// filter, not just the age filter: a job still queued or running must
+// survive regardless of age, since deleting it out from under a worker
+// mid-claim would silently lose the work.
+func TestDeleteFinishedJobsLeavesQueuedAndRunningJobsAlone(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+
+	seedFinishedJob(t, ctx, db, "resp-jobs-queued-old", "queued", time.Now().Add(-30*24*time.Hour))
+	seedFinishedJob(t, ctx, db, "resp-jobs-running-old", "running", time.Now().Add(-30*24*time.Hour))
+	seedFinishedJob(t, ctx, db, "resp-jobs-done-old", "done", time.Now().Add(-30*24*time.Hour))
+
+	deleted, err := db.Store.DeleteFinishedJobs(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("DeleteFinishedJobs: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("DeleteFinishedJobs deleted = %d, want 1 (only the done job)", deleted)
+	}
+	if !jobExists(t, ctx, db, "resp-jobs-queued-old") {
+		t.Fatalf("a queued job was deleted by retention")
+	}
+	if !jobExists(t, ctx, db, "resp-jobs-running-old") {
+		t.Fatalf("a running job was deleted by retention")
+	}
+	if jobExists(t, ctx, db, "resp-jobs-done-old") {
+		t.Fatalf("the done job survived retention")
+	}
+}
