@@ -53,6 +53,7 @@ test-integration: ## Run store and client contract tests against a real Postgres
 		$(GO) test -race -count=1 -tags=$(INTEGRATION_TAGS) -timeout 20m ./...
 
 acceptance: build ## Drive the built binary with the real OpenAI Python and Node SDKs
+	DATABASE_URL="$(DATABASE_URL)" TEST_DATABASE_URL="$(DATABASE_URL)" \
 	SRS_ACCEPTANCE_BINARY="$(CURDIR)/$(BIN_DIR)/$(BINARY)" \
 		$(GO) test -count=1 -tags=$(ACCEPTANCE_TAGS) -timeout 20m ./test/acceptance/...
 
@@ -73,8 +74,12 @@ sqlc: ## Regenerate the typed database layer from SQL
 
 sqlc-check: ## Fail if regenerating internal/store/sqlcgen would change it
 	$(SQLC) generate
-	@git diff --exit-code -- internal/store/sqlcgen || \
-		(echo "internal/store/sqlcgen is stale: run 'make sqlc' and commit the result" >&2; exit 1)
+	@changes="$$(git status --porcelain -- internal/store/sqlcgen)"; \
+	if [ -n "$$changes" ]; then \
+		echo "internal/store/sqlcgen is stale: run 'make sqlc' and commit the result" >&2; \
+		echo "$$changes" >&2; \
+		exit 1; \
+	fi
 
 docker: ## Build the container image locally
 	docker build -f $(DOCKERFILE) -t $(IMAGE) \
