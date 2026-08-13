@@ -339,7 +339,12 @@ func RecordJobResult(kind string, affected int, err error) {
 		return
 	}
 	JobsQueueDepth.WithLabelValues(kind).Set(float64(affected))
-	JobsLastSuccessUnixSeconds.WithLabelValues(kind).Set(float64(time.Now().Unix()))
+	// Sub-second precision (matching client_golang's own process_start_time_
+	// seconds convention), not time.Now().Unix(): two runs of a fast kind
+	// inside the same wall-clock second must still be told apart by
+	// whatever reads this back, whether that is an alert evaluating a rate
+	// or a test proving the clock actually advanced.
+	JobsLastSuccessUnixSeconds.WithLabelValues(kind).Set(float64(time.Now().UnixNano()) / float64(time.Second))
 }
 
 func jobFailureReason(err error) string {
@@ -347,6 +352,19 @@ func jobFailureReason(err error) string {
 		return JobFailureTimeout
 	}
 	return JobFailureStore
+}
+
+// ObserveRetentionDeleted records n rows removed by retention from table.
+// Partition-based retention (dropping a whole month) never calls this: that
+// is the entire performance point of dropping a partition instead of
+// deleting rows one at a time, and fabricating a row count for it would
+// cost exactly the full-table scan retention exists to avoid. Only a
+// row-level delete (conversations today) has a real count to report.
+func ObserveRetentionDeleted(table string, n int) {
+	if n <= 0 {
+		return
+	}
+	RetentionDeletedRows.WithLabelValues(table).Add(float64(n))
 }
 
 // ObserveJobRunning marks kind as executing on this pod for the duration of
