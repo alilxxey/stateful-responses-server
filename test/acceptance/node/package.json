@@ -1,0 +1,6 @@
+{
+  "name": "stateful-responses-server-node-acceptance",
+  "private": true,
+  "type": "module",
+  "description": "Drives the real OpenAI Node SDK against a running stateful-responses-server binary; the openai dependency is installed and pinned by harness_test.go's nodeEnv, never listed here."
+}

@@ -1562,3 +1562,112 @@ func TestOpenAIPythonSDK(t *testing.T) {
 	suiteDir := filepath.Join(moduleRoot(t), "test", "acceptance", "python")
 	h.runSuite(t, "openai-python-sdk", suiteDir, python, "responses_suite.py")
 }
+
+// --- nodeEnv, TestOpenAINodeSDK: the real OpenAI Node SDK, driven against
+// this server's own compiled binary. A JavaScript client parses a stream
+// and surfaces an error differently enough from Python's that a suite
+// proving only the Python SDK works leaves that whole axis unchecked. ---
+
+// openAINodePinEnv names the escape hatch that lets a developer or CI pin
+// (or bump) the openai package version nodeEnv installs, independent of
+// editing this file.
+const openAINodePinEnv = "SRS_ACCEPTANCE_OPENAI_NODE"
+
+// defaultOpenAINodeVersion is the openai package version nodeEnv installs
+// when openAINodePinEnv is unset. It must be a version that actually
+// resolves on the package registry: an unpublished pin makes the whole
+// acceptance target fail at bootstrap on a clean machine, which reads as a
+// broken service rather than a bad constant.
+const defaultOpenAINodeVersion = "7.4.0"
+
+// nodeBootstrapTimeout bounds the npm install nodeEnv runs: long enough for
+// a cold npm cache to resolve and download a real package, short enough
+// that an unreachable registry fails this test long before the surrounding
+// `go test -timeout` would, with a message naming the command that
+// actually hung rather than a bare deadline.
+const nodeBootstrapTimeout = 5 * time.Minute
+
+// nodeSuiteFiles are copied verbatim from test/acceptance/node into the
+// isolated directory nodeEnv provisions: the suite itself and the manifest
+// npm needs present in that directory before it will install anything
+// into it.
+var nodeSuiteFiles = []string{"package.json", "responses_suite.mjs"}
+
+// nodeEnv provisions an isolated directory in t.TempDir() carrying this
+// suite's own package.json and responses_suite.mjs plus exactly one
+// installed package - the pinned openai SDK - and returns that directory's
+// path.
+//
+// This exists so a missing node or npm binary, or a package version that
+// could not be installed, each fail here, loudly and by name, rather than
+// resurfacing later as an import error inside responses_suite.mjs that a
+// generic exit-code-and-output check (runSuite's own contract) cannot tell
+// apart from a real assertion failure. A stray, pre-existing "openai" on
+// whatever node_modules happened to be resolvable from an ambient
+// directory would be worse than either: it would let this suite run
+// against a version nobody chose and nobody pinned, so every install here
+// targets a directory that starts out with nothing in it but these two
+// files.
+func nodeEnv(t testing.TB) string {
+	t.Helper()
+
+	const node = "node"
+	if _, err := exec.LookPath(node); err != nil {
+		t.Fatalf("nodeEnv: %s not found on PATH: %v; a Node.js runtime is required to run the OpenAI SDK acceptance suite", node, err)
+		return ""
+	}
+	const npm = "npm"
+	if _, err := exec.LookPath(npm); err != nil {
+		t.Fatalf("nodeEnv: %s not found on PATH: %v; npm is required to install the pinned openai SDK", npm, err)
+		return ""
+	}
+
+	dir := filepath.Join(t.TempDir(), "openai-sdk-node")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("nodeEnv: create %s: %v", dir, err)
+		return ""
+	}
+
+	srcDir := filepath.Join(moduleRoot(t), "test", "acceptance", "node")
+	for _, name := range nodeSuiteFiles {
+		src := filepath.Join(srcDir, name)
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatalf("nodeEnv: read %s: %v", src, err)
+			return ""
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatalf("nodeEnv: write %s into %s: %v", name, dir, err)
+			return ""
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), nodeBootstrapTimeout)
+	defer cancel()
+
+	version := os.Getenv(openAINodePinEnv)
+	if version == "" {
+		version = defaultOpenAINodeVersion
+	}
+	pin := "openai@" + version
+
+	installCmd := exec.CommandContext(ctx, npm, "install", "--no-audit", "--no-fund", pin)
+	installCmd.Dir = dir
+	if out, err := installCmd.CombinedOutput(); err != nil {
+		t.Fatalf("nodeEnv: %s install %s failed: %v; set %s to an openai version actually published on the package registry, or check network access to it; combined output:\n%s",
+			npm, pin, err, openAINodePinEnv, out)
+		return ""
+	}
+
+	return dir
+}
+
+// TestOpenAINodeSDK drives the real, unmodified OpenAI Node SDK against
+// this server's own compiled binary, the same way TestOpenAIPythonSDK does
+// for Python.
+func TestOpenAINodeSDK(t *testing.T) {
+	nodeDir := nodeEnv(t)
+	h := startHarness(t)
+
+	h.runSuite(t, "openai-node-sdk", nodeDir, "node", "responses_suite.mjs")
+}
