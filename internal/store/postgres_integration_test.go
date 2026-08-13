@@ -851,6 +851,56 @@ func TestTenancyErrNotFoundIsIndistinguishableFromMissing(t *testing.T) {
 	})
 }
 
+// TestGetItemByCallIDResolvesTheCallNotTheOutput is the direct reproduction
+// of a real tool round trip: it writes a function_call row and, later, its
+// own function_call_output row under the SAME call_id - call_id is written
+// for both, and items_call_id_idx is not unique - so a plain "order by
+// created_at desc limit 1" tie-break would resolve to whichever row is
+// newest, which in every real round trip is the output the caller already
+// has. The query's own doc comment says it resolves a function_call_output
+// back to its call, and it must return the call regardless of which of the
+// two rows was written more recently.
+func TestGetItemByCallIDResolvesTheCallNotTheOutput(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := db.Store
+	const owner = "owner-call-id-resolution"
+
+	respCall := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner})
+	respOutput := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner})
+	const callID = "call_probe_1"
+
+	callItemID := ids.Mint(ids.PrefixFunctionCall)
+	mustAppendItems(t, ctx, s, []store.Item{{
+		ID: callItemID, ResponseID: respCall.ID, OwnerID: owner,
+		Origin: store.OriginOutput, Seq: 0, Type: "function_call", CallID: strPtr(callID),
+		Payload:   json.RawMessage(`{"type":"function_call","call_id":"call_probe_1","name":"lookup","arguments":"{}"}`),
+		CreatedAt: time.Now().UTC(),
+	}})
+
+	outputItemID := ids.Mint(ids.PrefixFunctionCallOutput)
+	mustAppendItems(t, ctx, s, []store.Item{{
+		ID: outputItemID, ResponseID: respOutput.ID, OwnerID: owner,
+		Origin: store.OriginInput, Seq: 0, Type: "function_call_output", CallID: strPtr(callID),
+		Payload: json.RawMessage(`{"type":"function_call_output","call_id":"call_probe_1","output":"42"}`),
+		// Strictly after the call's own CreatedAt, matching a real round
+		// trip: the output is always written on a later turn than the call
+		// that produced it.
+		CreatedAt: time.Now().UTC().Add(time.Second),
+	}})
+
+	got, err := s.GetItemByCallID(ctx, owner, callID)
+	if err != nil {
+		t.Fatalf("GetItemByCallID: %v", err)
+	}
+	if got.ID != callItemID {
+		t.Fatalf("GetItemByCallID(%q) = %+v, want the function_call row %q, not the newer function_call_output %q", callID, got, callItemID, outputItemID)
+	}
+	if got.Type != "function_call" {
+		t.Fatalf("GetItemByCallID(%q).Type = %q, want %q", callID, got.Type, "function_call")
+	}
+}
+
 // TestWalkResponseChainTerminatesOnCycleAndTruncatesAtMaxDepth exercises
 // cycle termination and the depth bound twice: once through the public
 // WalkResponseChain, and once directly against the generated query (via

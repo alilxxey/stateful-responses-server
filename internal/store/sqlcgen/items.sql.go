@@ -138,6 +138,7 @@ select id, response_id, conversation_id, owner_id, origin, seq, type, role, call
 from items
 where call_id = $1
   and owner_id = $2
+  and type = 'function_call'
 order by created_at desc
 limit 1
 `
@@ -147,7 +148,13 @@ type GetItemByCallIDParams struct {
 	OwnerID string
 }
 
-// Resolves a function_call_output back to its call. Indexed column, never a jsonb search.
+// Resolves a function_call_output back to its call. Indexed column, never a
+// jsonb search. call_id is written for both a function_call and its own
+// function_call_output (translate.ToStored sets it on either), and the
+// output is always the later of the two in a real tool round trip, so the
+// type filter is load-bearing: without it, "order by created_at desc limit
+// 1" resolves to the output the caller already holds instead of the call
+// this query exists to find.
 func (q *Queries) GetItemByCallID(ctx context.Context, arg GetItemByCallIDParams) (Item, error) {
 	row := q.db.QueryRow(ctx, getItemByCallID, arg.CallID, arg.OwnerID)
 	var i Item

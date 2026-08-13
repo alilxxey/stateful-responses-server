@@ -104,12 +104,19 @@ where id = @id
 order by created_at desc
 limit 1;
 
--- Resolves a function_call_output back to its call. Indexed column, never a jsonb search.
+-- Resolves a function_call_output back to its call. Indexed column, never a
+-- jsonb search. call_id is written for both a function_call and its own
+-- function_call_output (translate.ToStored sets it on either), and the
+-- output is always the later of the two in a real tool round trip, so the
+-- type filter is load-bearing: without it, "order by created_at desc limit
+-- 1" resolves to the output the caller already holds instead of the call
+-- this query exists to find.
 -- name: GetItemByCallID :one
 select *
 from items
 where call_id = @call_id
   and owner_id = @owner_id
+  and type = 'function_call'
 order by created_at desc
 limit 1;
 
