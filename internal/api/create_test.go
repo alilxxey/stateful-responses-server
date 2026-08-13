@@ -660,6 +660,24 @@ func TestErrorFromStoreUnwrapsNotFound(t *testing.T) {
 	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
 }
 
+// TestErrorFromStoreMapsConflictToTruthful400NotOpaque500 pins
+// errorFromStore's own client-facing handling of store.ErrConflict:
+// AppendItems' own signal that the caller's request, not this server, is
+// at fault, so it must render as a 400 a caller can act on rather than the
+// opaque 500 an unrecognised error would fall through to - the same
+// unwrap-through-errors.Is discipline TestErrorFromStoreUnwrapsNotFound
+// pins for store.ErrNotFound.
+func TestErrorFromStoreMapsConflictToTruthful400NotOpaque500(t *testing.T) {
+	rec := writeAPIError(t, errorFromStore(store.ErrConflict))
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
+		"'input' contains two items with the same id.", "input")
+
+	wrapped := fmt.Errorf("append items: %w", store.ErrConflict)
+	rec = writeAPIError(t, errorFromStore(wrapped))
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
+		"'input' contains two items with the same id.", "input")
+}
+
 func TestErrorFromStoreMapsEverythingElseTo500(t *testing.T) {
 	rec := writeAPIError(t, errorFromStore(errors.New("connection reset")))
 	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,

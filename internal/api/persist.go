@@ -360,7 +360,13 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 	// terminal status below.
 	contentWritten := true
 	if len(outputItems) > 0 {
-		rows, err := itemRows(t.ID, t.OwnerID, store.OriginOutput, outputItems, completedAt)
+		// t.CreatedAt, not completedAt: created_at is part of the items
+		// primary key InsertItems' own ON CONFLICT DO NOTHING targets (see
+		// itemRows), and t.CreatedAt is the one value stable across a retry
+		// of this exact turn - completedAt is a fresh clock read on every
+		// attempt, which would give a replay a different key each time and
+		// leave the conflict clause with nothing to catch.
+		rows, err := itemRows(t.ID, t.OwnerID, store.OriginOutput, outputItems, t.CreatedAt)
 		if err != nil {
 			s.log.Error("finish turn: encode output items", slog.String("response_id", t.ID), slog.Any("error", err))
 			contentWritten = false
@@ -474,7 +480,10 @@ func (s *Server) persistTurnOutcomeSync(ctx context.Context, t *turn, resp *tran
 	completedAt := time.Now().UTC()
 
 	if len(outputItems) > 0 {
-		rows, err := itemRows(t.ID, t.OwnerID, store.OriginOutput, outputItems, completedAt)
+		// t.CreatedAt, not completedAt: see finishTurn's own identical
+		// substitution above for why the items primary key needs the
+		// stable value here, not a fresh clock read.
+		rows, err := itemRows(t.ID, t.OwnerID, store.OriginOutput, outputItems, t.CreatedAt)
 		if err != nil {
 			return fmt.Errorf("api: persist turn outcome: encode output items: %w", err)
 		}
@@ -572,6 +581,12 @@ func (s *Server) savePrefix(ctx context.Context, t *turn, assistantMessages []tr
 		Body:       store.CompressBlob(s.deps.Compress, nil, raw),
 		RawLen:     store.ClampInt32(len(raw)),
 		PromptHash: translate.PromptHash(stored),
-		CreatedAt:  time.Now().UTC(),
+		// t.CreatedAt, not time.Now(): prefix_blobs' primary key is
+		// (response_id, created_at) and InsertPrefixBlob carries no ON
+		// CONFLICT clause, so a fresh clock read here would let a retried
+		// save of the same turn land as a second, undetected row every
+		// time instead of a real, catchable conflict on the one value that
+		// stays fixed for this turn across any number of attempts.
+		CreatedAt: t.CreatedAt,
 	})
 }

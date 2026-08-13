@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
+	"github.com/stateful-responses/stateful-responses-server/internal/ids"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
@@ -604,5 +606,133 @@ func TestConversationRecoversPrefixCacheOnTheTurnAfterAnItemsFallback(t *testing
 	}
 	if tr3.History.PrefixChainLen != 1 {
 		t.Fatalf("tr3.History.PrefixChainLen = %d, want 1 (tr2's own fresh snapshot, walked alone)", tr3.History.PrefixChainLen)
+	}
+}
+
+// --- duplicate-id row loss and its idempotency counterpart ---
+
+// TestDuplicateInputItemIDInOneBatchIsRejectedNotSilentlyDropped is the
+// full-HTTP-path proof that two distinct input items sharing one
+// client-supplied id can never be accepted as if only one of them existed:
+// a turn that looks whole while its own stored content is silently missing
+// is worse than an outright rejection, since nothing about the response
+// tells a caller anything went wrong. Asserting the upstream was never even
+// called is the strongest form of that: persistInput runs, and fails,
+// before BuildChatRequest ever gets a chance to send anything, so a
+// regression that let the request through but merely stored both rows
+// would still be caught here - by the point that regression could be
+// observed, the upstream call this assertion checks would already have
+// happened.
+func TestDuplicateInputItemIDInOneBatchIsRejectedNotSilentlyDropped(t *testing.T) {
+	db := testpg.Open(t)
+	up, fake := recordingUpstream(t)
+	s := newIntegrationServer(t, db.Store, up)
+	h := s.Handler()
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[`+
+		`{"type":"message","id":"msg_dupe","role":"user","content":"FIRST-QUESTION"},`+
+		`{"type":"message","id":"msg_dupe","role":"user","content":"SECOND-QUESTION"}]}`,
+		fakeupstream.ModelText)
+
+	rec := doJSON(t, h, http.MethodPost, "/v1/responses", body, testBearer)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("create(duplicate input id) status = %d, want an error status, body=%s", rec.Code, rec.Body.String())
+	}
+	if fake.RequestCount() != 0 {
+		t.Fatalf("fake.RequestCount() = %d, want 0: a duplicate-id batch must be rejected before the upstream is ever called", fake.RequestCount())
+	}
+}
+
+// prefixBlobRowCount counts every physical row prefix_blobs holds for
+// responseID, independent of GetPrefixBlob's own "resolve to the newest
+// one" tie-break: this is what a test proving a retried write did NOT
+// duplicate a row needs to see, not which single row a reader would
+// resolve to.
+func prefixBlobRowCount(t *testing.T, db *testpg.DB, responseID string) int {
+	t.Helper()
+	var n int
+	if err := db.Pool.QueryRow(context.Background(),
+		"select count(*) from prefix_blobs where response_id = $1", responseID).Scan(&n); err != nil {
+		t.Fatalf("count prefix_blobs for %s: %v", responseID, err)
+	}
+	return n
+}
+
+// TestFinishTurnOutputWriteIsIdempotentOnReplayWithTheSameTurn proves
+// finishTurn stamps output items with the turn's own deterministic
+// t.CreatedAt, not a fresh time.Now() per attempt, so a worker that appends
+// output items and then gets rescheduled - the exact case InsertItems' own
+// ON CONFLICT (id, created_at) DO NOTHING exists to absorb - replays into
+// the SAME primary key the first attempt used. The output item here is
+// given an id up front, mirroring what the accumulator itself already does
+// before finishTurn ever sees an item (MintID), so this reproduces a
+// genuine replay of the SAME translated output rather than two
+// independently-minted items that were never going to collide either way.
+func TestFinishTurnOutputWriteIsIdempotentOnReplayWithTheSameTurn(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-output-idempotent"
+
+	tr := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"hi"}`)
+	outputItem := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		Role: translate.ChatRoleAssistant, Content: []translate.ContentPart{translate.NewOutputText("hello back")},
+	}}
+	outputItem.SetID(ids.Mint(ids.PrefixMessage))
+	assistantMessages := translate.RenderMessages([]translate.HistoryItem{{Item: outputItem}}, translate.RenderOptions{})
+	resp := &translate.Response{
+		Status: translate.StatusCompleted,
+		Usage:  translate.UsageFromChat(&translate.ChatUsage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2}),
+	}
+
+	s.finishTurn(context.Background(), tr, resp, []translate.Item{outputItem}, assistantMessages)
+	s.finishTurn(context.Background(), tr, resp, []translate.Item{outputItem}, assistantMessages)
+
+	rows, err := db.Store.ListResponseItems(context.Background(), owner, tr.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems: %v", err)
+	}
+	outputRows := 0
+	for _, r := range rows {
+		if r.Origin == store.OriginOutput {
+			outputRows++
+		}
+	}
+	if outputRows != 1 {
+		t.Fatalf("output item rows after two finishTurn calls replaying the same turn = %d, want 1: a replay must not double the turn's own output", outputRows)
+	}
+}
+
+// TestSavePrefixReplayOfTheSameTurnLeavesExactlyOneBlobRow is savePrefix's
+// own half of I44: PutPrefixBlob carries no ON CONFLICT clause at all, so
+// making CreatedAt deterministic (t.CreatedAt, not time.Now()) turns a
+// retried save into a real, detectable primary-key conflict rather than a
+// silent second row — finishTurn's own caller already treats a savePrefix
+// failure as best-effort and logs it, so this test looks at what actually
+// landed in the table, not merely whether the second call returned an
+// error.
+func TestSavePrefixReplayOfTheSameTurnLeavesExactlyOneBlobRow(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-prefix-idempotent"
+
+	tr := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"hi"}`)
+	assistant := []translate.ChatMessage{{Role: translate.ChatRoleAssistant, Content: jsonStr("hello back")}}
+
+	if err := s.savePrefix(context.Background(), tr, assistant); err != nil {
+		t.Fatalf("savePrefix(first write): %v", err)
+	}
+	if got := prefixBlobRowCount(t, db, tr.ID); got != 1 {
+		t.Fatalf("prefix_blobs rows after first savePrefix = %d, want 1", got)
+	}
+
+	err := s.savePrefix(context.Background(), tr, assistant)
+	if err == nil {
+		t.Fatal("savePrefix(replay) = nil error, want the real primary-key conflict a deterministic CreatedAt now produces")
+	}
+	if !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("savePrefix(replay) err = %v, want errors.Is(err, store.ErrConflict)", err)
+	}
+	if got := prefixBlobRowCount(t, db, tr.ID); got != 1 {
+		t.Fatalf("prefix_blobs rows after replayed savePrefix = %d, want still 1: a replay must not duplicate the blob", got)
 	}
 }

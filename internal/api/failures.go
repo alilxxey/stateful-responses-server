@@ -127,19 +127,26 @@ func errServiceUnavailable() *apiError {
 }
 
 // errorFromStore renders a store failure for a client. store.ErrNotFound,
-// errStoreUnavailable, errPreviousResponseNotReplayable, errChainBroken and
-// errHistoryBoundExceeded (all history.go) are the only cases with a more
-// specific answer than 500, because they are the only ones this layer's own
-// contract distinguishes from an opaque failure. 500 is a promise this
-// layer only makes when both halves of it are true: the failure is this
-// server's own, and retrying may work. None of the last three sentinels
-// satisfies that promise - each names a fact about the CALLER's own request
-// (a parent that never finished, a chain with a gap in it, a conversation
-// past a configured bound), not this server's own trouble, and no amount of
-// retrying changes any of them, so each renders as a 400 a caller can act
-// on instead. The five never overlap in practice - a request either never
-// reached a database at all, reached one that answered "not found", or
-// named a real, owned parent with a problem of its own - but
+// store.ErrConflict, errStoreUnavailable, errPreviousResponseNotReplayable,
+// errChainBroken and errHistoryBoundExceeded (all history.go) are the only
+// cases with a more specific answer than 500, because they are the only
+// ones this layer's own contract distinguishes from an opaque failure. 500
+// is a promise this layer only makes when both halves of it are true: the
+// failure is this server's own, and retrying may work. None of the other
+// sentinels satisfies that promise - each names a fact about the CALLER's
+// own request (a parent that never finished, a chain with a gap in it, a
+// conversation past a configured bound, two input items claiming the same
+// id), not this server's own trouble, and no amount of retrying changes any
+// of them, so each renders as a 400 a caller can act on instead.
+// store.ErrConflict specifically is AppendItems' own in-batch duplicate-id
+// rejection (see validateItemBatchIDs): reachable in practice only from
+// persistInput, since output items carry ids this service mints itself and
+// a genuine collision among those would be this server's own bug rather
+// than the caller's, but the batch a client sent is overwhelmingly the
+// realistic source and errBadRequest's own message is written for that
+// case. The six never overlap in practice - a request either never reached
+// a database at all, reached one that answered "not found" or "conflict",
+// or named a real, owned parent with a problem of its own - but
 // errStoreUnavailable is checked first regardless, so which branch wins is
 // a stated rule rather than an accident of errors.Is's own unwrap order.
 func errorFromStore(err error) *apiError {
@@ -157,6 +164,9 @@ func errorFromStore(err error) *apiError {
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return errNotFound()
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return errBadRequest("'input' contains two items with the same id.", "input")
 	}
 	return errInternal()
 }

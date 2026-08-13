@@ -374,6 +374,46 @@ func TestAppendItemsIsIdempotentOnReplay(t *testing.T) {
 	}
 }
 
+// TestAppendItemsRejectsTwoDistinctItemsSharingOneIDAgainstRealPostgres is
+// the store-seam reproduction of the row-loss defect, against a real
+// database rather than the fake DBTX the unit test in postgres_items_test.go
+// uses: two items that genuinely differ (distinct Seq, distinct Payload)
+// but share one client-supplied id must be rejected, and - unlike the old
+// ON CONFLICT DO NOTHING behaviour that kept the first row silently -
+// neither one may land in the table. A caller that only checked the error
+// return and never re-queried the table could still pass against a
+// mutant that let the batch through and merely reported the row-count
+// mismatch after the fact; counting rows here is what rules that out.
+func TestAppendItemsRejectsTwoDistinctItemsSharingOneIDAgainstRealPostgres(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := db.Store
+	const owner = "owner-duplicate-id-batch"
+
+	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner})
+	createdAt := time.Now().UTC()
+	batch := []store.Item{
+		{ID: "msg_dupe", ResponseID: resp.ID, OwnerID: owner, Origin: store.OriginInput, Seq: 0, Type: "message", Payload: json.RawMessage(`{"text":"FIRST-QUESTION"}`), CreatedAt: createdAt},
+		{ID: "msg_dupe", ResponseID: resp.ID, OwnerID: owner, Origin: store.OriginInput, Seq: 1, Type: "message", Payload: json.RawMessage(`{"text":"SECOND-QUESTION"}`), CreatedAt: createdAt},
+	}
+
+	err := s.AppendItems(ctx, batch)
+	if err == nil {
+		t.Fatal("AppendItems(two distinct items sharing an id) = nil error, want a rejection")
+	}
+	if !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("AppendItems(duplicate id) err = %v, want errors.Is(err, store.ErrConflict)", err)
+	}
+
+	items, err := s.ListResponseItems(ctx, owner, resp.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListResponseItems after a rejected duplicate-id batch = %v, want empty: neither item may land, not merely the second one", items)
+	}
+}
+
 func TestListInputItemsKeysetHandlesSharedSeqBoundaryInBothOrders(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()

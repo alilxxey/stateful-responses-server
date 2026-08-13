@@ -157,6 +157,33 @@ func validateItemBatchOwner(items []Item) error {
 	return nil
 }
 
+// validateItemBatchIDs rejects a batch that assigns one id to two distinct
+// rows, before any of it reaches Postgres. Every row in one AppendItems call
+// shares one created_at (see itemRows, internal/api/persist.go), and the
+// items table's primary key is (id, created_at): two rows sharing an id
+// therefore share the whole key, and the very ON CONFLICT DO NOTHING clause
+// this method's own doc comment describes for a REPLAYED call would keep
+// only the first of them and silently drop the second, distinct row the
+// caller actually sent - the turn then completes as though nothing were
+// lost. Checking the batch itself, in Go, before the INSERT ever runs, is
+// what tells the two situations apart in a way a post-write row count
+// cannot: a replay resends exactly the ids an earlier call already wrote,
+// each exactly once, so it can never trip this check regardless of how many
+// of those rows Postgres reports as skipped; two rows that disagree with
+// each other yet claim one id can only ever arise inside a single call,
+// because nothing before this call could already have written one id twice
+// for the conflict clause to be absorbing a second time now.
+func validateItemBatchIDs(items []Item) error {
+	seen := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if _, ok := seen[it.ID]; ok {
+			return fmt.Errorf("store: append items: id %q is assigned to more than one item in this batch: %w", it.ID, ErrConflict)
+		}
+		seen[it.ID] = struct{}{}
+	}
+	return nil
+}
+
 // AppendItems writes a batch through a single multi-row INSERT carrying
 // ON CONFLICT (id, created_at) DO NOTHING (see queries/items.sql): a worker
 // that appends output items and then dies before its status update gets
@@ -171,6 +198,9 @@ func validateItemBatchOwner(items []Item) error {
 // retry skipped.
 func (p *Postgres) AppendItems(ctx context.Context, items []Item) error {
 	if err := validateItemBatchOwner(items); err != nil {
+		return err
+	}
+	if err := validateItemBatchIDs(items); err != nil {
 		return err
 	}
 	if len(items) == 0 {

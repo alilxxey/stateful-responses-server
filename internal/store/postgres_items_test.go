@@ -499,6 +499,57 @@ func TestAppendItemsRejectsEmptyOwnerBeforeTouchingTheDatabase(t *testing.T) {
 	}
 }
 
+// TestAppendItemsRejectsInBatchDuplicateIDBeforeTouchingTheDatabase pins
+// validateItemBatchIDs' own contract: two DISTINCT items sharing one id in
+// a single call must never reach InsertItems at all, since the primary key
+// (id, created_at) and ON CONFLICT DO NOTHING would otherwise keep only the
+// first and silently discard the second. Asserting no query was issued (not
+// merely that an error came back) is what a mutant that let the batch
+// through and only checked the RETURNING count afterward would fail: this
+// case must never depend on what Postgres decides to return.
+func TestAppendItemsRejectsInBatchDuplicateIDBeforeTouchingTheDatabase(t *testing.T) {
+	db := &fakeDBTX{}
+	p := newFakePostgres(db)
+
+	items := []Item{
+		{ID: "msg_dupe", ResponseID: "resp_1", OwnerID: "owner_1", Seq: 0, Type: "message", Payload: json.RawMessage(`{"text":"first"}`)},
+		{ID: "msg_dupe", ResponseID: "resp_1", OwnerID: "owner_1", Seq: 1, Type: "message", Payload: json.RawMessage(`{"text":"second"}`)},
+	}
+	err := p.AppendItems(context.Background(), items)
+	if err == nil {
+		t.Fatal("AppendItems(duplicate id) = nil error, want a rejection")
+	}
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("AppendItems(duplicate id) err = %v, want it to satisfy errors.Is(err, ErrConflict)", err)
+	}
+	if db.lastSQL != "" {
+		t.Fatalf("AppendItems(duplicate id) issued a query %q, want rejection before any database call", db.lastSQL)
+	}
+}
+
+// TestAppendItemsAcceptsAReplayedBatchWithNoInternalDuplicate is the
+// negative control for the test above: a batch whose own ids are all
+// distinct from each other must never trip the new check, regardless of
+// whether every one of those ids already exists in the database from an
+// earlier, identical call. The duplicate-id guard only ever looks inside
+// the batch it was handed; it has no way to know, and must not need to
+// know, what a prior call already wrote.
+func TestAppendItemsAcceptsAReplayedBatchWithNoInternalDuplicate(t *testing.T) {
+	db := &fakeDBTX{queryRows: &fakeRows{}}
+	p := newFakePostgres(db)
+
+	items := []Item{
+		{ID: "msg_a", ResponseID: "resp_1", OwnerID: "owner_1", Seq: 0, Type: "message", Payload: json.RawMessage(`{}`)},
+		{ID: "msg_b", ResponseID: "resp_1", OwnerID: "owner_1", Seq: 1, Type: "message", Payload: json.RawMessage(`{}`)},
+	}
+	if err := p.AppendItems(context.Background(), items); err != nil {
+		t.Fatalf("AppendItems(distinct ids) = %v, want nil", err)
+	}
+	if db.lastSQL == "" {
+		t.Fatal("AppendItems(distinct ids) issued no query, want InsertItems called")
+	}
+}
+
 // --- ListInputItems ---
 
 func TestListInputItemsDefaultsToDescendingOrder(t *testing.T) {
