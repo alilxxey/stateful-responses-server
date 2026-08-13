@@ -18,6 +18,7 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/api"
 	"github.com/stateful-responses/stateful-responses-server/internal/cache"
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
+	"github.com/stateful-responses/stateful-responses-server/internal/jobs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
@@ -89,6 +90,25 @@ func run() error {
 		return err
 	}
 	defer closeStore()
+
+	// jobRunner reads persistence through the same swappable *api.StoreHandle
+	// the request path uses, so a store that connects (or reconnects) after
+	// startup is picked up here too. Run is started unconditionally: a
+	// disabled runner (cfg.Jobs.Enabled=false) returns from Run immediately
+	// on its own, which keeps "is background maintenance on" a single
+	// decision made inside internal/jobs rather than duplicated here.
+	jobRunner := jobs.New(persistence, log, jobs.Options{
+		Enabled:       cfg.Jobs.Enabled,
+		PollInterval:  cfg.Jobs.PollInterval,
+		ReaperTimeout: cfg.Jobs.ReaperTimeout,
+		RetentionDays: cfg.Store.RetentionDays,
+	})
+	var jobsWG sync.WaitGroup
+	jobsWG.Add(1)
+	go func() {
+		defer jobsWG.Done()
+		jobRunner.Run(ctx)
+	}()
 
 	var hot *cache.Cache
 	if cfg.Redis.Configured() {
@@ -193,6 +213,7 @@ func run() error {
 		slog.String("auth_mode", authenticator.Mode()),
 		slog.Bool("store", persistence.Get() != nil),
 		slog.Bool("cache", hot.Enabled()),
+		slog.Bool("jobs", cfg.Jobs.Enabled),
 		slog.Int("max_concurrent_streams", cfg.MaxConcurrentStreams),
 		slog.String("revision", revision),
 	)
@@ -233,6 +254,20 @@ func run() error {
 	drainWG.Wait()
 
 	reportAbandonedWork(log, abandonedStreams, abandonedPersist)
+
+	// jobRunner is not folded into drainWG above: a maintenance tick already
+	// in flight (a partition sweep, a retention delete) runs on its own
+	// detached context bounded well past cfg.DrainTimeout (see
+	// internal/jobs' own tickExecutionTimeout), specifically so shutdown
+	// never cuts a destructive statement off mid-way the way a
+	// drainCtx-bounded wait would risk doing. This still returns promptly in
+	// the ordinary case - jobRunner.Run stopped scheduling new ticks the
+	// moment ctx was cancelled above - and the log line below gives an
+	// operator visibility into the rare case where it does not.
+	if n := jobRunner.ActiveJobs(); n > 0 {
+		log.Warn("maintenance jobs still in flight past the drain window", slog.Int64("active_jobs", n))
+	}
+	jobsWG.Wait()
 
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelClose()
