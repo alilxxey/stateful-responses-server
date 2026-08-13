@@ -70,16 +70,65 @@ Name of the chart-managed Secret holding any inline credentials.
 {{- end -}}
 
 {{/*
-Whether the chart has to create that Secret at all: only inline values that are
-not already served by an existingSecret count.
+Whether the chart has to create that Secret at all: only inline values that
+are not already served by an existingSecret, or by the bundled subchart's own
+managed Secret, count.
 */}}
 {{- define "stateful-responses-server.createSecret" -}}
 {{- $create := false -}}
-{{- if and .Values.postgres.dsn (not .Values.postgres.existingSecret) -}}{{- $create = true -}}{{- end -}}
-{{- if and .Values.redis.enabled .Values.redis.url (not .Values.redis.existingSecret) -}}{{- $create = true -}}{{- end -}}
+{{- if and (not .Values.postgresql.enabled) .Values.postgres.external.dsn (not .Values.postgres.external.existingSecret) -}}{{- $create = true -}}{{- end -}}
+{{- if and (not .Values.valkey.enabled) .Values.redis.external.url (not .Values.redis.external.existingSecret) -}}{{- $create = true -}}{{- end -}}
 {{- if and .Values.upstream.apiKey (not .Values.upstream.existingSecret) -}}{{- $create = true -}}{{- end -}}
 {{- if and .Values.auth.staticToken (not .Values.auth.existingSecret) -}}{{- $create = true -}}{{- end -}}
+{{- if and (or .Values.reasoning.sealKeys .Values.reasoning.activeSealKey) (not .Values.reasoning.existingSecret) -}}{{- $create = true -}}{{- end -}}
 {{- if $create -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Fullname the bundled dependencies publish their own Service/Secret under.
+Both are aliased ("postgresql", the alias for the "postgres" chart; "valkey",
+its own real name) so this reproduces their shared "cloudpirates.fullname"
+helper rather than reaching across chart boundaries into their template
+namespace: an alias renames a subchart's own .Chart.Name to the alias for
+that instantiation, which is exactly the input this computation needs and
+exactly why calling into the dependency's own template with a passed-through
+context would still need this same fixed name to know which alias it is.
+Assumes neither bundled chart's own fullnameOverride/nameOverride is set,
+which this chart's values.yaml never does.
+*/}}
+{{- define "stateful-responses-server.postgresqlSubchartFullname" -}}
+{{- $name := "postgresql" -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "stateful-responses-server.valkeySubchartFullname" -}}
+{{- $name := "valkey" -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Whether a Postgres (or Redis-protocol) connection is available at all, from
+either source - the in-cluster subchart or the external block - never both:
+exactly one of postgresql.enabled and a populated postgres.external is ever
+true in a chart an installer filled in correctly, and nothing here resolves
+that conflict in favour of one side, so a misconfigured values file that sets
+both still renders a single, self-consistent SRS_POSTGRES_DSN below (the
+subchart wins) rather than silently combining or discarding either.
+*/}}
+{{- define "stateful-responses-server.postgresConfigured" -}}
+{{- if or .Values.postgresql.enabled .Values.postgres.external.dsn .Values.postgres.external.existingSecret -}}true{{- end -}}
+{{- end -}}
+
+{{- define "stateful-responses-server.redisConfigured" -}}
+{{- if or .Values.valkey.enabled .Values.redis.external.url .Values.redis.external.existingSecret -}}true{{- end -}}
 {{- end -}}
 
 {{/*
@@ -92,20 +141,30 @@ grace period is always the drain timeout plus a buffer.
 
 {{/*
 Data of the chart-managed Secret. Keys match the existingSecretKey defaults so
-that switching a field to an external secret is a name change only.
+that switching a field to an external secret is a name change only. Postgres
+and Redis are deliberately absent whenever their in-cluster subchart is
+enabled: that credential then lives in the subchart's own managed Secret, and
+duplicating it into this one would be a second copy of the same material with
+its own, separate rotation story.
 */}}
 {{- define "stateful-responses-server.secretData" -}}
-{{- if and .Values.postgres.dsn (not .Values.postgres.existingSecret) }}
-{{ .Values.postgres.existingSecretKey }}: {{ .Values.postgres.dsn | b64enc }}
+{{- if and (not .Values.postgresql.enabled) .Values.postgres.external.dsn (not .Values.postgres.external.existingSecret) }}
+{{ .Values.postgres.external.existingSecretKey }}: {{ .Values.postgres.external.dsn | b64enc }}
 {{- end }}
-{{- if and .Values.redis.enabled .Values.redis.url (not .Values.redis.existingSecret) }}
-{{ .Values.redis.existingSecretKey }}: {{ .Values.redis.url | b64enc }}
+{{- if and (not .Values.valkey.enabled) .Values.redis.external.url (not .Values.redis.external.existingSecret) }}
+{{ .Values.redis.external.existingSecretKey }}: {{ .Values.redis.external.url | b64enc }}
 {{- end }}
 {{- if and .Values.upstream.apiKey (not .Values.upstream.existingSecret) }}
 {{ .Values.upstream.existingSecretKey }}: {{ .Values.upstream.apiKey | b64enc }}
 {{- end }}
 {{- if and .Values.auth.staticToken (not .Values.auth.existingSecret) }}
 {{ .Values.auth.existingSecretKey }}: {{ .Values.auth.staticToken | b64enc }}
+{{- end }}
+{{- if and .Values.reasoning.sealKeys (not .Values.reasoning.existingSecret) }}
+{{ .Values.reasoning.existingSecretKeySealKeys }}: {{ .Values.reasoning.sealKeys | b64enc }}
+{{- end }}
+{{- if and .Values.reasoning.activeSealKey (not .Values.reasoning.existingSecret) }}
+{{ .Values.reasoning.existingSecretKeyActiveSealKey }}: {{ .Values.reasoning.activeSealKey | b64enc }}
 {{- end }}
 {{- end -}}
 
@@ -159,8 +218,6 @@ run before the regular Secret of the release is applied.
   value: {{ .Values.auth.mode | quote }}
 - name: SRS_AUTH_OWNER_CLAIM
   value: {{ .Values.auth.ownerClaim | quote }}
-- name: SRS_AUTH_CACHE_TTL
-  value: "{{ .Values.auth.cacheTtlSeconds }}s"
 {{- with .Values.auth.introspectUrl }}
 - name: SRS_AUTH_INTROSPECT_URL
   value: {{ . | quote }}
@@ -184,12 +241,18 @@ run before the regular Secret of the release is applied.
       name: {{ default $secret .Values.auth.existingSecret }}
       key: {{ .Values.auth.existingSecretKey }}
 {{- end }}
-{{- if or .Values.postgres.dsn .Values.postgres.existingSecret }}
+{{- if .Values.postgresql.enabled }}
 - name: SRS_POSTGRES_DSN
   valueFrom:
     secretKeyRef:
-      name: {{ default $secret .Values.postgres.existingSecret }}
-      key: {{ .Values.postgres.existingSecretKey }}
+      name: {{ include "stateful-responses-server.postgresqlSubchartFullname" . }}
+      key: uri
+{{- else if or .Values.postgres.external.dsn .Values.postgres.external.existingSecret }}
+- name: SRS_POSTGRES_DSN
+  valueFrom:
+    secretKeyRef:
+      name: {{ default $secret .Values.postgres.external.existingSecret }}
+      key: {{ .Values.postgres.external.existingSecretKey }}
 {{- end }}
 - name: SRS_POSTGRES_MAX_CONNS
   value: {{ .Values.postgres.maxConns | quote }}
@@ -198,16 +261,30 @@ run before the regular Secret of the release is applied.
 - name: SRS_POSTGRES_STATEMENT_TIMEOUT
   value: "{{ .Values.postgres.statementTimeoutSeconds }}s"
 - name: SRS_REDIS_ENABLED
-  value: {{ .Values.redis.enabled | quote }}
-{{- if and .Values.redis.enabled (or .Values.redis.url .Values.redis.existingSecret) }}
+  value: {{ include "stateful-responses-server.redisConfigured" . | ne "" | quote }}
+{{- /*
+$(VALKEY_PASSWORD) below is Kubernetes' own env-var interpolation against the
+var defined immediately above it in this same container, not Helm templating:
+the valkey subchart's Secret carries only a bare password, no combined URI
+the way the postgres subchart's own Secret does (see its secret.yaml), so
+this is where the two are joined into one connection string without ever
+placing the password in a rendered manifest.
+*/}}
+{{- if .Values.valkey.enabled }}
+- name: VALKEY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "stateful-responses-server.valkeySubchartFullname" . }}
+      key: password
+- name: SRS_REDIS_URL
+  value: "redis://:$(VALKEY_PASSWORD)@{{ include "stateful-responses-server.valkeySubchartFullname" . }}.{{ .Release.Namespace }}.svc:6379/0"
+{{- else if or .Values.redis.external.url .Values.redis.external.existingSecret }}
 - name: SRS_REDIS_URL
   valueFrom:
     secretKeyRef:
-      name: {{ default $secret .Values.redis.existingSecret }}
-      key: {{ .Values.redis.existingSecretKey }}
+      name: {{ default $secret .Values.redis.external.existingSecret }}
+      key: {{ .Values.redis.external.existingSecretKey }}
 {{- end }}
-- name: SRS_REDIS_EVENT_BUFFER_TTL
-  value: "{{ .Values.redis.eventBufferTtlSeconds }}s"
 - name: SRS_STORE_RETENTION_DAYS
   value: {{ .Values.store.retentionDays | quote }}
 - name: SRS_STORE_PREFIX_SNAPSHOT_INTERVAL
@@ -222,12 +299,24 @@ run before the regular Secret of the release is applied.
   value: {{ .Values.store.prefixWalkDepth | quote }}
 - name: SRS_JOBS_ENABLED
   value: {{ .Values.jobs.enabled | quote }}
-- name: SRS_JOBS_WORKERS
-  value: {{ .Values.jobs.workers | quote }}
 - name: SRS_JOBS_POLL_INTERVAL
   value: "{{ .Values.jobs.pollIntervalSeconds }}s"
 - name: SRS_JOBS_REAPER_TIMEOUT
   value: "{{ .Values.jobs.reaperTimeoutSeconds }}s"
+{{- if or .Values.reasoning.sealKeys .Values.reasoning.existingSecret }}
+- name: SRS_REASONING_SEAL_KEYS
+  valueFrom:
+    secretKeyRef:
+      name: {{ default $secret .Values.reasoning.existingSecret }}
+      key: {{ .Values.reasoning.existingSecretKeySealKeys }}
+{{- end }}
+{{- if or .Values.reasoning.activeSealKey .Values.reasoning.existingSecret }}
+- name: SRS_REASONING_SEAL_ACTIVE_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ default $secret .Values.reasoning.existingSecret }}
+      key: {{ .Values.reasoning.existingSecretKeyActiveSealKey }}
+{{- end }}
 - name: SRS_TRACING_ENABLED
   value: {{ .Values.tracing.enabled | quote }}
 {{- with .Values.tracing.endpoint }}

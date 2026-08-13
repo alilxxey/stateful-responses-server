@@ -29,3 +29,8 @@ package-lock.json
 *.swp
 *~
 .DS_Store
+
+# Fetched by `helm dependency build` from Chart.lock, which IS tracked and
+# pins the exact version and digest; the archives themselves are as
+# regenerable as a vendored Go module and don't belong in git.
+chart/charts/*.tgz

@@ -81,7 +81,6 @@ auth:
   # but rejected at startup: no working plugin backs either one yet)
   mode: passthrough
   ownerClaim: sub
-  cacheTtlSeconds: 300
   introspectUrl: ""
   oidc:
     issuer: ""
@@ -91,22 +90,93 @@ auth:
   existingSecret: ""
   existingSecretKey: auth-static-token
 
-postgres:
-  dsn: ""
+# Sealed reasoning: the only cryptographic key material this chart handles,
+# wired exactly like postgres.external.dsn / redis.external.url / upstream.
+# apiKey / auth.staticToken above - an inline value for evaluation, or
+# existingSecret for everywhere else - never a bare value in extraEnv, which
+# would put a 32-byte AES-256 key in plaintext in the Deployment manifest,
+# Helm release history and any GitOps repo. Leaving sealKeys empty leaves the
+# feature off end to end; nothing else in this chart depends on it.
+reasoning:
+  # id:base64key[,id2:base64key2,...], one 32-byte AES-256-GCM key per id.
+  sealKeys: ""
+  # Which id in sealKeys new tokens are sealed under; every other id stays
+  # valid for opening a token minted before a rotation.
+  activeSealKey: ""
   existingSecret: ""
-  existingSecretKey: postgres-dsn
+  existingSecretKeySealKeys: reasoning-seal-keys
+  existingSecretKeyActiveSealKey: reasoning-seal-active-key
+
+# In-cluster Postgres via the bundled "postgres" dependency (aliased
+# postgresql below), the official postgres image under Apache-2.0 from
+# CloudPirates - not bitnami/postgresql, which moved behind a paid
+# subscription in September 2025 and is no longer freely usable.
+# Mutually exclusive with postgres.external: exactly one supplies the DSN
+# the server and the migrate Job use, chosen by postgresql.enabled alone,
+# so a value under the wrong one of the two is silently never read rather
+# than silently overriding the other.
+postgresql:
+  enabled: false
+  auth:
+    username: stateful_responses
+    database: stateful_responses
+    # Left blank on purpose: the subchart's own secret.yaml generates a
+    # random password and persists it (via a lookup against its own prior
+    # Secret) across every subsequent helm upgrade, rather than asking for
+    # a plaintext value here.
+    password: ""
+  persistence:
+    size: 20Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+postgres:
+  # Used only when postgresql.enabled is false: any managed or self-hosted
+  # Postgres this chart does not deploy itself.
+  external:
+    dsn: ""
+    existingSecret: ""
+    existingSecretKey: postgres-dsn
   maxConns: 20
   minConns: 2
   statementTimeoutSeconds: 30
 
-redis:
-  # Optional at runtime: without it resumable streams and the key-validation
-  # cache degrade, nothing else does.
+# In-cluster Redis-protocol cache via the bundled "valkey" dependency, the
+# official valkey image under Apache-2.0 from CloudPirates. Valkey, not
+# Redis: Redis itself moved off a permissive license in 2024 and, even
+# back under an OSI-approved license since Redis 8 (AGPLv3), carries
+# copyleft terms most consumers of an OSS chart would rather not take on
+# for a dependency; Valkey is the BSD-3-Clause fork maintained under the
+# Linux Foundation, wire-compatible with the Redis protocol this server
+# speaks. Mutually exclusive with redis.external.
+valkey:
   enabled: false
-  url: ""
-  existingSecret: ""
-  existingSecretKey: redis-url
-  eventBufferTtlSeconds: 86400
+  auth:
+    enabled: true
+    # Same reasoning as postgresql.auth.password above: left blank so the
+    # subchart generates and persists it.
+    password: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+redis:
+  # Optional at runtime regardless of source: without it resumable streams
+  # and the key-validation cache degrade, nothing else does. SRS_REDIS_
+  # ENABLED and SRS_REDIS_URL are both derived from whichever of valkey.
+  # enabled or redis.external is active - there is no separate on/off
+  # switch to keep in sync with either.
+  external:
+    url: ""
+    existingSecret: ""
+    existingSecretKey: redis-url
 
 store:
   retentionDays: 30
@@ -131,7 +201,6 @@ store:
 
 jobs:
   enabled: true
-  workers: 4
   pollIntervalSeconds: 2
   reaperTimeoutSeconds: 900
 
@@ -292,11 +361,25 @@ prometheusRule:
       threshold: 0
       for: 5m
       severity: critical
-    jobsQueueDepth:
+    jobsStale:
       enabled: true
-      threshold: 100
-      for: 15m
       severity: warning
+      # Thresholds are small multiples of how often each kind actually
+      # ticks, not arbitrary: the reaper's interval is jobs.
+      # pollIntervalSeconds above (2s by default) and is genuinely
+      # configurable; partition maintenance and retention both tick on a
+      # fixed 24h interval hardcoded in internal/jobs (no chart knob
+      # controls it), so their thresholds below assume that interval - review
+      # them alongside internal/jobs if that ever changes.
+      reaper:
+        thresholdSeconds: 900
+        for: 5m
+      partitions:
+        thresholdSeconds: 172800
+        for: 30m
+      retention:
+        thresholdSeconds: 259200
+        for: 30m
     nonTerminatedStreams:
       enabled: true
       window: 10m

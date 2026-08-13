@@ -15,3 +15,26 @@ sources:
   - https://github.com/stateful-responses/stateful-responses-server
 annotations:
   licenses: Apache-2.0
+maintainers:
+  - name: stateful-responses-server
+    url: https://github.com/stateful-responses/stateful-responses-server
+# Both dependencies package the official upstream image (postgres, valkey)
+# under Apache-2.0 and are gated off by default (see postgresql.enabled /
+# valkey.enabled in values.yaml): a values-only toggle, not a second chart to
+# maintain, brings up an in-cluster instance for evaluation or self-hosting,
+# and the same toggle left false routes the server at postgres.external /
+# redis.external instead - see values.yaml's own comments on both blocks for
+# why bitnami/postgresql and bitnami/redis are not used here (both moved
+# behind a paid subscription in September 2025; CloudPirates publishes
+# actively maintained, Apache-2.0, drop-in successors built on the official
+# upstream images).
+dependencies:
+  - name: postgres
+    alias: postgresql
+    version: "0.19.15"
+    repository: "oci://registry-1.docker.io/cloudpirates"
+    condition: postgresql.enabled
+  - name: valkey
+    version: "0.25.4"
+    repository: "oci://registry-1.docker.io/cloudpirates"
+    condition: valkey.enabled
