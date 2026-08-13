@@ -212,6 +212,43 @@ func TestRunMaintenanceLockedAppliesMaintenanceTimeoutNotPoolTimeout(t *testing.
 	}
 }
 
+// crossProcessLockKey mirrors internal/store/testpg's own unexported
+// constant of the same value: this file cannot import testpg (testpg
+// itself imports internal/store, so a white-box test inside package store
+// would create a cycle), but a test that touches real conversations/
+// responses/items rows outside testpg's own truncate-and-lock discipline
+// still needs the same cross-process serialization testpg provides for
+// every other integration test in the module, or it can genuinely deadlock
+// against an unrelated package's own concurrent test binary mutating the
+// same shared tables - reproduced directly under `go test ... -p 4` before
+// this lock was added.
+const crossProcessLockKey = 913621175
+
+// acquireCrossProcessLock blocks until this test holds crossProcessLockKey
+// on the server, on a connection held for the rest of the test via
+// t.Cleanup, the same session-scoped shape testpg.Open uses for the same
+// reason: pg_advisory_unlock only releases a lock taken on the same
+// backend that took it.
+func acquireCrossProcessLock(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	conn, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquireCrossProcessLock: acquire connection: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := conn.Exec(ctx, "select pg_advisory_lock($1)", crossProcessLockKey); err != nil {
+		conn.Release()
+		t.Fatalf("acquireCrossProcessLock: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := conn.Exec(context.Background(), "select pg_advisory_unlock($1)", crossProcessLockKey); err != nil {
+			t.Errorf("acquireCrossProcessLock: release: %v", err)
+		}
+		conn.Release()
+	})
+}
+
 // TestSharedRetentionLockKeyExcludesBothOperations proves DropExpiredPartitions
 // and DeleteExpiredConversations actually contend for the same advisory lock
 // key, not merely that the source names lockKeyRetention in both places. A
@@ -235,6 +272,7 @@ func TestSharedRetentionLockKeyExcludesBothOperations(t *testing.T) {
 		t.Fatalf("OpenPostgres: %v", err)
 	}
 	t.Cleanup(pg.Close)
+	acquireCrossProcessLock(t, pg.pool)
 
 	// A genuine drop candidate: a partition for a month over 24h in the
 	// past. srs_create_month_partition is called directly (the same

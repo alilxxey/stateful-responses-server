@@ -450,18 +450,14 @@ func TestDeleteFinishedJobsLeavesQueuedAndRunningJobsAlone(t *testing.T) {
 
 // --- partition-poisoning blast radius ---
 
-// TestEnsurePartitionsIsolatesOnePoisonedMonthFromOthers reproduces the
-// wider blast radius a hostile review found directly: srs_ensure_partitions
-// used to iterate every table and month inside one PL/pgSQL call with no
-// per-iteration isolation, so a single (table, month) pair already poisoned
-// - a row landed in the default partition before its own month partition
-// could be created - aborted the whole call, taking down every OTHER month
-// and table it would otherwise have created too, not merely the poisoned
-// pair. Migration 00005 gives each (table, month) pair its own implicit
-// savepoint. This proves the fix, not merely the mechanism: an unpoisoned
-// month for the SAME table, and the poisoned month for a DIFFERENT table,
-// both still get created in the same call that fails to create the
-// poisoned pair itself.
+// TestEnsurePartitionsIsolatesOnePoisonedMonthFromOthers proves
+// srs_ensure_partitions' own isolation: a single (table, month) pair
+// already poisoned - a row landed in the default partition before its own
+// month partition could be created - runs inside its own implicit
+// savepoint (migration 00005), so its failure rolls back only that pair,
+// not the whole call. An unpoisoned month for the SAME table, and the
+// poisoned month for a DIFFERENT table, both still get created in the same
+// call that fails to create the poisoned pair itself.
 func TestEnsurePartitionsIsolatesOnePoisonedMonthFromOthers(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()

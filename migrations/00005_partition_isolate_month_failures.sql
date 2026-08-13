@@ -1,23 +1,19 @@
 -- +goose Up
 
--- srs_ensure_partitions previously called srs_create_month_partition directly
--- in its double loop: a single (table, month) pair that fails - the exact
--- shape of the default-partition poisoning migration 00001's own comment
--- warns about - propagated the exception out of the whole PL/pgSQL call,
--- which runMaintenanceLocked then rolls back as one transaction. That aborts
--- every OTHER (table, month) pair the same call would otherwise have
--- created too, including an earlier, unpoisoned month for the same table and
--- every month for the other two tables, not merely the one pair that
--- actually failed.
---
--- Each iteration below now runs inside its own begin/exception/end block,
--- which PL/pgSQL implements with an implicit savepoint: an exception there
--- rolls back only that iteration's own attempt and the loop continues, so
--- one poisoned (table, month) pair can no longer block any other pair in
--- the same call. The failure itself is not silently dropped - it surfaces
--- as a Postgres WARNING naming the table and month - but it no longer
--- prevents forward progress on everything else EnsurePartitions was asked
--- to create in the same tick.
+-- Each (table, month) pair below runs inside its own begin/exception/end
+-- block, which PL/pgSQL implements with an implicit savepoint: an exception
+-- there rolls back only that one iteration's own attempt, and the loop
+-- continues to the next pair. Without this, a single (table, month) pair
+-- already poisoned - the default-partition scenario migration 00001's own
+-- comment warns about, a row landed there before its own month partition
+-- could be created - would propagate its exception out of the whole
+-- PL/pgSQL call, which runMaintenanceLocked rolls back as one transaction;
+-- that would abort every OTHER (table, month) pair the same call would
+-- otherwise have created too, including an earlier, unpoisoned month for
+-- the same table and every month for the other two tables, not merely the
+-- one pair that actually failed. The failure itself is not silently
+-- dropped - it surfaces as a Postgres WARNING naming the table and month -
+-- it only stops blocking every other pair's own forward progress.
 -- +goose StatementBegin
 create or replace function srs_ensure_partitions(ahead_months int default 3)
 returns setof text
