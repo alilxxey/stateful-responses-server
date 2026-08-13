@@ -447,3 +447,84 @@ func TestDeleteFinishedJobsLeavesQueuedAndRunningJobsAlone(t *testing.T) {
 		t.Fatalf("the done job survived retention")
 	}
 }
+
+// --- partition-poisoning blast radius ---
+
+// TestEnsurePartitionsIsolatesOnePoisonedMonthFromOthers reproduces the
+// wider blast radius a hostile review found directly: srs_ensure_partitions
+// used to iterate every table and month inside one PL/pgSQL call with no
+// per-iteration isolation, so a single (table, month) pair already poisoned
+// - a row landed in the default partition before its own month partition
+// could be created - aborted the whole call, taking down every OTHER month
+// and table it would otherwise have created too, not merely the poisoned
+// pair. Migration 00005 gives each (table, month) pair its own implicit
+// savepoint. This proves the fix, not merely the mechanism: an unpoisoned
+// month for the SAME table, and the poisoned month for a DIFFERENT table,
+// both still get created in the same call that fails to create the
+// poisoned pair itself.
+func TestEnsurePartitionsIsolatesOnePoisonedMonthFromOthers(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	const owner = "owner-partition-poison"
+
+	// Poison one specific future month for `responses` only, by landing a
+	// row there before any partition for that month exists.
+	poisonMonth := time.Now().AddDate(0, 9, 0)
+	poisoned, err := db.Store.CreateResponse(ctx, store.NewResponse{
+		ID: ids.Mint(ids.PrefixResponse), OwnerID: owner, Model: "m",
+		Status: store.StatusCompleted, CreatedAt: poisonMonth,
+	})
+	if err != nil {
+		t.Fatalf("CreateResponse (poison): %v", err)
+	}
+
+	var tableoid string
+	if err := db.Pool.QueryRow(ctx,
+		"select tableoid::regclass::text from responses where id = $1 and owner_id = $2",
+		poisoned.ID, owner,
+	).Scan(&tableoid); err != nil {
+		t.Fatalf("query tableoid: %v", err)
+	}
+	if tableoid != "responses_default" {
+		t.Fatalf("setup did not actually poison %s: landed in %s, not responses_default", poisonMonth.Format("2006-01"), tableoid)
+	}
+
+	// The call itself must succeed - not error out - even though the
+	// poisoned month cannot be created; the old, unisolated function
+	// propagated that one failure as the whole call's own error.
+	if _, err := db.Store.EnsurePartitions(ctx, 10); err != nil {
+		t.Fatalf("EnsurePartitions returned an error because one of ten months was poisoned; the whole call must still succeed: %v", err)
+	}
+
+	// A different, unpoisoned month for the SAME table (responses) must now
+	// exist: proven by inserting a row there and confirming it lands
+	// outside the default partition.
+	unpoisonedMonth := poisonMonth.AddDate(0, -1, 0)
+	otherResp, err := db.Store.CreateResponse(ctx, store.NewResponse{
+		ID: ids.Mint(ids.PrefixResponse), OwnerID: owner, Model: "m",
+		Status: store.StatusCompleted, CreatedAt: unpoisonedMonth,
+	})
+	if err != nil {
+		t.Fatalf("CreateResponse (unpoisoned month, same table): %v", err)
+	}
+	if err := db.Pool.QueryRow(ctx,
+		"select tableoid::regclass::text from responses where id = $1 and owner_id = $2",
+		otherResp.ID, owner,
+	).Scan(&tableoid); err != nil {
+		t.Fatalf("query tableoid: %v", err)
+	}
+	if tableoid == "responses_default" {
+		t.Fatalf("responses partition for %s was not created: an earlier poisoned month (%s) blocked it, the exact blast radius this migration exists to shrink", unpoisonedMonth.Format("2006-01"), poisonMonth.Format("2006-01"))
+	}
+
+	// The SAME poisoned month for a DIFFERENT table (items has no rows
+	// landing in responses_default to poison it) must also now exist.
+	itemsPartition := "items_p" + poisonMonth.Format("200601")
+	var itemsExists bool
+	if err := db.Pool.QueryRow(ctx, "select to_regclass('public.'||$1) is not null", itemsPartition).Scan(&itemsExists); err != nil {
+		t.Fatalf("query to_regclass(%s): %v", itemsPartition, err)
+	}
+	if !itemsExists {
+		t.Fatalf("%s was not created: a poisoned responses month blocked an unrelated table's own partition for the same month, the exact cross-table blast radius this migration exists to shrink", itemsPartition)
+	}
+}
