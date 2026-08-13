@@ -50,11 +50,17 @@ func newCreateStreamTestServer(t *testing.T, upURL string, st store.Store, gate 
 	})
 }
 
-// sseEvent is one parsed frame off the wire: the event: line, the
+// sseFrame is one parsed frame off the wire: the event: line, the
 // sequence_number and type keys the emitter splices in, and the raw
 // remainder for a caller to decode into whichever typed payload the event's
-// own type names.
-type sseEvent struct {
+// own type names. This lives here, in the untagged suite, rather than in
+// the integration-tagged harness that also depends on it
+// (harness_integration_test.go's own assertStreamContract): a build tag
+// hides its file from a run that does not request it, and every test in
+// this package - tagged or not - has to see the same parseSSE and the same
+// sseFrame shape, so the one definition has to live somewhere neither tag
+// hides.
+type sseFrame struct {
 	EventLine string
 	Type      string
 	Seq       int64
@@ -70,14 +76,14 @@ type sseEvent struct {
 // with Type "[DONE]" and no Fields, rather than silently dropped, so a
 // caller can assert it is really the last frame and that it is not
 // duplicated by a synthesised terminator that had nothing to add.
-func parseSSE(t *testing.T, body []byte) []sseEvent {
+func parseSSE(t testing.TB, body string) []sseFrame {
 	t.Helper()
-	raw := strings.TrimRight(string(body), "\n")
+	raw := strings.TrimRight(body, "\n")
 	if raw == "" {
 		return nil
 	}
 	blocks := strings.Split(raw, "\n\n")
-	events := make([]sseEvent, 0, len(blocks))
+	frames := make([]sseFrame, 0, len(blocks))
 	for _, b := range blocks {
 		b = strings.TrimSpace(b)
 		if b == "" {
@@ -103,7 +109,7 @@ func parseSSE(t *testing.T, body []byte) []sseEvent {
 			if sawEvent {
 				t.Fatalf("the [DONE] sentinel must carry no event: line of its own, got %q", eventLine)
 			}
-			events = append(events, sseEvent{Type: "[DONE]"})
+			frames = append(frames, sseFrame{Type: "[DONE]"})
 			continue
 		}
 		if !sawEvent {
@@ -124,61 +130,61 @@ func parseSSE(t *testing.T, body []byte) []sseEvent {
 		if err := json.Unmarshal(fields["sequence_number"], &seq); err != nil {
 			t.Fatalf("sse payload carries no valid \"sequence_number\" key: %v (line=%s)", err, dataLine)
 		}
-		events = append(events, sseEvent{EventLine: eventLine, Type: typ, Seq: seq, Fields: fields})
+		frames = append(frames, sseFrame{EventLine: eventLine, Type: typ, Seq: seq, Fields: fields})
 	}
-	return events
+	return frames
 }
 
-// eventTypes renders events' own Type sequence, for a single-line diff
+// eventTypes renders frames' own Type sequence, for a single-line diff
 // against the exact ordering a test expects.
-func eventTypes(events []sseEvent) []string {
-	out := make([]string, len(events))
-	for i, e := range events {
-		out[i] = e.Type
+func eventTypes(frames []sseFrame) []string {
+	out := make([]string, len(frames))
+	for i, f := range frames {
+		out[i] = f.Type
 	}
 	return out
 }
 
-// decodeField unmarshals one named field of ev's own payload into v,
-// failing the test loudly if the key is missing or does not decode - never
-// silently leaving v at its zero value, which would make a wrong wire shape
+// decodeField unmarshals one named field of f's own payload into v, failing
+// the test loudly if the key is missing or does not decode - never silently
+// leaving v at its zero value, which would make a wrong wire shape
 // indistinguishable from a correct one that merely happened to carry a zero.
-func decodeField(t *testing.T, ev sseEvent, key string, v any) {
+func decodeField(t *testing.T, f sseFrame, key string, v any) {
 	t.Helper()
-	raw, ok := ev.Fields[key]
+	raw, ok := f.Fields[key]
 	if !ok {
-		t.Fatalf("event %q carries no %q field", ev.Type, key)
+		t.Fatalf("event %q carries no %q field", f.Type, key)
 	}
 	if err := json.Unmarshal(raw, v); err != nil {
-		t.Fatalf("event %q field %q: %v (raw=%s)", ev.Type, key, err, raw)
+		t.Fatalf("event %q field %q: %v (raw=%s)", f.Type, key, err, raw)
 	}
 }
 
-// decodeResponse decodes ev's own "response" field into the real
+// decodeResponse decodes f's own "response" field into the real
 // translate.Response type, the shape response.created, response.in_progress
 // and every terminator carries.
-func decodeResponse(t *testing.T, ev sseEvent) translate.Response {
+func decodeResponse(t *testing.T, f sseFrame) translate.Response {
 	t.Helper()
 	var resp translate.Response
-	decodeField(t, ev, "response", &resp)
+	decodeField(t, f, "response", &resp)
 	return resp
 }
 
 // requireSequenceNumbersAreExactlyOneToN pins the durable-cursor guarantee
 // literally: not merely "increasing", which a sequence with gaps would also
-// satisfy, but the exact values 1..len(events) in order, matching what a
+// satisfy, but the exact values 1..len(frames) in order, matching what a
 // single shared counter incremented once per successful emit actually
 // produces.
-func requireSequenceNumbersAreExactlyOneToN(t *testing.T, events []sseEvent) {
+func requireSequenceNumbersAreExactlyOneToN(t *testing.T, frames []sseFrame) {
 	t.Helper()
-	for i, e := range events {
-		if e.Type == "[DONE]" {
+	for i, f := range frames {
+		if f.Type == "[DONE]" {
 			continue
 		}
 		want := int64(i + 1)
-		if e.Seq != want {
+		if f.Seq != want {
 			t.Fatalf("event[%d] (%s) sequence_number = %d, want %d: sequence numbers must be exactly 1..N with no gaps or repeats",
-				i, e.Type, e.Seq, want)
+				i, f.Type, f.Seq, want)
 		}
 	}
 }
@@ -227,7 +233,7 @@ func TestCreateStreamingCleanStreamWireBytesAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read body: %v", err)
 	}
-	events := parseSSE(t, raw)
+	events := parseSSE(t, string(raw))
 
 	wantTypes := []string{
 		translate.EventResponseCreated,
@@ -424,7 +430,7 @@ func TestCreateStreamingTruncatedUpstreamReportsFailedNotCompleted(t *testing.T)
 	if err != nil {
 		t.Fatalf("read body: %v", err)
 	}
-	events := parseSSE(t, raw)
+	events := parseSSE(t, string(raw))
 
 	// The exact type sequence fakeupstream.ModelTruncate's own two chunks
 	// (a role-only opener, contributing nothing, then one content delta)
@@ -816,7 +822,7 @@ func TestCreateStreamingLengthFinishReasonProducesIncompleteStatus(t *testing.T)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%s)", res.StatusCode, raw)
 	}
-	events := parseSSE(t, raw)
+	events := parseSSE(t, string(raw))
 	if len(events) < 2 {
 		t.Fatalf("too few events parsed: %d (body=%s)", len(events), raw)
 	}
@@ -888,7 +894,7 @@ func TestCreateStreamingStoreFalseNeverTouchesStoreOrSchedulesPersistence(t *tes
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%s)", res.StatusCode, raw)
 	}
-	events := parseSSE(t, raw)
+	events := parseSSE(t, string(raw))
 	completed := decodeResponse(t, events[len(events)-2])
 	if completed.Status != translate.StatusCompleted {
 		t.Fatalf("response.status = %q, want %q", completed.Status, translate.StatusCompleted)
@@ -952,7 +958,7 @@ func TestCreateStreamingReasoningScenarioEmitsReasoningEventFamily(t *testing.T)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%s)", res.StatusCode, raw)
 	}
-	events := parseSSE(t, raw)
+	events := parseSSE(t, string(raw))
 
 	const wantReasoning = "Considering the request before answering."
 	var gotSummaryDelta, gotTextDelta string
@@ -1095,7 +1101,7 @@ func TestFallbackStreamPayloadCarriesAWrappedFailedSnapshotNotABareError(t *test
 		t.Fatalf("streams_unterminated_total = %v, want %v: a handler reaching Close with no write ever failed and no terminator ever emitted is exactly the bug shape this counter exists to catch", got, unterminatedBefore+1)
 	}
 
-	events := parseSSE(t, rec.Body.Bytes())
+	events := parseSSE(t, rec.Body.String())
 	if len(events) != 2 {
 		t.Fatalf("events = %+v, want exactly 2 (the synthesised terminator, then [DONE]) (body=%s)", events, rec.Body.Bytes())
 	}

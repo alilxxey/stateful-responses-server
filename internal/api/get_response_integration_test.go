@@ -31,11 +31,13 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
 
-// otherBearer is a second credential newRetrievalIntegrationServer accepts,
-// resolving to a different owner than goodBearer: every tenancy test in this
-// file needs two real, distinct owners to ask the store to actually enforce
-// its own filter, not merely a single owner asking about an id it never had.
-const otherBearer = "good-token-owner-2"
+// otherBearer, the second credential newRetrievalIntegrationServer accepts
+// below, resolving to a different owner than goodBearer, is defined in
+// harness_integration_test.go: every tenancy test in this file needs two
+// real, distinct owners to ask the store to actually enforce its own
+// filter, not merely a single owner asking about an id it never had, and
+// the harness's own tests need that exact same distinct-owner credential
+// for the same reason.
 
 // newRetrievalIntegrationServer takes a store.Store directly, rather than
 // *testpg.DB, so a caller that needs finishTurn's own detached persistence
@@ -209,7 +211,7 @@ func TestGetResponseIntegrationMatchesStreamedTerminalOutputText(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("stream status = %d, want 200 (body=%s)", res.StatusCode, raw)
 	}
-	events := parseSSE(t, raw)
+	events := parseSSE(t, string(raw))
 
 	var completed translate.Response
 	var sawCompleted bool
