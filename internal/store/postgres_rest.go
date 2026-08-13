@@ -63,8 +63,72 @@ func (p *Postgres) SetConversationMetadata(ctx context.Context, ownerID, id stri
 
 func (p *Postgres) DeleteConversation(ctx context.Context, ownerID, id string) error {
 	start := time.Now()
-	rows, err := p.q.DeleteConversation(ctx, sqlcgen.DeleteConversationParams{ID: id, OwnerID: ownerID})
+	rows, err := p.deleteConversationCascade(ctx, ownerID, id)
 	return affected("delete_conversation", start, rows, err)
+}
+
+// deleteConversationCascade mirrors deleteResponseCascade's own transaction
+// shape (postgres.go), but in the opposite order: conversations -> responses
+// is an ON DELETE CASCADE foreign key (migrations/00001_core_schema.sql), so
+// items and prefix_blobs - reachable only through a join to responses, since
+// neither carries a per-owner column DeleteItemsForConversations/
+// DeletePrefixBlobsForConversations can filter on directly (the same two
+// statements DeleteExpiredConversations already uses for retention, reused
+// here unchanged) - would find nothing left to join against once the
+// conversation's own delete has already cascaded those responses away.
+// Removing them first, while the responses they belong to still exist, is
+// what deleteResponseCascade does not have to worry about, because a single
+// response's own items and prefix blobs are addressed by response_id and
+// owner_id directly, with no join in the way at all.
+//
+// DeleteItemsForConversations/DeletePrefixBlobsForConversations take no
+// owner_id of their own to filter by, so what actually keeps a request
+// naming a foreign or missing conversation id from touching another
+// tenant's items and prefix blobs is that nothing this transaction writes
+// is visible to any other session, and never becomes so, unless it commits
+// - and it commits only once the owner-scoped GetConversation read below has
+// confirmed id genuinely belongs to ownerID. A foreign or missing id returns
+// before Commit is ever reached, so the deferred Rollback discards
+// everything the cascade wrote in the same breath it discards the attempted
+// delete of the conversation row itself. Confirming ownership up front,
+// before spending two full-table cascade statements on a request already
+// known to be answered with "not found", is an efficiency choice on top of
+// that guarantee, not the guarantee's own source.
+func (p *Postgres) deleteConversationCascade(ctx context.Context, ownerID, id string) (int64, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("store: delete conversation: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := sqlcgen.New(tx)
+
+	if _, err := q.GetConversation(ctx, sqlcgen.GetConversationParams{ID: id, OwnerID: ownerID}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("store: delete conversation: check ownership: %w", err)
+	}
+
+	ids := []string{id}
+	if _, err := q.DeleteItemsForConversations(ctx, ids); err != nil {
+		return 0, fmt.Errorf("store: delete conversation: delete items: %w", err)
+	}
+	if _, err := q.DeletePrefixBlobsForConversations(ctx, ids); err != nil {
+		return 0, fmt.Errorf("store: delete conversation: delete prefix blobs: %w", err)
+	}
+
+	rows, err := q.DeleteConversation(ctx, sqlcgen.DeleteConversationParams{ID: id, OwnerID: ownerID})
+	if err != nil {
+		return 0, fmt.Errorf("store: delete conversation: delete conversation: %w", err)
+	}
+	if rows == 0 {
+		return 0, nil
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("store: delete conversation: commit: %w", err)
+	}
+	return rows, nil
 }
 
 // --- Jobs ---

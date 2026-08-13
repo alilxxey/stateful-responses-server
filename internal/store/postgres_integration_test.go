@@ -1072,3 +1072,101 @@ func TestDeleteResponseForeignOwnerLeavesItemsAndPrefixBlobsUntouched(t *testing
 		t.Fatalf("GetPrefixBlob(after a foreign delete attempt) = %v, want success", err)
 	}
 }
+
+// TestDeleteConversationCascadesToResponsesItemsAndPrefixBlobs sets up a
+// conversation, one response inside it, one item row and one prefix blob,
+// deletes the conversation straight against real Postgres, and requires
+// every one of those rows gone: the schema's own ON DELETE CASCADE only
+// ever reaches responses.conversation_id, so items and prefix blobs -
+// reachable by response_id alone, with no foreign key of their own back to
+// either the response or the conversation - would otherwise survive,
+// reachable forever by nothing that could ever reach them again.
+func TestDeleteConversationCascadesToResponsesItemsAndPrefixBlobs(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := db.Store
+	const owner = "owner-delete-conversation-cascade"
+
+	conv := mustCreateConversation(t, ctx, s, owner)
+	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner, ConversationID: strPtr(conv.ID)})
+	mustAppendItems(t, ctx, s, []store.Item{{
+		ID: ids.Mint(ids.PrefixMessage), ResponseID: resp.ID, ConversationID: strPtr(conv.ID), OwnerID: owner,
+		Origin: store.OriginInput, Seq: 0, Type: "message", Payload: json.RawMessage(`{"type":"message","role":"user","content":[]}`),
+	}})
+	if err := s.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: resp.ID, Kind: store.BlobSnapshot,
+		Body: []byte("snapshot"), RawLen: 8, PromptHash: []byte("hash-" + resp.ID),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob: %v", err)
+	}
+
+	if err := s.DeleteConversation(ctx, owner, conv.ID); err != nil {
+		t.Fatalf("DeleteConversation: %v", err)
+	}
+
+	if _, err := s.GetConversation(ctx, owner, conv.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetConversation(after delete) = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetResponse(ctx, owner, resp.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetResponse(after delete) = %v, want ErrNotFound: the schema's own cascade should already have removed it", err)
+	}
+	items, err := s.ListResponseItems(ctx, owner, resp.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems(after delete): %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("ListResponseItems(after delete) = %v, want empty: DeleteConversation must remove its responses' own item rows, not merely the conversation and response rows", items)
+	}
+	if _, err := s.GetPrefixBlob(ctx, resp.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetPrefixBlob(after delete) = %v, want ErrNotFound: DeleteConversation must remove its responses' own prefix blobs too", err)
+	}
+}
+
+// TestDeleteConversationForeignOwnerLeavesResponsesItemsAndPrefixBlobsUntouched
+// is the negative control: a delete that does not even match the
+// conversation row (the existing tenancy contract, ErrNotFound) must leave
+// every table it would otherwise touch completely alone - proof that
+// deleteConversationCascade's own transaction genuinely gates the whole
+// cascade on the owner-scoped delete actually matching a row, not merely on
+// the two cascade statements happening to run after a read that looked
+// like a check.
+func TestDeleteConversationForeignOwnerLeavesResponsesItemsAndPrefixBlobsUntouched(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	s := db.Store
+	const ownerA, ownerB = "owner-delete-conv-cascade-a", "owner-delete-conv-cascade-b"
+
+	conv := mustCreateConversation(t, ctx, s, ownerA)
+	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: ownerA, ConversationID: strPtr(conv.ID)})
+	mustAppendItems(t, ctx, s, []store.Item{{
+		ID: ids.Mint(ids.PrefixMessage), ResponseID: resp.ID, ConversationID: strPtr(conv.ID), OwnerID: ownerA,
+		Origin: store.OriginInput, Seq: 0, Type: "message", Payload: json.RawMessage(`{"type":"message","role":"user","content":[]}`),
+	}})
+	if err := s.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: resp.ID, Kind: store.BlobSnapshot,
+		Body: []byte("snapshot"), RawLen: 8, PromptHash: []byte("hash-" + resp.ID),
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob: %v", err)
+	}
+
+	if err := s.DeleteConversation(ctx, ownerB, conv.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DeleteConversation(foreign owner) = %v, want ErrNotFound", err)
+	}
+
+	if _, err := s.GetConversation(ctx, ownerA, conv.ID); err != nil {
+		t.Fatalf("GetConversation(own owner, after a foreign delete attempt) = %v, want success", err)
+	}
+	if _, err := s.GetResponse(ctx, ownerA, resp.ID); err != nil {
+		t.Fatalf("GetResponse(own owner, after a foreign delete attempt) = %v, want success", err)
+	}
+	items, err := s.ListResponseItems(ctx, ownerA, resp.ID)
+	if err != nil {
+		t.Fatalf("ListResponseItems: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("ListResponseItems(after a foreign delete attempt) = %v, want the one untouched item row", items)
+	}
+	if _, err := s.GetPrefixBlob(ctx, resp.ID); err != nil {
+		t.Fatalf("GetPrefixBlob(after a foreign delete attempt) = %v, want success", err)
+	}
+}
