@@ -20,37 +20,45 @@ import (
 	"testing"
 
 	dto "github.com/prometheus/client_model/go"
+
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 )
 
-// mandatoryStreamEventTypes are the SSE event types a streamed turn must
-// emit to actually deliver its own content to a client, as opposed to the
-// structural framing events (response.in_progress, and the
-// content_part.added/done pair wrapping a text delta that already carries
-// the same position information) that repeat what some other event on
-// this list already says. Six belong to any streamed turn at all - the
-// response opening, an output item opening and closing, and the text
-// delta/done pair a message streams its own content through - and the
-// remaining six are one delta and one done per direction for each of the
-// two reasoning families this server supports: the summary family a
-// client renders thinking from, and the text family a stricter client
-// reads instead.
+// coreStreamEventTypes are the response-lifecycle events any streamed turn
+// emits regardless of whether it reasons about anything: the response
+// opening, an output item opening and closing, the text delta/done pair a
+// message streams its own content through, and the terminal snapshot.
+// Kept as its own list, separate from the two reasoning-family lists below,
+// so a regression confined to one reasoning family is named as that family
+// failing rather than folded into one large event-type loop that cannot
+// say which kind of event actually went missing.
 //
 // Every value here is a literal string, not a translate package constant:
 // a rename in that package's own event vocabulary must show up here as a
 // mismatch between what actually appears on the wire and what this list
 // still expects, not silently follow the rename to wherever some
 // dashboard's own query is still pinned to the old name.
-var mandatoryStreamEventTypes = []string{
+var coreStreamEventTypes = []string{
 	"response.created",
 	"response.output_item.added",
 	"response.output_item.done",
 	"response.output_text.delta",
 	"response.output_text.done",
 	"response.completed",
+}
+
+// reasoningSummaryEventTypes are the summary family's own events: the one
+// a client renders thinking from, and the one M1 treats as mandatory.
+var reasoningSummaryEventTypes = []string{
 	"response.reasoning_summary_part.added",
 	"response.reasoning_summary_part.done",
 	"response.reasoning_summary_text.delta",
 	"response.reasoning_summary_text.done",
+}
+
+// reasoningTextEventTypes are the text family's own events: what a
+// stricter client reads instead of the summary family.
+var reasoningTextEventTypes = []string{
 	"response.reasoning_text.delta",
 	"response.reasoning_text.done",
 }
@@ -123,7 +131,11 @@ func describeMatch(labels map[string]string) string {
 // nothing to a Gather pass, so an unincremented counter and one that was
 // never even touched by this build both read back as 0 either way, and
 // only a real positive value tells them apart from a counter that
-// actually fired.
+// actually fired. That same absent-reads-0 collapse is exactly why a
+// positive check like this one never needs a separate presence proof the
+// way an exact-zero check does (see requireCounterPresentAndZero): a
+// family deleted outright reads 0 here too, which already fails a ">0"
+// bar on its own.
 func requireCounterMoved(t testing.TB, families map[string]*dto.MetricFamily, name string, labels map[string]string) {
 	t.Helper()
 	if got := familyValue(families, name, labels); got <= 0 {
@@ -131,14 +143,36 @@ func requireCounterMoved(t testing.TB, families map[string]*dto.MetricFamily, na
 	}
 }
 
-// requireCounterExactlyZero fails t unless the series matching name and
-// labels reads exactly 0. Reading 0 means the same healthy thing whether
-// the series never fired at all or fired zero times and stayed there - a
-// counter only ever climbs - so this pins the value a passing run must
-// show rather than accepting an absent scrape as if it proved the same
-// point.
-func requireCounterExactlyZero(t testing.TB, families map[string]*dto.MetricFamily, name string, labels map[string]string) {
+// familyPresent reports whether name's own family appears at all among
+// families, the map one scrape returns. A bare (non-vector) metric is
+// always in that map once it is registered, Add(0) or not; a *Vec
+// collector contributes nothing to a Gather pass until at least one of its
+// label combinations has actually been touched, so this reads false both
+// for a Vec none of whose children this run happened to touch and for a
+// metric whose whole declaration is gone from the running binary. Distinguishing
+// those two is exactly what requireCounterPresentAndZero needs this for.
+func familyPresent(families map[string]*dto.MetricFamily, name string) bool {
+	_, ok := families[obs.Namespace+"_"+name]
+	return ok
+}
+
+// requireCounterPresentAndZero fails t unless name's own family actually
+// appears in the scrape AND the series matching labels reads exactly 0.
+// A value-only check is not enough for an exact-zero assertion the way it
+// is for requireCounterMoved above: familyValue reads a family that was
+// never registered at all and one that is registered, wired up correctly,
+// and simply has nothing to report as the identical number, so a bare
+// "== 0" would pass just as happily against a counter whose declaration
+// and every call site had been deleted from the binary as it does against
+// one working exactly as intended. Proving the family is actually on the
+// wire first is what tells those two apart, which is the entire point of
+// a metric whose only job is to read 0 when nothing has gone wrong.
+func requireCounterPresentAndZero(t testing.TB, families map[string]*dto.MetricFamily, name string, labels map[string]string) {
 	t.Helper()
+	if !familyPresent(families, name) {
+		t.Errorf("%s%s: metric family is entirely absent from the scrape, not merely reading 0 - a healthy run and a deleted metric must not look the same here", name, describeMatch(labels))
+		return
+	}
 	if got := familyValue(families, name, labels); got != 0 {
 		t.Errorf("%s%s = %v, want exactly 0", name, describeMatch(labels), got)
 	}
@@ -155,6 +189,39 @@ func requireHistogramHasSamples(t testing.TB, families map[string]*dto.MetricFam
 		t.Errorf("%s%s has 0 samples, want at least 1", name, describeMatch(labels))
 	}
 }
+
+// requireHistogramMeanInRange fails t unless the histogram matching name
+// and labels has at least one sample and its mean - sum divided by count -
+// falls in (min, max]. A sample-count-only check cannot catch a duration
+// recorded in the wrong unit: a timer that measures seconds correctly and
+// one that records the same span in milliseconds both leave a nonempty,
+// growing histogram behind, and only the VALUE tells those two apart. The
+// bounds this is called with are deliberately loose - wide enough to
+// absorb ordinary scheduler jitter on a slow machine - because the
+// regression this exists to catch is an orders-of-magnitude unit mistake,
+// not a modest latency change.
+func requireHistogramMeanInRange(t testing.TB, families map[string]*dto.MetricFamily, name string, labels map[string]string, min, max float64) {
+	t.Helper()
+	count := familySampleCount(families, name, labels)
+	if count == 0 {
+		t.Errorf("%s%s has 0 samples, want at least 1", name, describeMatch(labels))
+		return
+	}
+	mean := familySampleSum(families, name, labels) / float64(count)
+	if mean <= min || mean > max {
+		t.Errorf("%s%s mean = %v over %d samples, want in (%v,%v]: a value this far outside a plausible seconds-scale range usually means a unit mismatch, not a real latency change", name, describeMatch(labels), mean, count, min, max)
+	}
+}
+
+// latencySanityCeiling bounds a request-scoped latency histogram's own
+// mean, in seconds, for a workload that talks only to an in-process fake
+// upstream and a local database: high enough that no plausible run of it
+// should ever approach it, low enough that a duration mistakenly recorded
+// in milliseconds instead of seconds - a three-orders-of-magnitude error
+// for any call actually taking more than a couple of milliseconds, which
+// every one of these calls does - lands well past it instead of blending
+// into ordinary jitter.
+const latencySanityCeiling = 2.0
 
 // TestMetricsGate drives the real OpenAI Python SDK acceptance suite
 // against the compiled binary end to end, then reads internal/obs's own
@@ -180,21 +247,43 @@ func TestMetricsGate(t *testing.T) {
 		// making that choice.
 		requireCounterMoved(t, families, "requests_total", map[string]string{"code": "200", "store": "true"})
 		requireCounterMoved(t, families, "requests_total", map[string]string{"code": "200", "store": "false"})
-		requireHistogramHasSamples(t, families, "ttfb_seconds", map[string]string{"streaming": "true"})
-		requireHistogramHasSamples(t, families, "ttfb_seconds", map[string]string{"streaming": "false"})
+		requireHistogramMeanInRange(t, families, "ttfb_seconds", map[string]string{"streaming": "true"}, 0, latencySanityCeiling)
+		requireHistogramMeanInRange(t, families, "ttfb_seconds", map[string]string{"streaming": "false"}, 0, latencySanityCeiling)
 	})
 
 	t.Run("stream contract", func(t *testing.T) {
-		for _, eventType := range mandatoryStreamEventTypes {
-			requireCounterMoved(t, families, "events_emitted_total", map[string]string{"type": eventType})
-		}
+		t.Run("core events", func(t *testing.T) {
+			for _, eventType := range coreStreamEventTypes {
+				requireCounterMoved(t, families, "events_emitted_total", map[string]string{"type": eventType})
+			}
+		})
+		t.Run("reasoning summary family", func(t *testing.T) {
+			for _, eventType := range reasoningSummaryEventTypes {
+				requireCounterMoved(t, families, "events_emitted_total", map[string]string{"type": eventType})
+			}
+		})
+		t.Run("reasoning text family", func(t *testing.T) {
+			for _, eventType := range reasoningTextEventTypes {
+				requireCounterMoved(t, families, "events_emitted_total", map[string]string{"type": eventType})
+			}
+		})
+
 		requireCounterMoved(t, families, "stream_terminations_total", map[string]string{"reason": "completed"})
 		// The single most important line in this file: a nonzero reading
 		// here means a stream ended without ever writing one of its own
 		// terminating events while the connection was still healthy - a
 		// handler defect, not ordinary client behaviour - so it is pinned
-		// to exactly 0 rather than merely checked as present.
-		requireCounterExactlyZero(t, families, "streams_unterminated_total", nil)
+		// to exactly 0, proven to be a real 0 rather than an absent
+		// series reading the same as one, rather than merely checked as
+		// present.
+		requireCounterPresentAndZero(t, families, "streams_unterminated_total", nil)
+		// The three reasons below are real, reachable outcomes this exact
+		// workload never triggers - not TerminationUnknown or the two
+		// reasons nothing in this tree calls yet, which would read 0
+		// unconditionally regardless of whether anything actually works.
+		requireCounterPresentAndZero(t, families, "stream_terminations_total", map[string]string{"reason": "failed"})
+		requireCounterPresentAndZero(t, families, "stream_terminations_total", map[string]string{"reason": "incomplete"})
+		requireCounterPresentAndZero(t, families, "stream_terminations_total", map[string]string{"reason": "client_disconnect"})
 	})
 
 	t.Run("overhead by phase", func(t *testing.T) {
@@ -210,14 +299,26 @@ func TestMetricsGate(t *testing.T) {
 		requireHistogramHasSamples(t, families, "blob_bytes", nil)
 		// A mismatch here means prompt rendering disagreed with itself
 		// between the two runs that are supposed to produce byte-identical
-		// output, so it must read as a strict 0, not merely as present.
-		requireCounterExactlyZero(t, families, "prompt_hash_mismatch_total", nil)
+		// output, so it must read as a proven, real 0, not merely as
+		// present.
+		requireCounterPresentAndZero(t, families, "prompt_hash_mismatch_total", nil)
 	})
 
 	t.Run("upstream and storage", func(t *testing.T) {
-		requireHistogramHasSamples(t, families, "upstream_ttft_seconds", nil)
-		requireHistogramHasSamples(t, families, "upstream_latency_seconds", map[string]string{"streaming": "true"})
+		requireHistogramMeanInRange(t, families, "upstream_ttft_seconds", nil, 0, latencySanityCeiling)
+		requireHistogramMeanInRange(t, families, "upstream_latency_seconds", map[string]string{"streaming": "true"}, 0, latencySanityCeiling)
 		requireHistogramHasSamples(t, families, "cached_tokens_ratio", nil)
+	})
+
+	t.Run("late request state writes", func(t *testing.T) {
+		// A nonzero reading means some goroutine tried to set a
+		// per-request field after that request's own state had already
+		// been sealed and read back for its metric labels - see
+		// LateRequestStateWriteTotal's own doc comment. Its three field
+		// values are pre-registered at 0 from process start (see
+		// internal/obs's own init), specifically so this can prove a real
+		// 0 rather than read an absent series as one.
+		requireCounterPresentAndZero(t, families, "late_request_state_write_total", nil)
 	})
 
 	t.Run("db query seconds", func(t *testing.T) {
