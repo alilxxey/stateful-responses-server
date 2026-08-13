@@ -150,7 +150,7 @@ func countUpstreamError(opts Options, cerr *Error) {
 // already rejects a malformed endpoint at construction, using the same
 // http.NewRequestWithContext call this makes, so this branch should be
 // unreachable through a Client New actually returned; it stays only as a
-// defense against whatever New's own check does not anticipate, not as a
+// defence against whatever New's own check does not anticipate, not as a
 // path any test can drive through the public constructor.
 func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error) {
 	start := time.Now()
@@ -204,7 +204,7 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error)
 			// agreement holding — this is the one failure where being
 			// wrong is actively harmful (a duplicated, possibly billed
 			// generation) rather than merely wasteful, so it gets two
-			// independent lines of defense instead of one.
+			// independent lines of defence instead of one.
 			return nil, cerr
 		}
 

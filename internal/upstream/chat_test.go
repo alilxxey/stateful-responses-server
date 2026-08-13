@@ -552,7 +552,7 @@ func newTruncatingServer(t *testing.T) *httptest.Server {
 // recorded reasons plus the empty backoff schedule, both of which a second
 // attempt would necessarily grow.
 //
-// chat.go's unconditional early return on this path is redundant defense
+// chat.go's unconditional early return on this path is redundant defence
 // in depth, not a second independently falsifiable guard: ErrIncompleteBody
 // is now classified onto reasonIncompleteBody, which errors.go itself
 // lists as non-retryable, so removing the early return (falling through to

@@ -1,5 +1,5 @@
 // Package store defines the persistence boundary of the server: responses, items,
-// conversations, materialized prompt prefixes and background jobs.
+// conversations, materialised prompt prefixes and background jobs.
 //
 // # Tenancy invariant
 //
@@ -409,7 +409,7 @@ type ConversationStore interface {
 	DeleteConversation(ctx context.Context, ownerID, id string) error
 }
 
-// PrefixStore persists materialized rendered prompts.
+// PrefixStore persists materialised rendered prompts.
 //
 // Tenancy caveat: prefix_blobs carries no owner_id column, so these methods cannot
 // filter by owner in SQL. They are reachable only after the corresponding response

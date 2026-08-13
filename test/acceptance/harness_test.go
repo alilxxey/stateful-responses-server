@@ -54,7 +54,7 @@ const (
 const acceptanceBinaryEnv = "SRS_ACCEPTANCE_BINARY"
 
 // readyTimeout, readyPollInterval and killGrace are vars, not consts, so a
-// test proving awaitReady's or registerStop's own timing behavior can
+// test proving awaitReady's or registerStop's own timing behaviour can
 // shrink them and observe a real deadline without paying the production
 // bound out in wall-clock time; every ordinary caller gets the real values.
 var (
@@ -599,7 +599,7 @@ const closeInheritedPipes = "exec >/dev/null 2>&1"
 
 // writeExecutable writes an executable file under dir and returns its path,
 // for the handful of tests below that need a real process with scriptable
-// signal behavior (ignoring SIGTERM, say) rather than the real server
+// signal behaviour (ignoring SIGTERM, say) rather than the real server
 // binary itself.
 func writeExecutable(t testing.TB, dir, name, content string) string {
 	t.Helper()

@@ -72,7 +72,11 @@ linters:
         - -ST1022
 
     misspell:
-      locale: US
+      # The codebase is deliberately written in British English throughout
+      # (marshalled, behaviour, unrecognised, cancelled, ...); US was a
+      # config mismatch flagging correct spelling as a typo, not a real
+      # finding.
+      locale: UK
 
     nolintlint:
       require-explanation: true

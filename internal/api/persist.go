@@ -570,7 +570,7 @@ func (s *Server) savePrefix(ctx context.Context, t *turn, assistantMessages []tr
 		Kind:       kind,
 		ParentID:   parent,
 		Body:       store.CompressBlob(nil, raw),
-		RawLen:     int32(len(raw)),
+		RawLen:     store.ClampInt32(len(raw)),
 		PromptHash: translate.PromptHash(stored),
 		CreatedAt:  time.Now().UTC(),
 	})

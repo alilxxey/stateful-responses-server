@@ -350,7 +350,7 @@ func (s *Stream) finish() {
 // read unblocks, the blocked Next call's own hold on pullMu is released,
 // and the Lock below — already waiting on it — proceeds: this method never
 // calls into the pull iterator or the response body while a Next call
-// might still own them, so the two are fully serialized rather than merely
+// might still own them, so the two are fully serialised rather than merely
 // unlikely to collide. The unlock is deferred, not explicit, so a panic
 // inside Body.Close or stop still releases pullMu on the way out instead
 // of wedging it forever with closeOnce already spent — every later Next or

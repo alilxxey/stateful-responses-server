@@ -5,11 +5,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +14,6 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 )
 
 func discardLog() *slog.Logger {
@@ -63,85 +59,6 @@ func TestAttachStoreMalformedDSNFailsBeforeReadiness(t *testing.T) {
 	closeStore()
 }
 
-// An unreachable but well-formed DSN is an outage, not a mistake: attachStore
-// must start the server anyway, leave the store unset, and report the
-// postgres check as failing so no store:true traffic is ever routed to it.
-func TestAttachStoreUnreachableStartsDegradedAndNotReady(t *testing.T) {
-	db := testpg.Open(t)
-	relay := newToggleRelay(t, hostOf(t, db.DSN))
-	relay.down() // the default, made explicit for readability at the call site
-
-	readiness := obs.NewReadiness()
-	readiness.Set(true) // simulate run() past listener setup
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	persistence, closeStore, err := attachStore(ctx, discardLog(), readiness, config.Postgres{
-		DSN: withHost(t, db.DSN, relay.addr()),
-	})
-	t.Cleanup(closeStore)
-	if err != nil {
-		t.Fatalf("attachStore(unreachable) = %v, want nil error (degrade, not fail)", err)
-	}
-	if got := persistence.Get(); got != nil {
-		t.Fatalf("attachStore(unreachable) handle.Get() = %v, want nil before any connection ever succeeded", got)
-	}
-
-	assertReadyz(t, readiness, http.StatusServiceUnavailable)
-}
-
-// This is the point of the whole change: once the outage that made the DSN
-// unreachable ends, readiness must flip to ready on its own, without the
-// process restarting and without a second attachStore call. It is not
-// enough for readyz alone to flip: persistence (the exact *api.StoreHandle
-// api.Deps.Store would hold) must also start returning the recovered store,
-// or a pod could pass its own readiness probe while every stateful request
-// still hit errStoreUnavailable forever - readiness and the request path
-// agreeing was the entire reason attachStore hands back one shared handle
-// instead of a private copy.
-func TestAttachStoreRecoversWithoutRestart(t *testing.T) {
-	db := testpg.Open(t)
-
-	restore := setRetryInterval(t, 50*time.Millisecond)
-	defer restore()
-
-	relay := newToggleRelay(t, hostOf(t, db.DSN))
-	relay.down()
-
-	readiness := obs.NewReadiness()
-	readiness.Set(true)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	persistence, closeStore, err := attachStore(ctx, discardLog(), readiness, config.Postgres{
-		DSN: withHost(t, db.DSN, relay.addr()),
-	})
-	t.Cleanup(closeStore)
-	if err != nil {
-		t.Fatalf("attachStore(unreachable) = %v, want nil error", err)
-	}
-	assertReadyz(t, readiness, http.StatusServiceUnavailable)
-	if got := persistence.Get(); got != nil {
-		t.Fatalf("persistence.Get() = %v, want nil before the outage ends", got)
-	}
-
-	relay.up() // the outage ends; nothing about the running process changes
-
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if readyzCode(readiness) == http.StatusOK {
-			if got := persistence.Get(); got == nil {
-				t.Fatal("readyz reports ready but persistence.Get() is still nil: the API layer would keep answering errStoreUnavailable forever despite a healthy probe")
-			}
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("readyz never reported ready after the database became reachable")
-}
-
 // retryStoreConnection must give up the instant its context is cancelled -
 // the same signal SIGTERM produces in run() via signal.NotifyContext - rather
 // than keep retrying past the point shutdown began.
@@ -175,6 +92,13 @@ func TestRetryStoreConnectionStopsOnContextCancel(t *testing.T) {
 	}
 }
 
+// setRetryInterval and assertReadyz/readyzCode live in this untagged file,
+// not the integration-tagged one, because callers outside this file need
+// them too - auth_lifecycle_test.go asserts readyz transitions without ever
+// touching a store, and this file's own context-cancellation test above
+// needs a fast retry interval without a database. Splitting a real-Postgres
+// test into its own build-tagged file must not drag its non-database
+// siblings' shared helpers along with it.
 func setRetryInterval(t *testing.T, d time.Duration) func() {
 	t.Helper()
 	old := postgresRetryInterval
@@ -194,93 +118,3 @@ func readyzCode(readiness *obs.Readiness) int {
 	obs.AdminHandler(readiness).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	return rec.Code
 }
-
-func hostOf(t *testing.T, dsn string) string {
-	t.Helper()
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatalf("hostOf: parse dsn: %v", err)
-	}
-	return u.Host
-}
-
-func withHost(t *testing.T, dsn, host string) string {
-	t.Helper()
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatalf("withHost: parse dsn: %v", err)
-	}
-	u.Host = host
-	return u.String()
-}
-
-// toggleRelay is a local TCP relay a test flips between dropping every
-// connection (simulating an outage) and forwarding to a real Postgres
-// (simulating recovery), all without the DSN under test ever changing -
-// which is exactly what distinguishes "the database came back" from "we
-// pointed somewhere new."
-type toggleRelay struct {
-	ln     net.Listener
-	target string
-
-	mu   sync.Mutex
-	open bool
-}
-
-func newToggleRelay(t *testing.T, target string) *toggleRelay {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("toggleRelay: listen: %v", err)
-	}
-	r := &toggleRelay{ln: ln, target: target}
-	go r.serve()
-	t.Cleanup(func() { _ = ln.Close() })
-	return r
-}
-
-func (r *toggleRelay) serve() {
-	for {
-		conn, err := r.ln.Accept()
-		if err != nil {
-			return
-		}
-		go r.handle(conn)
-	}
-}
-
-func (r *toggleRelay) handle(conn net.Conn) {
-	defer conn.Close()
-
-	r.mu.Lock()
-	open := r.open
-	r.mu.Unlock()
-	if !open {
-		return
-	}
-
-	upstream, err := net.Dial("tcp", r.target)
-	if err != nil {
-		return
-	}
-	defer upstream.Close()
-
-	done := make(chan struct{}, 2)
-	go func() { io.Copy(upstream, conn); done <- struct{}{} }()
-	go func() { io.Copy(conn, upstream); done <- struct{}{} }()
-	<-done
-}
-
-func (r *toggleRelay) up() {
-	r.mu.Lock()
-	r.open = true
-	r.mu.Unlock()
-}
-
-func (r *toggleRelay) down() {
-	r.mu.Lock()
-	r.open = false
-	r.mu.Unlock()
-}
-
-func (r *toggleRelay) addr() string { return r.ln.Addr().String() }

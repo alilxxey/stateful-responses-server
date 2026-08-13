@@ -409,13 +409,16 @@ func TestMetricsGate(t *testing.T) {
 		requireCounterPresentAndZero(t, families, "late_request_state_write_total", nil)
 	})
 
+	// Kept as its own subtest, not folded into "upstream and storage" above:
+	// a failure here must never be hidden behind whatever those other,
+	// unconditional assertions already found.
+	//
+	// No TEST_DATABASE_URL-absent branch: every store:true case above this
+	// point already required a working Postgres to pass at all - the suite
+	// cannot reach here with a store-less server, so a conditional Skip
+	// guarding that case could never fire and would only assert that it
+	// had been considered, not that it worked.
 	t.Run("db query seconds", func(t *testing.T) {
-		// Kept as its own subtest, not folded into "upstream and storage"
-		// above: a Skip here must never also swallow whatever those other,
-		// unconditional assertions already found.
-		if os.Getenv("TEST_DATABASE_URL") == "" {
-			t.Skip("TEST_DATABASE_URL is not set: this run never touched a store, so db_query_seconds has nothing to have recorded")
-		}
 		requireHistogramHasSamples(t, families, "db_query_seconds", nil)
 	})
 

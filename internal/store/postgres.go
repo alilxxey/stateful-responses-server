@@ -50,10 +50,10 @@ func OpenPostgres(ctx context.Context, opts PostgresOptions) (*Postgres, error) 
 	}
 
 	if opts.MaxConns > 0 {
-		cfg.MaxConns = clampInt32(opts.MaxConns)
+		cfg.MaxConns = ClampInt32(opts.MaxConns)
 	}
 	if opts.MinConns > 0 {
-		cfg.MinConns = clampInt32(opts.MinConns)
+		cfg.MinConns = ClampInt32(opts.MinConns)
 	}
 	if opts.StatementTimeout > 0 {
 		cfg.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(opts.StatementTimeout.Milliseconds(), 10)
@@ -97,7 +97,7 @@ func (p *Postgres) PublishPoolStats() {
 
 // sqlStateUniqueViolation is Postgres error code 23505. Named locally rather
 // than pulled from a constants package, since this is the only SQLSTATE the
-// store layer needs to recognize.
+// store layer needs to recognise.
 const sqlStateUniqueViolation = "23505"
 
 // observe records one logical operation and maps driver errors onto the store
@@ -130,7 +130,7 @@ func affected(operation string, start time.Time, rows int64, err error) error {
 	return nil
 }
 
-// defaultObject normalizes a possibly-absent jsonb column to an empty object.
+// defaultObject normalises a possibly-absent jsonb column to an empty object.
 // Only metadata carries this treatment: its NOT NULL DEFAULT '{}' column means
 // a nil value here is a defensive fallback, never a meaningful "unset" signal
 // the way a nil usage or error is.
@@ -141,10 +141,10 @@ func defaultObject(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-// clampInt32 bounds a config or request value to what pgxpool and the wire
+// ClampInt32 bounds a config or request value to what pgxpool and the wire
 // protocol can carry, so a value larger than int32 caps rather than wraps
 // negative.
-func clampInt32(n int) int32 {
+func ClampInt32(n int) int32 {
 	if n > math.MaxInt32 {
 		return math.MaxInt32
 	}
@@ -327,7 +327,7 @@ func (p *Postgres) deleteResponseCascade(ctx context.Context, ownerID, id string
 // stops a cycle or a self-reference from existing. The SQL itself now breaks
 // cycles and resolves every hop to exactly one row (see the comment on
 // WalkResponseChain in queries/responses.sql); chainEntriesFromRows is a second,
-// independent line of defense that caps the slice and drops any identifier
+// independent line of defence that caps the slice and drops any identifier
 // already seen, so a defect in either layer cannot alone corrupt the replayed
 // history or allocate without bound.
 func (p *Postgres) WalkResponseChain(ctx context.Context, ownerID, id string, maxDepth int) ([]ChainEntry, error) {
@@ -339,7 +339,7 @@ func (p *Postgres) WalkResponseChain(ctx context.Context, ownerID, id string, ma
 	rows, err := p.q.WalkResponseChain(ctx, sqlcgen.WalkResponseChainParams{
 		ResponseID: id,
 		OwnerID:    ownerID,
-		MaxDepth:   clampInt32(maxDepth),
+		MaxDepth:   ClampInt32(maxDepth),
 	})
 	if err := observe("walk_response_chain", start, err); err != nil {
 		return nil, err

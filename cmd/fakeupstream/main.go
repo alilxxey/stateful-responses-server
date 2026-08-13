@@ -1,5 +1,5 @@
 // Command fakeupstream serves internal/fakeupstream's scripted
-// chat.completions behavior as a standalone process, so the same eight
+// chat.completions behaviour as a standalone process, so the same eight
 // scenarios can be pointed at from outside a Go program - by hand with
 // curl, or from a real OpenAI-compatible client in any language - rather
 // than only from inside a Go test binary. Scenario selection works exactly
@@ -155,7 +155,8 @@ func run(ctx context.Context, args []string, stderr io.Writer, logger *log.Logge
 		return 2
 	}
 
-	ln, err := net.Listen("tcp", *addr)
+	var listenConfig net.ListenConfig
+	ln, err := listenConfig.Listen(ctx, "tcp", *addr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "fakeupstream: listen %s: %v\n", *addr, err)
 		return 1
@@ -168,7 +169,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	// stop is called explicitly rather than deferred: os.Exit below never
 	// lets a deferred call run, and leaving that as a bare defer here would
-	// silently stop restoring the default signal behavior on every exit.
+	// silently stop restoring the default signal behaviour on every exit.
 	code := run(ctx, os.Args[1:], os.Stderr, log.New(os.Stdout, "", log.LstdFlags))
 	stop()
 	os.Exit(code)

@@ -204,7 +204,7 @@ func TestNewServerStreamsFakeText(t *testing.T) {
 // always resolved to one scenario regardless of what a caller asked for,
 // every one of the other tests in this file - which all happen to ask for
 // fake-text - would keep passing while every acceptance run against any
-// other model quietly exercised fake-text's behavior instead. Two
+// other model quietly exercised fake-text's behaviour instead. Two
 // distinctly-scripted models are posted at the same running server and
 // checked against their own literal scenario values, not merely against
 // each other, so a bug that made both wrong in the same new way still
@@ -435,7 +435,7 @@ func TestRunReportsListenFailure(t *testing.T) {
 // TestServeReportsGenuineServeError forces srv.Serve to fail for a reason
 // that is not the server's own graceful shutdown, by closing the listener
 // before serve is ever called: Accept fails immediately regardless of
-// goroutine scheduling, so this needs no synchronization at all to be
+// goroutine scheduling, so this needs no synchronisation at all to be
 // deterministic. This is the branch a mutant that inverted or dropped the
 // "!errors.Is(err, http.ErrServerClosed)" check would get wrong: such a
 // mutant would report this exact case as a clean exit (0) instead of a
