@@ -1404,7 +1404,7 @@ func TestSecondTurnReplaysTheFirst(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
 	up, fake := recordingUpstream(t)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	const firstQuestion = "What is the capital of France?"
@@ -1515,7 +1515,7 @@ func TestPrefixAndItemRebuildAgree(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
 	up, _ := recordingUpstream(t)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	const instructions = "Respond as a terse weather assistant."
@@ -1652,7 +1652,7 @@ func TestForeignPreviousResponseIdIs404(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
 	up, fake := recordingUpstream(t)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	id := createOneTurn(t, h)
@@ -1782,7 +1782,7 @@ func TestResolveHistoryFallsBackOverHTTPWhenBlobIsAbsent(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
 	up, fake := recordingUpstream(t)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	const firstQuestion = "What is the capital of France?"
@@ -1893,7 +1893,7 @@ func TestResolveHistoryFallsBackOverHTTPWhenSingleSnapshotHashIsCorrupted(t *tes
 	db := testpg.Open(t)
 	ctx := context.Background()
 	up, fake := recordingUpstream(t)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	const firstQuestion = "What is the capital of France?"
@@ -2152,7 +2152,7 @@ func TestReasoningRoundTripsByteForByteThroughRealHTTP(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
 	up, fake := recordingUpstream(t)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	const firstQuestion = "Should I refactor this function before the deadline?"

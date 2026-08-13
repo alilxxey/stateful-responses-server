@@ -20,40 +20,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
-	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
-
-// newIntegrationServerWithStore is newIntegrationServer's own construction
-// with one difference: it takes a store.Store directly rather than a
-// *testpg.DB. newIntegrationServer exists to wire the one database handle
-// testpg.Open hands back - the same *pgxpool.Pool every other test in this
-// binary shares for the whole run - and closing that pool out from under
-// one test would leave every later test in the binary without a working
-// database, not merely this one. A chaos test that genuinely needs to close
-// the pool underneath a live server has to own a pool nothing else depends
-// on, which means it cannot reach that server through newIntegrationServer
-// at all; this is the minimal way to still reuse the harness's own bounds
-// and identity (testAuth, defaultMaxChainDepth and friends) rather than
-// re-deriving them a second time.
-func newIntegrationServerWithStore(t testing.TB, st store.Store, up *upstream.Client) *Server {
-	t.Helper()
-	return New(Deps{
-		Logger: testLogger(t), Auth: testAuth(t), Store: storeHandleFor(st), Upstream: up,
-		MaxRequestBytes:  8 << 20,
-		SnapshotInterval: productionSnapshotInterval,
-		MaxChainDepth:    defaultMaxChainDepth,
-		MaxHistoryItems:  defaultMaxHistoryItems,
-		PrefixWalkDepth:  defaultPrefixWalkDepth,
-	})
-}
 
 // --- a streaming turn's own detached write reaches real Postgres unaided ---
 
@@ -72,7 +49,7 @@ func TestStreamingTurnIsPersisted(t *testing.T) {
 	db := testpg.Open(t)
 	fake := fakeupstream.Default()
 	up := newFakeUpstream(t, fake.ServeHTTP)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	body := fmt.Sprintf(`{"model":%q,"store":true,"stream":true,"input":[{"role":"user","content":"stream persistence probe"}]}`, fakeupstream.ModelText)
@@ -147,10 +124,15 @@ func TestStreamingTurnIsPersisted(t *testing.T) {
 // unrelated query, its own connection pool is closed, and the stateless path
 // must still work end to end regardless. It opens its own, independent
 // *store.Postgres against the same database testpg.Open already migrated,
-// rather than closing db.Store itself - see newIntegrationServerWithStore's
-// own doc comment for why the shared handle must stay untouched - so this
-// test's own fault only ever affects the one server built on it, never any
-// other test sharing the same binary.
+// rather than closing db.Store itself: db.Store's own pool is the one
+// *pgxpool.Pool every other test in this binary shares for the whole run
+// (testpg.Open's own doc comment), and closing that pool out from under one
+// test would leave every later test in the binary without a working
+// database, not merely this one. newIntegrationServer's own st parameter
+// accepts a store.Store directly for exactly this reason - this test can
+// hand it the independent pool below without a second constructor to keep
+// in sync - so this test's own fault only ever affects the one server built
+// on it, never any other test sharing the same binary.
 //
 // A pool being reported closed is not the same fact as a request that
 // depends on it actually failing: proving the fault fired means observing
@@ -169,7 +151,7 @@ func TestStoreFalseSurvivesAClosedDatabase(t *testing.T) {
 
 	fake := fakeupstream.Default()
 	up := newFakeUpstream(t, fake.ServeHTTP)
-	s := newIntegrationServerWithStore(t, pg, up)
+	s := newIntegrationServer(t, pg, up)
 	h := s.Handler()
 
 	pg.Close()
@@ -229,7 +211,7 @@ func TestStoreFalseSurvivesAClosedDatabase(t *testing.T) {
 func TestStoreFalsePerformsZeroQueries(t *testing.T) {
 	fake := fakeupstream.Default()
 	up := newFakeUpstream(t, fake.ServeHTTP)
-	s := newIntegrationServerWithStore(t, testpg.PanicStore{}, up)
+	s := newIntegrationServer(t, testpg.PanicStore{}, up)
 	h := s.Handler()
 
 	streamBody := fmt.Sprintf(`{"model":%q,"store":false,"stream":true,"input":[{"role":"user","content":"panic-guarded stream"}]}`, fakeupstream.ModelText)
@@ -253,6 +235,217 @@ func TestStoreFalsePerformsZeroQueries(t *testing.T) {
 	}
 	if syncResp.Status != translate.StatusCompleted {
 		t.Fatalf("synchronous store:false response.status = %q, want %q", syncResp.Status, translate.StatusCompleted)
+	}
+}
+
+// --- store:false under failure and disconnect, not only the clean finish ---
+//
+// Every create path funnels the decision "may this turn's own outcome be
+// scheduled onto finishTurn at all" through one `if t.Req.Store` check at
+// its own call site - createSync's happy path, failCreate, and
+// createStreaming's terminate closure each own one, independently. A clean
+// completion exercises exactly one value of every OTHER condition nearby
+// (no error, no disconnect, no truncation), so a defect that widens only
+// ONE call site's own gate to also fire on a specific failure or disconnect
+// shape - and only that shape - produces a clean completion identical to
+// today's, on both stream and sync, store:false or not. testpg.PanicStore
+// alone cannot even prove such a defect landed: finishTurn's own leading
+// `if !t.Req.Store { return }` (persist.go) still stops it before any store
+// method is ever called, so the observable symptom is not a touched store
+// but a goroutine scheduled for no reason. ScheduledPersistence - a
+// monotonic count of every schedulePersist call this server has ever made,
+// not a snapshot of how many happen to still be running - is what actually
+// discriminates a widened gate from a correctly closed one, and is the
+// assertion every test below is built around.
+func newStoreFalsePanicServer(t testing.TB) *Server {
+	t.Helper()
+	up := newFakeUpstream(t, fakeupstream.Default().ServeHTTP)
+	return newIntegrationServer(t, testpg.PanicStore{}, up)
+}
+
+// TestFailCreateStoreFalseNeverSchedulesPersistenceOnInternalTranslateError
+// closes the one persistence gate no real chat.completions reply can ever
+// reach: translateCompletion's own internal failure - an *accumulator*
+// invariant, never an *upstream.Error - the exact shape
+// TestFailCreateNonUpstreamErrorStillAnswers500AndMarksTurnFailed already
+// drives for store:true (create_sync_test.go), and for the same reason that
+// test gives: translateCompletion opens one brand new, never-yet-flushed
+// splitter and calls Ingest on it exactly once before Close, so the one
+// condition that error class depends on (Split called after Flush already
+// ran) can never actually occur through this call pattern - no real
+// upstream body, malformed or otherwise, can manufacture it. failCreate is
+// driven directly here for that reason, not as a shortcut: it is the real,
+// production failCreate, the same function create_sync.go's own call site
+// reaches on this exact error class, just reached the one way this error
+// class is ever reachable at all.
+func TestFailCreateStoreFalseNeverSchedulesPersistenceOnInternalTranslateError(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
+
+	tr := &turn{
+		ID: "resp_internal_store_false", OwnerID: "owner-1", Bearer: "bearer-1",
+		CreatedAt: time.Now().UTC(),
+		Req:       &createRequest{Store: false, Stream: false, Req: &translate.ResponseRequest{Model: "m"}},
+		Assemble:  translate.AssembleOptions{ID: "resp_internal_store_false", Model: "m"},
+	}
+
+	rec := httptest.NewRecorder()
+	s.failCreate(context.Background(), rec, tr, fmt.Errorf("accumulator: invariant violated"))
+
+	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+
+	if got := s.ScheduledPersistence(); got != 0 {
+		t.Fatalf("ScheduledPersistence() = %d, want 0: failCreate must never schedule a write for a store:false turn, on this error class or any other", got)
+	}
+}
+
+// TestCreateSyncStoreFalseNeverSchedulesPersistenceOnIncompleteFinish drives
+// a real, synchronous store:false create against fakeupstream.ModelLength -
+// a completion genuinely cut short by the token budget, the same fixture
+// TestCreateSyncStoreTrueLengthFinishPersistsIncompleteDetails already
+// proves persists correctly for store:true - and checks that an incomplete
+// outcome earns no more persistence than a clean one does.
+func TestCreateSyncStoreFalseNeverSchedulesPersistenceOnIncompleteFinish(t *testing.T) {
+	s := newStoreFalsePanicServer(t)
+	h := s.Handler()
+
+	body := fmt.Sprintf(`{"model":%q,"store":false,"input":[{"role":"user","content":"go on"}]}`, fakeupstream.ModelLength)
+	rec := doJSON(t, h, http.MethodPost, "/v1/responses", body, testBearer)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp translate.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (body=%s)", err, rec.Body.String())
+	}
+	// Ground truth that the fixture actually did what this test depends on,
+	// not merely that the request answered 200: a mutant (or a future
+	// change to fakeupstream.ModelLength) that quietly turned this into an
+	// ordinary clean completion would make the assertion below vacuous.
+	if resp.Status != translate.StatusIncomplete {
+		t.Fatalf("response.status = %q, want %q: fakeupstream.ModelLength must genuinely truncate before this test's own gate assertion means anything", resp.Status, translate.StatusIncomplete)
+	}
+	if resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason != translate.IncompleteReasonMaxOutputTokens {
+		t.Fatalf("response.incomplete_details = %+v, want reason %q", resp.IncompleteDetails, translate.IncompleteReasonMaxOutputTokens)
+	}
+
+	if got := s.ScheduledPersistence(); got != 0 {
+		t.Fatalf("ScheduledPersistence() = %d, want 0: an incomplete finish must not persist a store:false turn any more than a clean one does", got)
+	}
+}
+
+// TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnDisconnect reuses
+// failAfterWriter (create_stream_test.go) - a deterministic client-side
+// write failure, not a race against how quickly an OS notices a closed
+// socket - the same technique
+// TestCreateStreamingClientDisconnectMidGenerationStopsCleanly already uses
+// to force a real disconnect for store:true. allow=2 lets exactly
+// response.created and response.in_progress through, guaranteeing the
+// failure lands on the first real content-bearing event fakeupstream's own
+// textScenario produces, mid-generation, on every run rather than most.
+func TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnDisconnect(t *testing.T) {
+	s := newStoreFalsePanicServer(t)
+
+	disconnectBefore := obstest.CounterValue(t, "client_disconnect_midstream_total", nil)
+
+	body := fmt.Sprintf(`{"model":%q,"store":false,"stream":true,"input":[{"role":"user","content":"go on"}]}`, fakeupstream.ModelText)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testBearer)
+
+	fw := newFailAfterWriter(2)
+	s.Handler().ServeHTTP(fw, req)
+
+	// Ground truth the disconnect actually fired, not merely that the
+	// handler returned: the counter this server increments exactly once per
+	// disconnected stream (create_stream.go's own markDisconnected) must
+	// have moved, and the buffer this simulated client actually received
+	// must never carry a clean finish.
+	disconnectAfter := obstest.CounterValue(t, "client_disconnect_midstream_total", nil)
+	if disconnectAfter != disconnectBefore+1 {
+		t.Fatalf("client_disconnect_midstream_total moved by %v, want 1: the disconnect this test depends on never actually fired", disconnectAfter-disconnectBefore)
+	}
+	if bytes.Contains(fw.buf.Bytes(), []byte(translate.EventResponseCompleted)) {
+		t.Fatalf("a disconnected client's own buffer carries response.completed: %s", fw.buf.Bytes())
+	}
+
+	if got := s.ScheduledPersistence(); got != 0 {
+		t.Fatalf("ScheduledPersistence() = %d, want 0: a disconnected store:false stream must never schedule a write, the same as a clean one", got)
+	}
+}
+
+// TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnTruncatedUpstream
+// drives a real, streaming store:false create against
+// fakeupstream.ModelTruncate - a connection that closes mid-reply without
+// ever sending the "[DONE]" sentinel, the same fixture
+// TestCreateStreamingTruncatedUpstreamReportsFailedNotCompleted already
+// proves persists correctly for store:true - while the CLIENT stays fully
+// connected throughout, the direct complement to the disconnect test above:
+// there the client goes away and the upstream is healthy, here the upstream
+// breaks and the client is still reading normally.
+func TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnTruncatedUpstream(t *testing.T) {
+	s := newStoreFalsePanicServer(t)
+	h := s.Handler()
+
+	body := fmt.Sprintf(`{"model":%q,"store":false,"stream":true,"input":[{"role":"user","content":"go on"}]}`, fakeupstream.ModelTruncate)
+	rec := doJSON(t, h, http.MethodPost, "/v1/responses", body, testBearer)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	frames := parseSSE(t, rec.Body.String())
+	if len(frames) < 2 {
+		t.Fatalf("frames = %v, want at least a terminator and the [DONE] sentinel", frames)
+	}
+	terminator := frames[len(frames)-2]
+	// Ground truth the upstream connection genuinely broke mid-reply, not
+	// merely that the request answered 200: a mutant that quietly let this
+	// read as a clean finish would make the gate assertion below vacuous.
+	if terminator.Type != translate.EventResponseFailed {
+		t.Fatalf("terminal event type = %q, want %q: fakeupstream.ModelTruncate must genuinely break mid-stream before this test's own gate assertion means anything", terminator.Type, translate.EventResponseFailed)
+	}
+	resp := decodeResponse(t, terminator)
+	if resp.Error == nil || resp.Error.Code != translate.CodeServerError {
+		t.Fatalf("terminal response.error = %+v, want a server_error object", resp.Error)
+	}
+
+	if got := s.ScheduledPersistence(); got != 0 {
+		t.Fatalf("ScheduledPersistence() = %d, want 0: a truncated upstream must not persist a store:false turn any more than a clean one does", got)
+	}
+}
+
+// TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnUpstreamFailureBeforeFirstFrame
+// drives a real, streaming store:false create against
+// fakeupstream.ModelUnavailable, which answers every call with a plain 503
+// and never opens a stream at all: internal/upstream.Client.Stream's own
+// retry loop is configured at MaxRetries:0 (newFakeUpstream's own
+// construction), so the classified failure returns before createStreaming
+// ever calls stream.Next a single time. This is the one streaming failure
+// shape distinct from both other streaming tests above: no client
+// disconnect, no upstream connection that opened and then broke - the
+// upstream connection never opens at all, so the exact event sequence,
+// checked below, must carry no real content frame whatsoever, only the two
+// skeleton events every stream opens with, the terminator and the sentinel.
+func TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnUpstreamFailureBeforeFirstFrame(t *testing.T) {
+	s := newStoreFalsePanicServer(t)
+	h := s.Handler()
+
+	body := fmt.Sprintf(`{"model":%q,"store":false,"stream":true,"input":[{"role":"user","content":"go on"}]}`, fakeupstream.ModelUnavailable)
+	rec := doJSON(t, h, http.MethodPost, "/v1/responses", body, testBearer)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	frames := parseSSE(t, rec.Body.String())
+	wantTypes := []string{translate.EventResponseCreated, translate.EventResponseInProgress, translate.EventResponseFailed, "[DONE]"}
+	if got := eventTypes(frames); !stringSlicesEqual(got, wantTypes) {
+		t.Fatalf("event type sequence = %v, want %v: the upstream failure must land before any real content frame, not merely end the stream in failure somehow", got, wantTypes)
+	}
+	terminator := frames[len(frames)-2]
+	resp := decodeResponse(t, terminator)
+	if resp.Error == nil || resp.Error.Code != translate.CodeServerError {
+		t.Fatalf("terminal response.error = %+v, want a server_error object", resp.Error)
+	}
+
+	if got := s.ScheduledPersistence(); got != 0 {
+		t.Fatalf("ScheduledPersistence() = %d, want 0: an upstream failure before the first frame must not persist a store:false turn any more than a clean one does", got)
 	}
 }
 
@@ -285,7 +478,7 @@ func TestUnknownInputItemNeverFails(t *testing.T) {
 	db := testpg.Open(t)
 	fake := fakeupstream.Default()
 	up := newFakeUpstream(t, fake.ServeHTTP)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	labels := map[string]string{"type": "custom_tool_call"}

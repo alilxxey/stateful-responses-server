@@ -125,7 +125,7 @@ func newFakeUpstream(t testing.TB, handler http.HandlerFunc) *upstream.Client {
 	return client
 }
 
-// newIntegrationServer wires a *Server against db and up with the bounds a
+// newIntegrationServer wires a *Server against st and up with the bounds a
 // real deployment runs (defaultMaxChainDepth, defaultMaxHistoryItems and
 // defaultPrefixWalkDepth mirror New's own production defaults;
 // productionSnapshotInterval, defined in create_sync_integration_test.go,
@@ -135,10 +135,19 @@ func newFakeUpstream(t testing.TB, handler http.HandlerFunc) *upstream.Client {
 // (MaxChainDepth: 1, say). A caller after that kind of narrow probe still
 // wants one of those, not this: this constructor exists for a test whose
 // own point is closer to a smoke test of the real shape end to end.
-func newIntegrationServer(t testing.TB, db *testpg.DB, up *upstream.Client) *Server {
+//
+// st takes a store.Store directly rather than a *testpg.DB: the ordinary
+// caller passes db.Store, but a caller that needs a store this constructor's
+// own body never had a reason to require - an independently closeable pool
+// nothing else in the binary depends on, or a store that turns any touch
+// into a panic - can hand in that instead without a second, near-identical
+// constructor to keep in sync with this one. Nothing below this line ever
+// reads anything but st and up, so the wider parameter costs the ordinary
+// db.Store caller nothing.
+func newIntegrationServer(t testing.TB, st store.Store, up *upstream.Client) *Server {
 	t.Helper()
 	return New(Deps{
-		Logger: testLogger(t), Auth: testAuth(t), Store: storeHandleFor(db.Store), Upstream: up,
+		Logger: testLogger(t), Auth: testAuth(t), Store: storeHandleFor(st), Upstream: up,
 		MaxRequestBytes:  8 << 20,
 		SnapshotInterval: productionSnapshotInterval,
 		MaxChainDepth:    defaultMaxChainDepth,
@@ -427,7 +436,7 @@ func TestNewIntegrationServerWiresRealPostgresAndFakeUpstreamEndToEnd(t *testing
 	db := testpg.Open(t)
 	fake := fakeupstream.Default()
 	up := newFakeUpstream(t, fake.ServeHTTP)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
 	id := createOneTurn(t, h)
@@ -645,7 +654,7 @@ func TestAuthForOwnerAuthenticatesExactlyTheNamedOwner(t *testing.T) {
 func TestCreateOneTurnFailsLoudlyWhenTheUpstreamDoesNotKnowTheModel(t *testing.T) {
 	db := testpg.Open(t)
 	up := newFakeUpstream(t, fakeupstream.New().ServeHTTP)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 
 	stub := &recordingTB{TB: t}
 	id := createOneTurn(stub, s.Handler())
@@ -727,7 +736,7 @@ func TestWaitForFailsLoudlyWhenThePredicateNeverBecomesTrue(t *testing.T) {
 func TestAssertStreamContractAcceptsARealCleanStream(t *testing.T) {
 	db := testpg.Open(t)
 	up := newFakeUpstream(t, fakeupstream.Default().ServeHTTP)
-	s := newIntegrationServer(t, db, up)
+	s := newIntegrationServer(t, db.Store, up)
 
 	body := fmt.Sprintf(`{"model":%q,"store":true,"stream":true,"input":[{"role":"user","content":"contract probe"}]}`, fakeupstream.ModelText)
 	rec := doJSON(t, s.Handler(), http.MethodPost, "/v1/responses", body, testBearer)
