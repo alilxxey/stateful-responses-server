@@ -279,6 +279,19 @@ func (s *Server) persistInput(ctx context.Context, t *turn) error {
 // step's failure as fatal would only stop the steps after it from getting
 // their own chance to succeed.
 //
+// This is safe ONLY because every caller of this function reaches it with
+// resp.Status already StatusFailed: failCreate's own error path, and
+// createStreaming's terminate closure on every branch that never attempts
+// persistTurnOutcomeSync below. A failed turn is never eligible as a later
+// turn's own previous_response_id (resolveHistory's own historyReplayable
+// gate refuses it outright), so nothing about what a client can
+// legitimately do next depends on when, or even whether, this detached
+// write lands — unlike a completed or incomplete outcome, which becomes a
+// legal parent the instant the client sees it and therefore may never be
+// told to a client before persistTurnOutcomeSync below has actually run.
+// Do not add a new call site that reaches this with a replayable status;
+// use persistTurnOutcomeSync, synchronously, instead.
+//
 // One step is the deliberate exception to "best-effort": the terminal
 // status write. openTurn stamped this row in_progress, with no
 // completed_at, specifically so a pod that dies mid-turn leaves a reapable
@@ -388,6 +401,103 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 			s.log.Error("finish turn: save prefix", slog.String("response_id", t.ID), slog.Any("error", err))
 		}
 	}
+}
+
+// persistTurnOutcomeSync durably writes resp's own output items, usage and
+// terminal status, on the SAME goroutine as - and strictly before - the
+// caller that is about to tell its own client resp succeeded.
+//
+// A completed or incomplete outcome becomes a legal previous_response_id
+// the instant a client sees it (resolveHistory's own historyReplayable gate
+// lets either status through), and the client acts on what it was just
+// told, not on when this server's own detached write happens to land. Once
+// finishTurn's detachment (schedulePersist, run after the client already
+// has its answer) was applied uniformly to every outcome, a client fast
+// enough to chain its own just-completed turn via previous_response_id
+// could be told, correctly by the row's own contents and incorrectly by
+// what it had just been promised a moment earlier, that the turn it was
+// just handed never finished (errPreviousResponseNotReplayable, a 400).
+// This is that fix's own mechanism: every caller that is still able to
+// withhold "succeeded" from its client - createSync's own success path,
+// createStreaming's terminator for a replayable outcome - calls this
+// BEFORE writing that claim anywhere a client can read it, and downgrades
+// to a failure of its own if this returns an error, rather than ever
+// letting "completed" reach a client ahead of the row that makes it true.
+//
+// Unlike finishTurn, a failure here does not continue past itself: nothing
+// calling this synchronously may go on to tell its own client resp
+// succeeded once any step of actually making it durable has failed, so
+// there is no value in still attempting the later steps the way
+// finishTurn's own best-effort design does for a write nobody is waiting
+// on. The row stays exactly where openTurn left it - in_progress - for the
+// same stale-response reaper finishTurn's own failure path already relies
+// on; retrying the same writes through finishTurn instead would risk a
+// second attempt at the same item rows under a different timestamp, which
+// is why no caller of this function may fall back to finishTurn for the
+// SAME turn on the same outcome.
+//
+// The prefix blob is deliberately NOT this function's job: savePrefix is
+// an optimisation over resolveHistory's own from-items rebuild, which
+// exists specifically so a cold or missing prefix cache degrades a
+// follow-up turn's history resolution rather than breaking it (see
+// rebuildFromPrefix's own doc comment on errPrefixUnusable). Nothing about
+// what a client can legitimately do next depends on when, or whether, that
+// write lands, so it belongs on the detached, tracked, drained path
+// instead - the caller schedules it separately, after this function has
+// already succeeded.
+func (s *Server) persistTurnOutcomeSync(ctx context.Context, t *turn, resp *translate.Response, outputItems []translate.Item) error {
+	if !t.Req.Store {
+		return nil
+	}
+
+	st, err := s.store()
+	if err != nil {
+		return err
+	}
+
+	timer := obs.StartPhase(obs.PhasePersist, t.Req.Stream)
+	defer timer.Stop()
+
+	completedAt := time.Now().UTC()
+
+	if len(outputItems) > 0 {
+		rows, err := itemRows(t.ID, t.OwnerID, store.OriginOutput, outputItems, completedAt)
+		if err != nil {
+			return fmt.Errorf("api: persist turn outcome: encode output items: %w", err)
+		}
+		if err := st.AppendItems(ctx, rows); err != nil {
+			return fmt.Errorf("api: persist turn outcome: append output items: %w", err)
+		}
+	}
+
+	usageRaw, err := json.Marshal(resp.Usage)
+	if err != nil {
+		return fmt.Errorf("api: persist turn outcome: marshal usage: %w", err)
+	}
+	if err := st.SetResponseUsage(ctx, t.OwnerID, t.ID, usageRaw); err != nil {
+		return fmt.Errorf("api: persist turn outcome: set usage: %w", err)
+	}
+
+	upd := store.StatusUpdate{Status: store.Status(resp.Status), CompletedAt: &completedAt}
+	if resp.Error != nil {
+		raw, err := json.Marshal(resp.Error)
+		if err != nil {
+			return fmt.Errorf("api: persist turn outcome: marshal error: %w", err)
+		}
+		upd.Error = raw
+	}
+	if resp.IncompleteDetails != nil {
+		raw, err := json.Marshal(resp.IncompleteDetails)
+		if err != nil {
+			return fmt.Errorf("api: persist turn outcome: marshal incomplete details: %w", err)
+		}
+		upd.IncompleteDetails = raw
+	}
+	if err := st.SetResponseStatus(ctx, t.OwnerID, t.ID, upd); err != nil {
+		return fmt.Errorf("api: persist turn outcome: set status: %w", err)
+	}
+
+	return nil
 }
 
 // savePrefix materialises stored — t.Messages (everything that went

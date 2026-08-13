@@ -504,9 +504,10 @@ func (f failingOutputAppendStore) AppendItems(ctx context.Context, items []store
 // completed_at, exactly as openTurn left it, and — proven by actually
 // calling FailStaleResponses rather than only inspecting the stored status
 // string — must be found and retired by the same reaper that already
-// exists for a pod that died mid-turn. Before the fix, this same failure
-// left the row completed, with real usage and a real completed_at, and
-// FailStaleResponses would never have looked at it again.
+// exists for a pod that died mid-turn. Stamping the row completed anyway,
+// with real usage and a real completed_at, over content that never made it
+// into storage would leave FailStaleResponses nothing left to find: a
+// gutted turn indistinguishable from a healthy one, forever.
 func TestFinishTurnLeavesRowInProgressForTheReaperWhenOutputWriteFails(t *testing.T) {
 	db := testpg.Open(t)
 	wrapped := failingOutputAppendStore{Store: db.Store}

@@ -78,6 +78,15 @@ var citationPatterns = []citationPattern{
 	// "changelog" itself; this is the shape that slipped past the digit-
 	// and phrase-anchored patterns above the most often in practice.
 	{regexp.MustCompile(`(?i)\b(a|an|the)\s+(earlier|prior|previous)\s+version\b`), "changelog framing (\"an earlier version of this ... did X\")"},
+	// "this fix"/"the fix" names the change itself as the thing a comment is
+	// oriented around ("before this fix", "unaffected by this fix", "an
+	// earlier round of this fix") rather than the property the code holds
+	// now: a reader with no earlier state of this file to compare against
+	// has nothing to resolve "the fix" to. This slipped past every pattern
+	// above once already - none of them is anchored on the word "fix"
+	// itself - which is why it is listed separately rather than folded into
+	// the round-N pattern that only catches a NUMBERED fix round.
+	{regexp.MustCompile(`(?i)\b(this|the)\s+fix\b`), "a self-referential mention of \"this fix\"/\"the fix\" in place of stating what is true now and why"},
 }
 
 // skipDirNames are walked over entirely: sqlcgen is generated from SQL

@@ -207,20 +207,67 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 	}()
 
 	// terminate is this function's one path to ending the turn: it builds
-	// the outcome object, tries to deliver it as the stream's own
-	// terminating event (through emit, so a client already gone sees
-	// nothing further attempted), and - for a stored turn - schedules
-	// finishTurn to persist exactly that object on a context stripped of
-	// this request's own cancellation. That last part is what keeps a
-	// client hanging up right here from also costing the turn its own
-	// record: schedulePersist's context.WithoutCancel means the write below
-	// still runs to completion, tracked by the same persistTracker shutdown
-	// already drains, even though ctx itself may already be done.
+	// the outcome object and delivers it as the stream's own terminating
+	// event (through emit, so a client already gone sees nothing further
+	// attempted). A client acts on that event - and the [DONE] sentinel
+	// Close writes right after it - never on this handler having merely
+	// returned, so a completed or incomplete outcome must be durable BEFORE
+	// either is written: see persistTurnOutcomeSync's own doc comment for
+	// the race this closes. That write runs synchronously, right here, and
+	// downgrades resp to a failure of its own if it fails, rather than ever
+	// emitting "completed" or "incomplete" ahead of the row that makes it
+	// true. A failed outcome (from the start, or downgraded by the write
+	// above just failing) is never eligible as a later turn's own parent
+	// either way, so nothing a client can legitimately do next depends on
+	// when its own record lands - and, for a genuinely replayable outcome
+	// whose core write above already landed, the same holds for the prefix
+	// cache alone. Both stay on the detached, tracked, drained path:
+	// schedulePersist's context.WithoutCancel means either still runs to
+	// completion even though ctx itself may already be done.
 	terminate := func(status string, respErr *translate.ResponseError, output []translate.Item, usage *translate.Usage, incomplete *translate.IncompleteDetails) {
 		resp := streamOutcome(t, status, respErr, output, usage, incomplete)
+
+		replayable := t.Req.Store && historyReplayable(resp.Status)
+		persisted := false
+		if replayable {
+			if perr := s.persistTurnOutcomeSync(ctx, t, resp, output); perr != nil {
+				s.log.Error("create streaming: persist turn outcome", slog.String("response_id", t.ID), slog.Any("error", perr))
+				resp = streamOutcome(t, translate.StatusFailed, responseErrorFrom(perr), output, usage, nil)
+			} else {
+				persisted = true
+			}
+		}
+
 		emit(translate.TerminalEventType(resp.Status), translate.ResponseSnapshotPayload{Response: resp})
-		if t.Req.Store {
-			assistantMessages := assistantMessagesFor(output)
+
+		if !t.Req.Store {
+			return
+		}
+		assistantMessages := assistantMessagesFor(output)
+		switch {
+		case persisted:
+			// Only the prefix cache is left: an optimisation with a
+			// documented fallback (resolveHistory's own rebuildFromPrefix
+			// degrading to rebuildFromItems), so nothing about what a
+			// client can legitimately do next depends on when, or whether,
+			// it lands.
+			s.schedulePersist(ctx, func(dctx context.Context) {
+				if err := s.savePrefix(dctx, t, assistantMessages); err != nil {
+					s.log.Error("create streaming: save prefix", slog.String("response_id", t.ID), slog.Any("error", err))
+				}
+			})
+		case replayable:
+			// persistTurnOutcomeSync already tried and failed for this
+			// exact turn, above; retrying the same writes through
+			// finishTurn here would risk a second attempt at the same item
+			// rows under a different timestamp. The row stays exactly
+			// where openTurn left it - in_progress - for the stale-response
+			// reaper to retire.
+		default:
+			// This outcome was never eligible as a later turn's own parent
+			// to begin with (a client disconnect, an ingest error, a broken
+			// upstream stream): its own record is detached, best-effort
+			// forensics, since no client request depends on when it lands.
 			s.schedulePersist(ctx, func(dctx context.Context) {
 				s.finishTurn(dctx, t, resp, output, assistantMessages)
 			})

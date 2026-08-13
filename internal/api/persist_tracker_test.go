@@ -74,10 +74,10 @@ func TestPersistTrackerActiveTracksFromRunReturningNotFromScheduling(t *testing.
 // detachedPersistTimeout is a real, enforced deadline on the context fn
 // receives, not merely a documented intention: a fn that blocks forever on
 // its own context must still see it end, and specifically with
-// DeadlineExceeded, not some other cause - the exact gap that let a
-// saturated connection pool leak one goroutine per stored turn before this
-// fix, since a pool ACQUIRE (unlike a running query, which
-// statement_timeout already bounds) had nothing bounding its wait at all.
+// DeadlineExceeded, not some other cause. A saturated connection pool would
+// otherwise leak one goroutine per stored turn without this bound, since a
+// pool ACQUIRE (unlike a running query, which statement_timeout already
+// bounds) has nothing else bounding its wait at all.
 func TestSchedulePersistBoundsAStuckCallWithItsOwnDeadline(t *testing.T) {
 	original := detachedPersistTimeout
 	detachedPersistTimeout = 30 * time.Millisecond

@@ -183,10 +183,33 @@ func (s *Server) createSync(w http.ResponseWriter, r *http.Request, ownerID, bea
 
 	obs.ObserveCachedTokens(result.Usage.InputTokens, result.Usage.InputTokensDetails.CachedTokens)
 
+	// A completed or incomplete resp becomes a legal previous_response_id
+	// the instant writeJSON below hands it to the client, so persisting it
+	// must happen before that write, not after: see persistTurnOutcomeSync's
+	// own doc comment for the race this closes. A failed resp (reached here
+	// whenever translateCompletion's own malformed-input handling produced a
+	// 200-that-says-failed body, never an HTTP-level error) is never
+	// eligible as a parent either way, so nothing a client can legitimately
+	// do next depends on when its own record lands, and it is persisted on
+	// the fully detached path below instead.
 	if t.Req.Store {
-		s.schedulePersist(ctx, func(dctx context.Context) {
-			s.finishTurn(dctx, t, resp, result.Output, assistantMessagesFor(result.Output))
-		})
+		if historyReplayable(resp.Status) {
+			if err := s.persistTurnOutcomeSync(ctx, t, resp, result.Output); err != nil {
+				s.log.Error("create sync: persist turn outcome", slog.String("response_id", t.ID), slog.Any("error", err))
+				errorFromStore(err).write(w)
+				return
+			}
+			assistantMessages := assistantMessagesFor(result.Output)
+			s.schedulePersist(ctx, func(dctx context.Context) {
+				if err := s.savePrefix(dctx, t, assistantMessages); err != nil {
+					s.log.Error("create sync: save prefix", slog.String("response_id", t.ID), slog.Any("error", err))
+				}
+			})
+		} else {
+			s.schedulePersist(ctx, func(dctx context.Context) {
+				s.finishTurn(dctx, t, resp, result.Output, assistantMessagesFor(result.Output))
+			})
+		}
 	}
 
 	writeJSON(w, http.StatusOK, resp)

@@ -546,20 +546,19 @@ func TestListInputItemsIntegrationCursorNamingAnotherOwnersRealItemIsNotFound(t 
 // --- C1: deleting a response must not silently truncate a descendant's own history ---
 
 // TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncated
-// reproduces the exact scenario a prior review found: create A (root),
-// create B (previous_response_id=A) with a SnapshotInterval small enough
-// that B's own prefix blob is a genuine DELTA against A's snapshot (the
-// shape a real deployment runs past its first couple of turns, not the
-// degenerate every-turn-snapshots case a zero SnapshotInterval would give),
-// delete A, then create C naming B as previous_response_id. Before this fix,
-// C answered 200 with a prompt silently missing A's own turn entirely - the
-// chain walk could not resolve A's now-deleted row and treated B as if it
-// were the true root, with nothing to tell a caller the rest was gone. This
-// asserts the two things that actually matter: the create call for C must
-// fail (never 200), and the fake upstream must receive ZERO new requests -
-// proving resolveHistory refused BEFORE ever building a prompt on the
-// truncated chain, not that some other layer caught a bad prompt after the
-// fact.
+// covers a real deployment shape: create A (root), create B
+// (previous_response_id=A) with a SnapshotInterval small enough that B's
+// own prefix blob is a genuine DELTA against A's snapshot (the shape a real
+// deployment runs past its first couple of turns, not the degenerate
+// every-turn-snapshots case a zero SnapshotInterval would give), delete A,
+// then create C naming B as previous_response_id. A chain walk that cannot
+// resolve A's now-deleted row and silently treats B as if it were the true
+// root would answer 200 with a prompt missing A's own turn entirely, with
+// nothing to tell a caller the rest is gone. This asserts the two things
+// that actually matter: the create call for C must fail (never 200), and
+// the fake upstream must receive ZERO new requests - proving resolveHistory
+// refused BEFORE ever building a prompt on the truncated chain, not that
+// some other layer caught a bad prompt after the fact.
 func TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncated(t *testing.T) {
 	db := testpg.Open(t)
 	fake, upURL := startFakeUpstream(t)
@@ -589,7 +588,7 @@ func TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncat
 	// moved past its first couple of turns under a realistic
 	// SnapshotInterval.
 	if got := blobKind(t, db, respB.ID); got != store.BlobDelta {
-		t.Fatalf("B's own prefix_blobs.kind = %v, want a delta against A: this test does not reproduce the reviewed scenario otherwise", got)
+		t.Fatalf("B's own prefix_blobs.kind = %v, want a delta against A: this test does not reproduce the real deployment shape it targets otherwise", got)
 	}
 
 	deleteStatus, deleteRaw := doHTTP(t, http.MethodDelete, hs.URL+"/v1/responses/"+respA.ID, goodBearer, "")
@@ -603,11 +602,11 @@ func TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncat
 		fakeupstream.ModelText, respB.ID)
 	statusC, rawC := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, bodyC)
 
-	// A truthful, actionable 400, not the opaque 500 an earlier round of
-	// this fix rendered: the chain is broken because the caller itself
-	// deleted A a moment ago, not because this server failed, and no retry
-	// of the identical request will ever succeed - see errorFromStore's own
-	// doc comment for why that is what decides the status here.
+	// A truthful, actionable 400, not an opaque 500: the chain is broken
+	// because the caller itself deleted A a moment ago, not because this
+	// server failed, and no retry of the identical request will ever
+	// succeed - see errorFromStore's own doc comment for why that is what
+	// decides the status here.
 	if statusC != http.StatusBadRequest {
 		t.Fatalf("create C (previous_response_id = B, whose own ancestor A was just deleted) status = %d, want %d: "+
 			"a turn built on a chain with a deleted ancestor must fail loudly, never answer 200 with a prompt silently missing A's own turn (body=%s)",

@@ -842,9 +842,9 @@ func TestContentSpanBeforeReasoningSpanWhenMessageAlreadyOpen(t *testing.T) {
 // regression proof: a reasoning item is already open, and a later chunk's
 // one Split call yields both that item's continuation AND the start of new
 // content. Here reasoning must go first — it is the already-open item's own
-// continuation — exactly the direction this file always had right; this
-// test exists so the fix for the OTHER direction cannot silently break this
-// one.
+// continuation. This pairs with the content-already-open case elsewhere in
+// this file so a change correcting one direction cannot silently break the
+// other.
 func TestReasoningSpanBeforeContentSpanWhenReasoningAlreadyOpen(t *testing.T) {
 	a, _ := newTestAccumulator("inline_think")
 
