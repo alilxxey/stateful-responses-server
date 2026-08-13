@@ -50,6 +50,19 @@ func (r *Readiness) AddCheck(name string, check Check) {
 	r.checks[name] = check
 }
 
+// HasCheck reports whether a dependency probe named name is currently
+// registered. It exists for a test that needs to prove a specific check
+// was actually wired at its real construction call site, a fact calling
+// the check's own function directly cannot establish: a function that
+// behaves correctly whenever it runs says nothing about whether the one
+// line that runs it is still there.
+func (r *Readiness) HasCheck(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.checks[name]
+	return ok
+}
+
 func (r *Readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

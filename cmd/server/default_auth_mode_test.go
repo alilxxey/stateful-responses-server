@@ -7,16 +7,16 @@ import (
 	"testing"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/api"
-	"github.com/stateful-responses/stateful-responses-server/internal/auth"
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 )
 
 // TestDefaultConfigAnswersRequestsInsteadOfOpaque500 replays run()'s own
-// construction sequence - config.Load, then auth.New from the loaded
-// Auth.Mode, then api.New - against the minimal environment the chart's own
-// defaults produce: only SRS_UPSTREAM_BASE_URL set, SRS_AUTH_MODE left at
-// its default. A pod started this way must reach past authentication and
-// into request validation, the same as any other correctly configured
+// construction sequence - config.Load, then buildAuthenticator, then
+// api.New - against the minimal environment the chart's own defaults
+// produce: only SRS_UPSTREAM_BASE_URL set, SRS_AUTH_MODE left at its
+// default. A pod started this way must reach past authentication and into
+// request validation, the same as any other correctly configured
 // deployment; landing on errInternal's opaque 500 here would mean every
 // caller of a freshly deployed, otherwise untouched pod fails the same way
 // regardless of what they send.
@@ -36,13 +36,9 @@ func TestDefaultConfigAnswersRequestsInsteadOfOpaque500(t *testing.T) {
 		t.Fatalf("cfg.Auth.Mode = %q, want %q (the chart's own default)", cfg.Auth.Mode, config.AuthPassthrough)
 	}
 
-	authenticator, err := auth.New(auth.Options{
-		Mode:             string(cfg.Auth.Mode),
-		StaticTokens:     cfg.Auth.StaticTokens,
-		AnonymousOwnerID: cfg.Auth.AnonymousOwnerID,
-	})
+	authenticator, err := buildAuthenticator(cfg.Auth, obs.NewReadiness(), discardLog())
 	if err != nil {
-		t.Fatalf("auth.New(default env) = %v, want nil error", err)
+		t.Fatalf("buildAuthenticator(default env) = %v, want nil error", err)
 	}
 
 	server := api.New(api.Deps{Auth: authenticator, MaxRequestBytes: cfg.MaxRequestBytes})

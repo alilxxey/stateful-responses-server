@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/api"
-	"github.com/stateful-responses/stateful-responses-server/internal/auth"
 	"github.com/stateful-responses/stateful-responses-server/internal/cache"
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
@@ -117,20 +116,10 @@ func run() error {
 	}
 	defer upstreamClient.Close()
 
-	authenticator, err := auth.New(auth.Options{
-		Mode:             string(cfg.Auth.Mode),
-		StaticTokens:     cfg.Auth.StaticTokens,
-		AnonymousOwnerID: cfg.Auth.AnonymousOwnerID,
-		OwnerClaim:       cfg.Auth.OwnerClaim,
-		IntrospectURL:    cfg.Auth.IntrospectURL,
-		Issuer:           cfg.Auth.OIDCIssuer,
-		Audience:         cfg.Auth.OIDCAudience,
-		JWKSURL:          cfg.Auth.OIDCJWKSURL,
-	})
+	authenticator, err := buildAuthenticator(cfg.Auth, readiness, log)
 	if err != nil {
 		return fmt.Errorf("auth: %w", err)
 	}
-	registerAuthReadinessCheck(readiness, authenticator)
 
 	// A wrong-length or absent-while-referenced key already failed cfg's
 	// own validation before this point (config.go's Load), so the only way
