@@ -110,23 +110,24 @@ func run() error {
 		jobRunner.Run(ctx)
 	}()
 
+	// Redis has no consumer in this build (see internal/cache's own doc
+	// comment): the dial below exists only so a misconfigured
+	// SRS_REDIS_URL fails loudly in the log at startup, the same courtesy
+	// this deployment gets for every other dependency it can name but does
+	// not strictly require. It deliberately does not gate readiness - see
+	// obs.Readiness.AddCheck's own doc comment on why an optional
+	// dependency does not belong there - and its handle is not threaded
+	// into api.Deps, because nothing in internal/api has a use for it yet.
 	var hot *cache.Cache
 	if cfg.Redis.Configured() {
-		hot, err = cache.Open(ctx, cache.Options{
-			URL:            cfg.Redis.URL,
-			EventBufferTTL: cfg.Redis.EventBufferTTL,
-			DialTimeout:    5 * time.Second,
-		})
+		hot, err = cache.Open(ctx, cache.Options{URL: cfg.Redis.URL, DialTimeout: 5 * time.Second})
 		if err != nil {
-			// Redis is optional by design: losing it costs stream resumption
-			// and the key-validation cache, so a bad connection must not keep
-			// the pod from starting.
-			log.Error("redis unavailable, continuing without cache", slog.Any("error", err))
+			log.Error("redis unavailable at startup", slog.Any("error", err))
 		}
 	}
 	defer func() {
 		if err := hot.Close(); err != nil {
-			log.Warn("cache close failed", slog.Any("error", err))
+			log.Warn("redis close failed", slog.Any("error", err))
 		}
 	}()
 
@@ -159,7 +160,6 @@ func run() error {
 		Logger:           log,
 		Auth:             authenticator,
 		Store:            persistence,
-		Cache:            hot,
 		Upstream:         upstreamClient,
 		Streams:          streams,
 		Readiness:        readiness,
@@ -169,27 +169,11 @@ func run() error {
 		MaxChainDepth:    cfg.Store.MaxChainDepth,
 		MaxHistoryItems:  cfg.Store.MaxHistoryItems,
 		PrefixWalkDepth:  cfg.Store.PrefixWalkDepth,
+		Compress:         cfg.Store.Compression != config.CompressionNone,
 	})
 
-	public := &http.Server{
-		Addr:    cfg.APIAddr,
-		Handler: server.Handler(),
-		// No WriteTimeout: it applies to the whole response and would cut every
-		// stream that outlives it. Per-frame deadlines are set by the emitter.
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return context.Background() },
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
-	}
-
-	admin := &http.Server{
-		Addr:              cfg.AdminAddr,
-		Handler:           server.AdminHandler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
-	}
+	public := newPublicServer(cfg, server.Handler(), log)
+	admin := newAdminServer(cfg, server.AdminHandler(), log)
 
 	publicListener, err := net.Listen("tcp", public.Addr)
 	if err != nil {
@@ -212,7 +196,7 @@ func run() error {
 		slog.String("upstream", upstreamClient.Endpoint()),
 		slog.String("auth_mode", authenticator.Mode()),
 		slog.Bool("store", persistence.Get() != nil),
-		slog.Bool("cache", hot.Enabled()),
+		slog.Bool("redis_connected", hot.Enabled()),
 		slog.Bool("jobs", cfg.Jobs.Enabled),
 		slog.Int("max_concurrent_streams", cfg.MaxConcurrentStreams),
 		slog.String("revision", revision),
