@@ -252,12 +252,6 @@ var (
 		Help:      "Configured ceiling of the Postgres connection pool.",
 	})
 
-	RedisHitRatio = factory.NewGaugeVec(prometheus.GaugeOpts{
-		Namespace: Namespace,
-		Name:      "redis_hit_ratio",
-		Help:      "Sampled cache hit ratio per logical cache.",
-	}, []string{"cache"})
-
 	BlobBytes = factory.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: Namespace,
 		Name:      "blob_bytes",
