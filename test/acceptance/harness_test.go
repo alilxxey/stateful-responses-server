@@ -15,6 +15,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1469,4 +1470,92 @@ func TestStartHarnessSurfacesAPortConflictLoudly(t *testing.T) {
 	if elapsed > bound {
 		t.Fatalf("boot+register+await+cleanup for a port conflict took %s, want it bounded well under %s (real killGrace=%s): registerStop's cleanup must not wait out killGrace, let alone hang, against an already-dead process", elapsed, bound, killGrace)
 	}
+}
+
+// --- pythonEnv, TestOpenAIPythonSDK: the real OpenAI Python SDK, driven
+// against this server's own compiled binary. ---
+
+// openAIPythonPinEnv names the escape hatch that lets a developer or CI pin
+// (or bump) the openai package version pythonEnv installs, independent of
+// editing this file.
+const openAIPythonPinEnv = "SRS_ACCEPTANCE_OPENAI_PYTHON"
+
+// defaultOpenAIPythonVersion is the openai package version pythonEnv
+// installs when openAIPythonPinEnv is unset.
+const defaultOpenAIPythonVersion = "2.53.0"
+
+// pythonBootstrapTimeout bounds venv creation and the pip install pythonEnv
+// runs: long enough for a cold pip cache to resolve and download a real
+// wheel, short enough that an unreachable package index fails this test long
+// before the surrounding `go test -timeout` would, with a message naming the
+// command that actually hung rather than a bare deadline.
+const pythonBootstrapTimeout = 5 * time.Minute
+
+// pythonEnv provisions an isolated Python virtual environment in t.TempDir()
+// with exactly one package installed - the pinned openai SDK - and returns
+// the path to that venv's own python interpreter.
+//
+// This exists so a missing interpreter, a venv module that failed to
+// bootstrap, or a package version that could not be installed each fail
+// here, loudly and by name, rather than resurfacing later as an import
+// error inside responses_suite.py that a generic exit-code-and-output check
+// (runSuite's own contract) cannot tell apart from a real assertion
+// failure. A stray, pre-existing "openai" on whatever interpreter happened
+// to be on PATH would be worse than either: it would let this suite run
+// against a version nobody chose and nobody pinned, so every install here
+// starts from a fresh venv rather than trusting an ambient one.
+func pythonEnv(t testing.TB) string {
+	t.Helper()
+
+	const python = "python3"
+	if _, err := exec.LookPath(python); err != nil {
+		t.Fatalf("pythonEnv: %s not found on PATH: %v; a Python 3 interpreter is required to run the OpenAI SDK acceptance suite", python, err)
+		return ""
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), pythonBootstrapTimeout)
+	defer cancel()
+
+	venvDir := filepath.Join(t.TempDir(), "openai-sdk-venv")
+	createCmd := exec.CommandContext(ctx, python, "-m", "venv", venvDir)
+	if out, err := createCmd.CombinedOutput(); err != nil {
+		t.Fatalf("pythonEnv: %s -m venv %s failed: %v; combined output:\n%s", python, venvDir, err, out)
+		return ""
+	}
+
+	venvPython := filepath.Join(venvDir, "bin", "python3")
+	if _, err := os.Stat(venvPython); err != nil {
+		t.Fatalf("pythonEnv: venv at %s did not produce the expected interpreter at %s: %v", venvDir, venvPython, err)
+		return ""
+	}
+
+	version := os.Getenv(openAIPythonPinEnv)
+	if version == "" {
+		version = defaultOpenAIPythonVersion
+	}
+	pin := "openai==" + version
+
+	installCmd := exec.CommandContext(ctx, venvPython, "-m", "pip", "install", "--disable-pip-version-check", pin)
+	if out, err := installCmd.CombinedOutput(); err != nil {
+		t.Fatalf("pythonEnv: %s -m pip install %s failed: %v; set %s to an openai version actually published for this Python, or check network access to the package index; combined output:\n%s",
+			venvPython, pin, err, openAIPythonPinEnv, out)
+		return ""
+	}
+
+	return venvPython
+}
+
+// TestOpenAIPythonSDK drives the real, unmodified OpenAI Python SDK against
+// this server's own compiled binary. Every other suite in this package
+// exercises the HTTP contract directly; this one exists because a contract
+// this server implements correctly by every direct HTTP measure can still be
+// unusable to the one client this whole project is built for, the moment
+// that client's own parser rejects a shape none of those direct checks would
+// ever construct.
+func TestOpenAIPythonSDK(t *testing.T) {
+	python := pythonEnv(t)
+	h := startHarness(t)
+
+	suiteDir := filepath.Join(moduleRoot(t), "test", "acceptance", "python")
+	h.runSuite(t, "openai-python-sdk", suiteDir, python, "responses_suite.py")
 }
