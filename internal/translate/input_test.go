@@ -435,7 +435,7 @@ func reasoningItemWithToken(id, token string) Item {
 // TestUnsealReasoningPopulatesContentFromOpenedPlaintext pins the actual
 // VALUE unsealing produces, not merely that Content becomes non-nil: the
 // text open() returns must land verbatim in a single reasoning_text
-// fragment, since that is what reasoningText (render.go) later
+// fragment, since that is what ReasoningItemText (render.go) later
 // concatenates back out for the upstream prompt.
 func TestUnsealReasoningPopulatesContentFromOpenedPlaintext(t *testing.T) {
 	items := []Item{reasoningItemWithToken("rs_1", "k1.token-for-rs-1")}
@@ -462,10 +462,11 @@ func TestUnsealReasoningPopulatesContentFromOpenedPlaintext(t *testing.T) {
 	if r.Content[0].Type != PartTypeReasoningText {
 		t.Fatalf("Content[0].Type = %q, want %q", r.Content[0].Type, PartTypeReasoningText)
 	}
-	// The token itself is left in place: unsealing recovers Content, it
-	// does not erase the evidence of how it was recovered.
-	if r.EncryptedContent == nil || *r.EncryptedContent != "k1.token-for-rs-1" {
-		t.Fatalf("EncryptedContent = %v, want unchanged", r.EncryptedContent)
+	// The token is cleared once it has done its one job: leaving it in
+	// place would let a persisted, later-replayed copy of this item keep
+	// carrying the ciphertext next to the plaintext it already opened into.
+	if r.EncryptedContent != nil {
+		t.Fatalf("EncryptedContent = %q, want nil after a successful open", *r.EncryptedContent)
 	}
 }
 
@@ -503,11 +504,20 @@ func TestUnsealReasoningDropsOnlyTheFailingItem(t *testing.T) {
 	if got := items[0].Reasoning.Content; len(got) != 1 || got[0].Text != "first" {
 		t.Fatalf("rs_ok_1 Content = %+v, want one fragment %q", got, "first")
 	}
+	if items[0].Reasoning.EncryptedContent != nil {
+		t.Fatalf("rs_ok_1 EncryptedContent = %q, want nil after a successful open", *items[0].Reasoning.EncryptedContent)
+	}
 	if got := items[1].Reasoning.Content; got != nil {
 		t.Fatalf("rs_bad Content = %+v, want nil: a failed open must not surface partial or wrong bytes", got)
 	}
+	if items[1].Reasoning.EncryptedContent == nil || *items[1].Reasoning.EncryptedContent != "k1.b" {
+		t.Fatalf("rs_bad EncryptedContent = %v, want unchanged (%q): only a SUCCESSFUL open clears it", items[1].Reasoning.EncryptedContent, "k1.b")
+	}
 	if got := items[2].Reasoning.Content; len(got) != 1 || got[0].Text != "third" {
 		t.Fatalf("rs_ok_2 Content = %+v, want one fragment %q", got, "third")
+	}
+	if items[2].Reasoning.EncryptedContent != nil {
+		t.Fatalf("rs_ok_2 EncryptedContent = %q, want nil after a successful open", *items[2].Reasoning.EncryptedContent)
 	}
 }
 

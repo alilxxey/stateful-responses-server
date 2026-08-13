@@ -51,6 +51,16 @@ var ErrUnsealable = errors.New("sealed: token cannot be opened")
 // points ActiveSealKey at it, and every token already in a client's hands
 // under the old id keeps opening for as long as that old key stays in the
 // map, while every new token is minted under the new one.
+//
+// A token this type produces carries no expiry of its own: neither the
+// plaintext nor the authenticated data includes an issue time or a
+// lifetime, so a sealed blob stays replayable for as long as its key id
+// remains configured. This is a deliberate scope decision, not an
+// oversight — key rotation (dropping an old id from the map an operator
+// configures) is this feature's one, coarse-grained revocation mechanism,
+// and there is no narrower one today. A caller that later needs per-token
+// expiry can add a timestamp to AAD's own inputs without changing this
+// type's construction.
 type Sealer struct {
 	aeads    map[string]cipher.AEAD
 	activeID string

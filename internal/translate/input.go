@@ -104,11 +104,24 @@ func ParseInput(raw json.RawMessage, opts ParseOptions) ([]Item, error) {
 // A token open cannot make sense of — the wrong owner, a tampered or
 // truncated blob, one minted under a key this deployment no longer holds —
 // degrades that ONE item rather than the whole turn: onFailure fires once
-// per drop so a caller can count it, and the item is left exactly as it
-// arrived, with no Content, rather than surfacing partial or wrong bytes.
-// A reasoning item with no EncryptedContent at all — the ordinary case, an
+// per drop so a caller can count it, and Content is left exactly as it
+// arrived rather than surfacing partial or wrong bytes. "As it arrived" is
+// not a promise that it is empty: a client is free to send plaintext
+// Content alongside a token this layer cannot open (a bogus or foreign one,
+// say), and that plaintext is the client's own, already-accepted input,
+// untouched by this function either way — see input.go's own ParseInput,
+// which has never rejected a reasoning item for carrying real text. A
+// reasoning item with no EncryptedContent at all — the ordinary case, an
 // item freshly produced this turn, or one whose history came from this
 // service's own storage rather than a client echo — is untouched.
+//
+// EncryptedContent is cleared on a SUCCESSFUL open, once its own bytes have
+// done their one job of recovering Content: a store:true turn that persists
+// this item (because a client echoed a sealed one back mid-conversation)
+// would otherwise keep the token sitting next to the plaintext it decrypts
+// to in every later read of that row, an unnecessary reappearance of the
+// same ciphertext this feature exists to keep out of the way rather than
+// to also archive.
 func UnsealReasoning(items []Item, open func(itemID, token string) ([]byte, error), onFailure func()) {
 	for i := range items {
 		r := items[i].Reasoning
@@ -129,6 +142,7 @@ func UnsealReasoning(items []Item, open func(itemID, token string) ([]byte, erro
 			continue
 		}
 		r.Content = []ReasoningText{{Type: PartTypeReasoningText, Text: string(plaintext)}}
+		r.EncryptedContent = nil
 	}
 }
 

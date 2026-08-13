@@ -177,10 +177,13 @@ func (s *Server) openTurn(ctx context.Context, ownerID, bearer string, req *crea
 	// an echoed reasoning item's plaintext Content is back in place by the
 	// time AppendMessages walks it — exactly the same shape a stored
 	// reasoning item already has once history is rebuilt from items. An
-	// item whose token does not open degrades on its own (its Content stays
-	// empty, so render.go's RenderMessages contributes nothing for it and
-	// nothing else in this turn is affected); see UnsealReasoning's own doc
-	// comment.
+	// item whose token does not open degrades on its own: RenderMessages
+	// contributes nothing for a reasoning item with no Content, which is
+	// what this item is left with UNLESS the client also sent real
+	// plaintext Content of its own alongside the token that failed to open
+	// — that plaintext is the client's own already-accepted input either
+	// way, not something this unseal step ever introduces or removes; see
+	// UnsealReasoning's own doc comment.
 	translate.UnsealReasoning(req.InputItems, s.unsealOpen(ownerID), obs.ReasoningUnsealFailedTotal.Inc)
 
 	historyItems := make([]translate.HistoryItem, len(req.InputItems))

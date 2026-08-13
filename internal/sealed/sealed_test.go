@@ -251,6 +251,63 @@ func TestSealNeverRepeatsANonce(t *testing.T) {
 	}
 }
 
+// TestSealNonceSourceIsIndependentAcrossSealerInstances pins the SOURCE of
+// the nonce, not merely uniqueness within one already-running Sealer.
+// TestSealNeverRepeatsANonce above only proves two calls on the SAME
+// instance never collide, a property a per-instance counter satisfies
+// exactly as well as crypto/rand does. What a counter does not survive is a
+// process restart: in a multi-replica deployment every pod constructs its
+// own Sealer independently, and a counter reset at construction would have
+// every pod's own FIRST seal reuse the identical starting value under the
+// same key — immediate (key, nonce) reuse across replicas the moment more
+// than one of them seals anything, which discloses the XOR of both
+// plaintexts and lets an attacker forge a valid tag. This test simulates
+// exactly that: many independently constructed Sealers, each performing
+// only its own first Seal call, and requires every one of those first
+// nonces to differ from every other.
+func TestSealNonceSourceIsIndependentAcrossSealerInstances(t *testing.T) {
+	const instances = 8
+	aad := AAD("owner_1", "rs_1")
+
+	seen := make(map[string]int, instances)
+	for i := 0; i < instances; i++ {
+		s, err := NewSealer(testKeys(t), "k1")
+		if err != nil {
+			t.Fatalf("NewSealer[%d]: %v", i, err)
+		}
+		tok, err := s.Seal(aad, []byte("first seal on a fresh instance"))
+		if err != nil {
+			t.Fatalf("Seal[%d]: %v", i, err)
+		}
+		seen[nonceFromToken(t, tok)]++
+	}
+
+	if len(seen) != instances {
+		t.Fatalf("got %d distinct nonces across %d independently constructed Sealer instances' own first Seal call, want %d distinct: a nonce source reproducible per instance (a counter reset at construction, say) collides here instead of only ever showing up under real multi-replica load",
+			len(seen), instances, instances)
+	}
+}
+
+// nonceFromToken decodes tok's own base64 body and returns its leading
+// nonceSize bytes as a comparable string, the same slicing Open itself
+// performs before ever touching gcm.Open.
+func nonceFromToken(t *testing.T, tok string) string {
+	t.Helper()
+	_, body, ok := strings.Cut(tok, ".")
+	if !ok {
+		t.Fatalf("nonceFromToken: %q has no key id prefix", tok)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatalf("nonceFromToken: decode: %v", err)
+	}
+	const nonceSize = 12 // AES-GCM's standard nonce length (gcm.NonceSize())
+	if len(raw) < nonceSize {
+		t.Fatalf("nonceFromToken: %q decodes to %d bytes, shorter than one nonce", tok, len(raw))
+	}
+	return string(raw[:nonceSize])
+}
+
 // --- NewSealer's own validation: a key that is absent, wrong length, or
 // otherwise unusable must be rejected at construction, never discovered
 // later at Open/Seal time, and never by placing the key's own bytes in the
