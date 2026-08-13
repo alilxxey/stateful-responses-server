@@ -63,6 +63,22 @@ var reasoningTextEventTypes = []string{
 	"response.reasoning_text.done",
 }
 
+// knownStoreFalseCreates and minKnownStoreTrueCreates are facts this gate
+// knows about the python suite's own shape independently of the
+// requests_total counter it is about to read: exactly one test
+// (test_store_false_is_not_retrievable) sends store=false, and every other
+// successful create in the suite leaves store on its default, true. Tying
+// each label's expected value to that independently-known shape - an exact
+// count for the rare label, a floor for the common one - is what a swapped
+// store label cannot satisfy: inverting the boolean that produces the
+// label exchanges which bucket holds which count, and the two counts
+// (currently 1 and 12) are far enough apart that neither swapped reading
+// clears both bars at once. A bare ">0" check on each label, by contrast,
+// is exactly as true whichever way the boolean points, which is the gap
+// this pair of checks exists to close.
+const knownStoreFalseCreates = 1
+const minKnownStoreTrueCreates = 10
+
 // overheadPhases are the phases this workload's own request mix actually
 // drives a Timer through. The prefix phase phases.go itself declares is
 // deliberately absent from this list: nothing this workload sends reaches
@@ -87,7 +103,34 @@ const chunkCPUBudgetEnv = "SRS_ACCEPTANCE_CHUNK_CPU_BUDGET"
 
 // defaultChunkCPUBudget is the mean CPU seconds one upstream chunk may
 // cost to translate before this gate treats the pipeline as degraded.
-const defaultChunkCPUBudget = 0.0005
+//
+// Derived from measurement, not chosen as a round number: ten independent
+// runs of this exact workload against this exact fixed, scripted upstream
+// (`go test -count=1 -tags=acceptance ./test/acceptance/ -run MetricsGate`,
+// repeated) measured chunk_cpu_seconds' own per-run mean between roughly
+// 5.2e-7s and 1.22e-6s - a spread of better than 2x from ordinary
+// scheduler and GC noise alone, on one machine, with nothing else
+// changing between runs. This budget is the slowest of those ten runs
+// times 50: enough headroom that hardware meaningfully slower than the one
+// these ten runs measured on should not flake, while still sitting two
+// full orders of magnitude below the round-number budget this replaced.
+// Widening it further should cost the next person a measurement of their
+// own, not a guess.
+//
+// What this budget cannot do: reliably catch a regression on the order of
+// the one it is nominally written to catch. A chunk handler that
+// round-trips through a map instead of touching typed fields directly -
+// the exact mistake this metric exists to name - measured at roughly
+// double the baseline above, and double of even the slowest of these ten
+// runs (about 2.4e-6s) is still comfortably under this budget by more than
+// an order of magnitude. The same noise that makes a 50x margin necessary
+// for a flake-free budget also buries a 2x regression inside it; those two
+// requirements do not both fit in one absolute threshold at this
+// measurement scale. Catching a regression that size reliably needs a
+// comparison against a baseline taken in the same run, not a fixed number
+// - not implemented here (see the chunk cpu budget subtest's own comment
+// for why this stays a recorded limitation rather than a fix).
+const defaultChunkCPUBudget = 0.00006
 
 // chunkCPUBudget resolves the budget the chunk cpu subtest checks
 // against: the pinned default, or an override read from
@@ -140,6 +183,31 @@ func requireCounterMoved(t testing.TB, families map[string]*dto.MetricFamily, na
 	t.Helper()
 	if got := familyValue(families, name, labels); got <= 0 {
 		t.Errorf("%s%s = %v, want > 0: this workload should have moved it", name, describeMatch(labels), got)
+	}
+}
+
+// requireCounterExactly fails t unless the series matching name and labels
+// reads exactly want. Reserved for a value this gate can pin down some
+// other, independent way - a workload it knows the true shape of - rather
+// than for an ordinary "did this move" check: requireCounterMoved's loose
+// ">0" bar is what should keep passing as a workload's own shape drifts,
+// and pinning an exact count everywhere would make this gate brittle for
+// no real gain. See its one call site below for why the store label needs
+// this instead.
+func requireCounterExactly(t testing.TB, families map[string]*dto.MetricFamily, name string, labels map[string]string, want float64) {
+	t.Helper()
+	if got := familyValue(families, name, labels); got != want {
+		t.Errorf("%s%s = %v, want exactly %v", name, describeMatch(labels), got, want)
+	}
+}
+
+// requireCounterAtLeast fails t unless the series matching name and labels
+// reads at least min - a looser sibling of requireCounterExactly for a
+// count this gate knows a floor for but not an exact figure.
+func requireCounterAtLeast(t testing.TB, families map[string]*dto.MetricFamily, name string, labels map[string]string, min float64) {
+	t.Helper()
+	if got := familyValue(families, name, labels); got < min {
+		t.Errorf("%s%s = %v, want at least %v", name, describeMatch(labels), got, min)
 	}
 }
 
@@ -241,12 +309,15 @@ func TestMetricsGate(t *testing.T) {
 	families := h.scrape(t)
 
 	t.Run("request contract", func(t *testing.T) {
-		// The store label is read straight off the request body, not
-		// inferred from anything else about the call; a zero on either
-		// side here means that read stopped happening for turns actually
-		// making that choice.
-		requireCounterMoved(t, families, "requests_total", map[string]string{"code": "200", "store": "true"})
-		requireCounterMoved(t, families, "requests_total", map[string]string{"code": "200", "store": "false"})
+		// requireCounterMoved's ">0" bar would pass identically whether
+		// the true and false labels below are wired up correctly or
+		// swapped: inverting the boolean that produces this label leaves
+		// both buckets nonzero, just with their true counts exchanged. Only
+		// tying each label to a count this gate knows independently - see
+		// knownStoreFalseCreates' own doc comment - can tell those two
+		// apart.
+		requireCounterExactly(t, families, "requests_total", map[string]string{"code": "200", "store": "false"}, knownStoreFalseCreates)
+		requireCounterAtLeast(t, families, "requests_total", map[string]string{"code": "200", "store": "true"}, minKnownStoreTrueCreates)
 		requireHistogramMeanInRange(t, families, "ttfb_seconds", map[string]string{"streaming": "true"}, 0, latencySanityCeiling)
 		requireHistogramMeanInRange(t, families, "ttfb_seconds", map[string]string{"streaming": "false"}, 0, latencySanityCeiling)
 	})
@@ -276,6 +347,23 @@ func TestMetricsGate(t *testing.T) {
 		// to exactly 0, proven to be a real 0 rather than an absent
 		// series reading the same as one, rather than merely checked as
 		// present.
+		//
+		// Recorded limit: this proves the declaration is real and the
+		// value it reports is genuinely 0, but it cannot prove the one
+		// increment call site (sse.go's Close, guarded on writeErr == nil)
+		// is still live. Every real path through the streaming handler
+		// emits its own terminator before Close ever runs, so nothing this
+		// black-box workload can drive through a real HTTP client and the
+		// fake upstream reaches Close with zero prior emits and no write
+		// ever having failed - that shape is a handler defect by
+		// definition, not a state ordinary request traffic produces, and
+		// forcing it here would mean adding a test-only panic hook to
+		// production code purely to exercise a metrics assertion. The
+		// positive control for that increment already exists at the layer
+		// where it can be built without one: internal/api's own
+		// TestFallbackStreamPayloadCarriesAWrappedFailedSnapshotNotABareError
+		// constructs an Emitter directly and reaches Close with nothing
+		// emitted, proving the same increment fires.
 		requireCounterPresentAndZero(t, families, "streams_unterminated_total", nil)
 		// The three reasons below are real, reachable outcomes this exact
 		// workload never triggers - not TerminationUnknown or the two
@@ -337,6 +425,14 @@ func TestMetricsGate(t *testing.T) {
 	})
 
 	t.Run("chunk cpu budget", func(t *testing.T) {
+		// Recorded limit: defaultChunkCPUBudget's own comment derives this
+		// ceiling from measurement and explains, with the numbers behind
+		// it, why an absolute threshold at this measurement scale gives
+		// CI-hardware headroom and regression sensitivity in the same
+		// budget only up to a point - roughly an order-of-magnitude
+		// regression, not the doubling its own reasoning names. Catching
+		// that smaller a regression reliably needs a same-run baseline to
+		// compare against, which this subtest does not build.
 		count := familySampleCount(families, "chunk_cpu_seconds", nil)
 		if count < minTranslatedChunks {
 			t.Fatalf("chunk_cpu_seconds sample count = %d, want at least %d: too few samples for a mean to mean anything", count, minTranslatedChunks)
