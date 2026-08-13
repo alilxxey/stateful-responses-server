@@ -154,9 +154,13 @@ const (
 	CompressionNone = "none"
 )
 
+// Jobs configures internal/jobs.Runner. There is no Workers field: the
+// runner is three fixed, named kinds (reaper, partition maintenance,
+// retention), each on its own goroutine, not a pool of workers pulling from
+// a shared queue - a "worker count" has no honest meaning to apply it to.
+// SRS_JOBS_WORKERS is intentionally not read anywhere in this module.
 type Jobs struct {
 	Enabled       bool
-	Workers       int
 	PollInterval  time.Duration
 	ReaperTimeout time.Duration
 }
@@ -263,7 +267,6 @@ func Load(lookup Lookup) (*Config, error) {
 
 		Jobs: Jobs{
 			Enabled:       l.boolean("JOBS_ENABLED", true),
-			Workers:       l.intMin("JOBS_WORKERS", 4, 1),
 			PollInterval:  l.duration("JOBS_POLL_INTERVAL", 2*time.Second),
 			ReaperTimeout: l.duration("JOBS_REAPER_TIMEOUT", 15*time.Minute),
 		},
