@@ -57,7 +57,19 @@ func New(opts Options) (Authenticator, error) {
 	case ModeNone:
 		return NewNone(opts.AnonymousOwnerID), nil
 	case ModeStatic:
-		return NewStatic(opts.StaticTokens)
+		// Forwarding NewStatic's return values directly would, on failure,
+		// hand back an Authenticator holding a typed nil *Static rather
+		// than a nil interface value: every other branch below returns a
+		// bare nil alongside its error, and a caller that (against the
+		// err != nil, stop-here convention every other caller in this
+		// module follows) still touched the authenticator would get a
+		// value that looks non-nil right up until its first method call
+		// panics.
+		s, err := NewStatic(opts.StaticTokens)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	case ModePassthrough:
 		return &Passthrough{opts: opts}, nil
 	case ModeUpstreamIntrospect:
