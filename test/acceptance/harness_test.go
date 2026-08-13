@@ -1481,8 +1481,11 @@ func TestStartHarnessSurfacesAPortConflictLoudly(t *testing.T) {
 const openAIPythonPinEnv = "SRS_ACCEPTANCE_OPENAI_PYTHON"
 
 // defaultOpenAIPythonVersion is the openai package version pythonEnv
-// installs when openAIPythonPinEnv is unset.
-const defaultOpenAIPythonVersion = "2.53.0"
+// installs when openAIPythonPinEnv is unset. It must be a version that
+// actually resolves on the package index: an unpublished pin makes the whole
+// acceptance target fail at bootstrap on a clean machine, which reads as a
+// broken service rather than a bad constant.
+const defaultOpenAIPythonVersion = "2.48.0"
 
 // pythonBootstrapTimeout bounds venv creation and the pip install pythonEnv
 // runs: long enough for a cold pip cache to resolve and download a real
