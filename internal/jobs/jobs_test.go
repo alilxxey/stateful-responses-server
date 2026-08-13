@@ -604,3 +604,90 @@ func TestDrainReturnsRemainingCountWhenItsOwnContextEndsFirst(t *testing.T) {
 		t.Fatalf("Drain took %s to return after its own ctx ended at 100ms; it waited on the tick instead of its own bound", elapsed)
 	}
 }
+
+// TestObserveJobWaitRecordsRealDelayNotZero pins jobs_wait_seconds against a
+// mutant that neuters ObserveJobWait's own argument (for example, always
+// passing 0 instead of time.Since(due)): every other test in this file
+// drives the scheduling loop fast enough that a real wait and a hardcoded
+// zero are indistinguishable by coincidence, not by any assertion. Here the
+// reaper's own fake sleeps longer than the poll interval, so
+// time.Ticker.C's own single-slot buffer accumulates real, measurable delay
+// between a tick becoming due and the previous one finally returning -
+// exactly the ordinary way a scheduling loop falls behind, not a
+// contrived one.
+func TestObserveJobWaitRecordsRealDelayNotZero(t *testing.T) {
+	originalMin := minTickInterval
+	minTickInterval = 5 * time.Millisecond
+	t.Cleanup(func() { minTickInterval = originalMin })
+
+	const pollInterval = 20 * time.Millisecond
+	const tickWork = 80 * time.Millisecond
+
+	fs := noopFakeStore()
+	var calls atomic.Int64
+	fs.failStale = func(context.Context, time.Duration, json.RawMessage) ([]store.StaleResponse, error) {
+		calls.Add(1)
+		time.Sleep(tickWork)
+		return nil, nil
+	}
+
+	r := New(fixedPick{s: fs}, discardLog(), Options{
+		Enabled: true, PollInterval: pollInterval, ReaperTimeout: time.Minute, RetentionDays: 30,
+	})
+
+	before := obstest.HistogramSum(t, "jobs_wait_seconds", map[string]string{"kind": obs.JobKindReaper})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := startRunner(t, r, ctx, cancel, 2*time.Second)
+
+	const wantCalls = 3 // the immediate call plus at least two delayed ticker ones
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() < wantCalls {
+		if time.Now().After(deadline) {
+			t.Fatalf("only observed %d reaper ticks within the deadline, want at least %d", calls.Load(), wantCalls)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stop()
+
+	after := obstest.HistogramSum(t, "jobs_wait_seconds", map[string]string{"kind": obs.JobKindReaper})
+	delta := after - before
+
+	// Each delayed tick after the first contributes roughly tickWork-
+	// pollInterval of real wait; two such ticks alone clear 50ms even with
+	// generous scheduling slack, while a mutant recording a hardcoded 0
+	// leaves delta at exactly 0 regardless of how many ticks ran.
+	const wantAtLeastSeconds = 0.05
+	if delta < wantAtLeastSeconds {
+		t.Fatalf("jobs_wait_seconds{kind=reaper} sum moved by only %vs over %d calls, want at least %vs: ObserveJobWait does not appear to be recording real timing", delta, calls.Load(), wantAtLeastSeconds)
+	}
+}
+
+// TestOptionsRetentionFloorsAtOneDayStandalone pins jobs.Options.retention's
+// own RetentionDays<1 floor directly against the method itself, with no
+// path through config.Load. Every other test in this package (and every
+// production call) supplies RetentionDays>=1 already validated by
+// config.go's own, independent intMin floor, which is exactly why a mutant
+// deleting this method's floor survived the full suite: nothing exercised
+// the floor as this package's own, standalone safety net rather than as a
+// property inherited from a caller that happens to already enforce it.
+func TestOptionsRetentionFloorsAtOneDayStandalone(t *testing.T) {
+	cases := []struct {
+		name string
+		days int
+		want time.Duration
+	}{
+		{"zero", 0, 24 * time.Hour},
+		{"negative", -30, 24 * time.Hour},
+		{"exactly one", 1, 24 * time.Hour},
+		{"thirty", 30, 30 * 24 * time.Hour},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := Options{RetentionDays: c.days}.retention()
+			if got != c.want {
+				t.Fatalf("Options{RetentionDays: %d}.retention() = %v, want %v", c.days, got, c.want)
+			}
+		})
+	}
+}
