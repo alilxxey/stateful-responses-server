@@ -412,8 +412,30 @@ func (l *loader) level(key string, def slog.Level) slog.Level {
 	return lvl
 }
 
-// staticTokens reads either a comma separated token:owner list or a single
-// token whose owner comes from its own variable.
+// staticTokens reads either the singular SRS_AUTH_STATIC_TOKEN (paired with
+// SRS_AUTH_STATIC_OWNER_ID) or the plural SRS_AUTH_STATIC_TOKENS: a comma
+// separated list of entries, each a bare token - falling back to the
+// "static" default owner, exactly like the singular pair's own default -
+// or one carrying its own owner as "owner=<owner_id>:<token>".
+//
+// A bare entry is never split on ':' at all, however many the token itself
+// contains. Splitting positionally on the first ':' cannot tell a real
+// owner override from a token that simply happens to contain one: both
+// produce the identical shape, and there is nothing left in the string to
+// decide it by once the split has already happened, so a token containing
+// a colon would silently authenticate as a shorter, different credential
+// than the one an operator configured. The "owner=" prefix removes that
+// ambiguity by construction: an override is recognised by a literal marker
+// no bearer token has a reason to start with, not by guessing from
+// whichever delimiter shows up first, and only the text after that prefix
+// is ever split, once, on its own first ':'.
+//
+// A literal comma inside either half survives the same way a colon does in
+// a bare entry, written escaped as "\,"; a literal backslash is "\\". The
+// list is split on commas by splitStaticTokenList below rather than
+// strings.Split, because strings.Split would consume an unescaped comma
+// before any per-entry logic ever saw the value it belonged to, with the
+// same silent-truncation effect an unmarked colon has.
 func (l *loader) staticTokens() map[string]string {
 	out := map[string]string{}
 	if v, ok := l.raw("AUTH_STATIC_TOKEN"); ok {
@@ -423,24 +445,59 @@ func (l *loader) staticTokens() map[string]string {
 	if !ok {
 		return out
 	}
-	for _, entry := range strings.Split(v, ",") {
-		entry = strings.TrimSpace(entry)
+	for _, raw := range splitStaticTokenList(v) {
+		entry := strings.TrimSpace(raw)
 		if entry == "" {
 			continue
 		}
-		token, owner, hasOwner := strings.Cut(entry, ":")
-		token = strings.TrimSpace(token)
-		owner = strings.TrimSpace(owner)
-		if token == "" || (hasOwner && owner == "") {
-			l.fail("AUTH_STATIC_TOKENS", "entries must be token or token:owner_id")
-			continue
-		}
-		if !hasOwner {
-			owner = "static"
+		token, owner := entry, "static"
+		if rest, hasOwner := strings.CutPrefix(entry, "owner="); hasOwner {
+			o, t, hasColon := strings.Cut(rest, ":")
+			o = strings.TrimSpace(o)
+			t = strings.TrimSpace(t)
+			if !hasColon || o == "" || t == "" {
+				l.fail("AUTH_STATIC_TOKENS", "an owner= entry must be owner=<owner_id>:<token>, got %q", entry)
+				continue
+			}
+			owner, token = o, t
 		}
 		out[token] = owner
 	}
 	return out
+}
+
+// splitStaticTokenList splits raw on every comma that is not itself
+// preceded by a backslash, and unescapes "\," and "\\" within each
+// resulting entry back to a literal comma or backslash. Without this, a
+// token that must contain a literal comma would be cut into two shorter,
+// independently valid credentials the instant the list is split on every
+// comma - each fragment still authenticating on its own, silently, since
+// neither looks malformed by itself. A trailing, unpaired backslash names
+// no character to escape and is kept literal rather than dropped.
+func splitStaticTokenList(raw string) []string {
+	var entries []string
+	var cur strings.Builder
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case escaped:
+			cur.WriteByte(c)
+			escaped = false
+		case c == '\\':
+			escaped = true
+		case c == ',':
+			entries = append(entries, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if escaped {
+		cur.WriteByte('\\')
+	}
+	entries = append(entries, cur.String())
+	return entries
 }
 
 // reasoningSealKeys parses SRS_REASONING_SEAL_KEYS: a comma-separated list
@@ -521,19 +578,26 @@ func (l *loader) validate(cfg *Config) {
 		l.fail("UPSTREAM_API_KEY", "is required when SRS_UPSTREAM_API_KEY_MODE=static")
 	}
 
+	// AuthPassthrough and AuthNone need no companion field and are left out
+	// of this switch entirely, on purpose: auth.Passthrough and auth.None
+	// both authenticate every request they receive on their own. Static is
+	// the third mode with a real implementation, so it earns a companion
+	// check instead of a rejection. UpstreamIntrospect and OIDC have no
+	// implementation behind them at all - auth.UpstreamIntrospect and
+	// auth.OIDC both return auth.ErrNotConfigured unconditionally - so
+	// nothing short of refusing to start is honest about a pod configured
+	// to run either: letting Load succeed here would produce a process that
+	// reports itself ready while every request it answers fails the same
+	// way, regardless of whether IntrospectURL or OIDCIssuer is also set.
 	switch cfg.Auth.Mode {
 	case AuthStatic:
 		if len(cfg.Auth.StaticTokens) == 0 {
 			l.fail("AUTH_STATIC_TOKENS", "is required when SRS_AUTH_MODE=static")
 		}
 	case AuthUpstreamIntrospect:
-		if cfg.Auth.IntrospectURL == "" {
-			l.fail("AUTH_INTROSPECT_URL", "is required when SRS_AUTH_MODE=upstream-introspect")
-		}
+		l.fail("AUTH_MODE", "upstream-introspect has no working implementation in this build; use static, passthrough, or none")
 	case AuthOIDC:
-		if cfg.Auth.OIDCIssuer == "" {
-			l.fail("AUTH_OIDC_ISSUER", "is required when SRS_AUTH_MODE=oidc")
-		}
+		l.fail("AUTH_MODE", "oidc has no working implementation in this build; use static, passthrough, or none")
 	}
 
 	if cfg.Postgres.MinConns > cfg.Postgres.MaxConns {

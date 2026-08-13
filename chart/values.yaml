@@ -77,7 +77,8 @@ upstream:
   reasoningMode: auto
 
 auth:
-  # passthrough | upstream-introspect | oidc | static | none
+  # passthrough | static | none (upstream-introspect and oidc are recognised
+  # but rejected at startup: no working plugin backs either one yet)
   mode: passthrough
   ownerClaim: sub
   cacheTtlSeconds: 300

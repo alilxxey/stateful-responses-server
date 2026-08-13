@@ -188,7 +188,7 @@ func buildServerEnv(apiAddr, adminAddr, upstreamURL, postgresDSN string) []strin
 		"SRS_UPSTREAM_BASE_URL="+upstreamURL,
 		"SRS_UPSTREAM_API_KEY_MODE=passthrough",
 		"SRS_AUTH_MODE=static",
-		"SRS_AUTH_STATIC_TOKENS="+acceptanceToken+":"+acceptanceOwner,
+		"SRS_AUTH_STATIC_TOKENS=owner="+acceptanceOwner+":"+acceptanceToken,
 		"SRS_REDIS_ENABLED=false",
 		"SRS_JOBS_ENABLED=false",
 	)
@@ -821,7 +821,7 @@ func TestBuildServerEnvSetsExactExpectedValues(t *testing.T) {
 		"SRS_UPSTREAM_BASE_URL=http://upstream.example.invalid:9999",
 		"SRS_UPSTREAM_API_KEY_MODE=passthrough",
 		"SRS_AUTH_MODE=static",
-		"SRS_AUTH_STATIC_TOKENS=acceptance-token:acceptance-owner",
+		"SRS_AUTH_STATIC_TOKENS=owner=acceptance-owner:acceptance-token",
 		"SRS_REDIS_ENABLED=false",
 		"SRS_JOBS_ENABLED=false",
 	}

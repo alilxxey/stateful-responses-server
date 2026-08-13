@@ -260,62 +260,71 @@ func TestReasoningModeConstantsMatchUpstream(t *testing.T) {
 // message and offending value on its reject side, the same discipline the
 // bound tests above already use, not merely that an error occurred.
 
-// TestLoadAuthModeRequiredFieldRejectsWhenMissing covers all three of
-// validate's Auth.Mode cases that demand a companion field: each is
-// independent (a static token has nothing to do with an OIDC issuer), so a
-// regression in one case's check must not be maskable by another case still
-// passing.
+// TestLoadAuthModeRequiredFieldRejectsWhenMissing covers static, the one
+// Auth.Mode case with a real implementation behind it that also demands a
+// companion field.
 func TestLoadAuthModeRequiredFieldRejectsWhenMissing(t *testing.T) {
+	_, err := Load(env(map[string]string{"SRS_AUTH_MODE": "static"}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of SRS_AUTH_MODE=static with SRS_AUTH_STATIC_TOKENS unset")
+	}
+	const want = "SRS_AUTH_STATIC_TOKENS: is required when SRS_AUTH_MODE=static"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+// TestLoadAuthModeRejectsUnimplementedModes covers the other two Auth.Mode
+// values validate's switch recognises: both have no implementation behind
+// them at all (auth.UpstreamIntrospect and auth.OIDC both return
+// auth.ErrNotConfigured unconditionally), so Load must refuse to build a
+// Config that selects either one, whether or not the field that mode would
+// otherwise want is also set - a companion field present changes nothing
+// about whether the mode itself works.
+func TestLoadAuthModeRejectsUnimplementedModes(t *testing.T) {
 	cases := []struct {
 		name string
-		mode string
+		vars map[string]string
 		want string
 	}{
-		{"static", "static", "SRS_AUTH_STATIC_TOKENS: is required when SRS_AUTH_MODE=static"},
-		{"upstream_introspect", "upstream-introspect", "SRS_AUTH_INTROSPECT_URL: is required when SRS_AUTH_MODE=upstream-introspect"},
-		{"oidc", "oidc", "SRS_AUTH_OIDC_ISSUER: is required when SRS_AUTH_MODE=oidc"},
+		{
+			name: "upstream_introspect_no_companion",
+			vars: map[string]string{"SRS_AUTH_MODE": "upstream-introspect"},
+			want: "SRS_AUTH_MODE: upstream-introspect has no working implementation in this build",
+		},
+		{
+			name: "upstream_introspect_with_companion",
+			vars: map[string]string{
+				"SRS_AUTH_MODE":           "upstream-introspect",
+				"SRS_AUTH_INTROSPECT_URL": "http://introspect.invalid/introspect",
+			},
+			want: "SRS_AUTH_MODE: upstream-introspect has no working implementation in this build",
+		},
+		{
+			name: "oidc_no_companion",
+			vars: map[string]string{"SRS_AUTH_MODE": "oidc"},
+			want: "SRS_AUTH_MODE: oidc has no working implementation in this build",
+		},
+		{
+			name: "oidc_with_companion",
+			vars: map[string]string{
+				"SRS_AUTH_MODE":        "oidc",
+				"SRS_AUTH_OIDC_ISSUER": "https://oidc.invalid",
+			},
+			want: "SRS_AUTH_MODE: oidc has no working implementation in this build",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := Load(env(map[string]string{"SRS_AUTH_MODE": c.mode}))
+			_, err := Load(env(c.vars))
 			if err == nil {
-				t.Fatalf("Load() = nil error, want rejection of SRS_AUTH_MODE=%s with its companion field unset", c.mode)
+				t.Fatalf("Load() = nil error, want rejection of %v", c.vars)
 			}
 			if !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), c.want)
 			}
 		})
 	}
-}
-
-// TestLoadAuthModeRequiredFieldAcceptsWhenPresent is the accept side of the
-// table above: supplying the one field each mode demands clears validate
-// and the value actually lands on Config, not just "no error."
-func TestLoadAuthModeRequiredFieldAcceptsWhenPresent(t *testing.T) {
-	t.Run("upstream_introspect", func(t *testing.T) {
-		cfg := mustLoad(t, map[string]string{
-			"SRS_AUTH_MODE":           "upstream-introspect",
-			"SRS_AUTH_INTROSPECT_URL": "http://introspect.invalid/introspect",
-		})
-		if cfg.Auth.Mode != AuthUpstreamIntrospect {
-			t.Fatalf("Auth.Mode = %q, want %q", cfg.Auth.Mode, AuthUpstreamIntrospect)
-		}
-		if cfg.Auth.IntrospectURL != "http://introspect.invalid/introspect" {
-			t.Fatalf("Auth.IntrospectURL = %q, want %q", cfg.Auth.IntrospectURL, "http://introspect.invalid/introspect")
-		}
-	})
-	t.Run("oidc", func(t *testing.T) {
-		cfg := mustLoad(t, map[string]string{
-			"SRS_AUTH_MODE":        "oidc",
-			"SRS_AUTH_OIDC_ISSUER": "https://oidc.invalid",
-		})
-		if cfg.Auth.Mode != AuthOIDC {
-			t.Fatalf("Auth.Mode = %q, want %q", cfg.Auth.Mode, AuthOIDC)
-		}
-		if cfg.Auth.OIDCIssuer != "https://oidc.invalid" {
-			t.Fatalf("Auth.OIDCIssuer = %q, want %q", cfg.Auth.OIDCIssuer, "https://oidc.invalid")
-		}
-	})
 }
 
 // TestLoadAuthModePassthroughAndNoneNeedNoCompanionField proves validate's
@@ -363,13 +372,13 @@ func TestLoadStaticTokenSingularWithCustomOwnerID(t *testing.T) {
 }
 
 // TestLoadStaticTokensListParsesEntries covers the comma-separated form's
-// two shapes together: an explicit token:owner pair, and a bare token
-// falling back to the "static" default the same way the singular variable
-// does.
+// two shapes together: an explicit owner=<owner_id>:<token> pair, and a
+// bare token falling back to the "static" default the same way the
+// singular variable does.
 func TestLoadStaticTokensListParsesEntries(t *testing.T) {
 	cfg := mustLoad(t, map[string]string{
 		"SRS_AUTH_MODE":          "static",
-		"SRS_AUTH_STATIC_TOKENS": "tok-1:owner-a, tok-2",
+		"SRS_AUTH_STATIC_TOKENS": "owner=owner-a:tok-1, tok-2",
 	})
 	want := map[string]string{"tok-1": "owner-a", "tok-2": "static"}
 	if len(cfg.Auth.StaticTokens) != len(want) {
@@ -382,21 +391,72 @@ func TestLoadStaticTokensListParsesEntries(t *testing.T) {
 	}
 }
 
-// TestLoadStaticTokensListRejectsMalformedEntry pins the parser's own
-// rejection, distinct from validate's separate "must be non-empty" check
-// above: this fires while STILL BUILDING the map, for one bad entry within
-// an otherwise well-formed list, before validate ever runs.
-func TestLoadStaticTokensListRejectsMalformedEntry(t *testing.T) {
-	_, err := Load(env(map[string]string{
+// TestLoadStaticTokensListBareEntryKeepsEmbeddedColonWhole is the direct
+// reproduction of the truncation this format used to allow: a bare token
+// that happens to contain a colon must land in the map exactly as
+// configured, not split into a shorter token plus a fabricated owner.
+func TestLoadStaticTokensListBareEntryKeepsEmbeddedColonWhole(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
 		"SRS_AUTH_MODE":          "static",
-		"SRS_AUTH_STATIC_TOKENS": "tok-1:owner-a,tok-2:",
-	}))
-	if err == nil {
-		t.Fatal("Load() = nil error, want rejection of a token:owner_id entry with an empty owner")
+		"SRS_AUTH_STATIC_TOKENS": "sk-live:9f3a2b1c",
+	})
+	want := map[string]string{"sk-live:9f3a2b1c": "static"}
+	if len(cfg.Auth.StaticTokens) != len(want) || cfg.Auth.StaticTokens["sk-live:9f3a2b1c"] != "static" {
+		t.Fatalf("Auth.StaticTokens = %#v, want %#v", cfg.Auth.StaticTokens, want)
 	}
-	const want = "SRS_AUTH_STATIC_TOKENS: entries must be token or token:owner_id"
-	if !strings.Contains(err.Error(), want) {
-		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	if _, shorter := cfg.Auth.StaticTokens["sk-live"]; shorter {
+		t.Fatal("Auth.StaticTokens contains the truncated prefix \"sk-live\" as its own key")
+	}
+}
+
+// TestLoadStaticTokensListEscapedCommaSurvivesSplit proves a token needing
+// a literal comma crosses the list's own comma split whole, rather than
+// being cut into two shorter, independently valid credentials.
+func TestLoadStaticTokensListEscapedCommaSurvivesSplit(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_AUTH_MODE":          "static",
+		"SRS_AUTH_STATIC_TOKENS": `sk-part1\,sk-part2`,
+	})
+	want := map[string]string{"sk-part1,sk-part2": "static"}
+	if len(cfg.Auth.StaticTokens) != len(want) || cfg.Auth.StaticTokens["sk-part1,sk-part2"] != "static" {
+		t.Fatalf("Auth.StaticTokens = %#v, want %#v", cfg.Auth.StaticTokens, want)
+	}
+	for _, fragment := range []string{"sk-part1", "sk-part2"} {
+		if _, ok := cfg.Auth.StaticTokens[fragment]; ok {
+			t.Fatalf("Auth.StaticTokens contains fragment %q as its own key", fragment)
+		}
+	}
+}
+
+// TestLoadStaticTokensListOwnerOverrideRejectsMalformedEntry pins the
+// parser's own rejection, distinct from validate's separate "must be
+// non-empty" check above: this fires while STILL BUILDING the map, for one
+// bad entry within an otherwise well-formed list, before validate ever
+// runs. Each case is a shape that starts with the "owner=" marker but does
+// not carry both a non-empty owner and a non-empty token after it.
+func TestLoadStaticTokensListOwnerOverrideRejectsMalformedEntry(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry string
+	}{
+		{"missing_colon", "owner=tenantA"},
+		{"empty_owner", "owner=:tok-1"},
+		{"empty_token", "owner=tenantA:"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Load(env(map[string]string{
+				"SRS_AUTH_MODE":          "static",
+				"SRS_AUTH_STATIC_TOKENS": c.entry,
+			}))
+			if err == nil {
+				t.Fatalf("Load() = nil error, want rejection of owner= entry %q", c.entry)
+			}
+			const want = "SRS_AUTH_STATIC_TOKENS: an owner= entry must be owner=<owner_id>:<token>"
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+			}
+		})
 	}
 }
 
