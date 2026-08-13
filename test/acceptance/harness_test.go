@@ -228,12 +228,43 @@ func reserveTwoPorts(t testing.TB) (apiAddr, adminAddr string) {
 	return apiAddr, adminAddr
 }
 
+// processExit is the outcome of the one cmd.Wait call this file ever makes
+// for a given process, published so any number of independent readers -
+// awaitReady and registerStop's own cleanup both need to learn it - can
+// observe it without racing each other to consume a single-use signal. done
+// is closed exactly once; a closed channel can be received from any number
+// of times without blocking, unlike a single-buffered channel drained by
+// whichever reader reaches it first - which is what let registerStop's own
+// cleanup block forever the moment awaitReady had already consumed the one
+// value on the "process exits before ever reporting ready" path (a port
+// already taken, a fatal config error, anything that kills the process
+// before /readyz answers): registerStop would burn the whole killGrace
+// waiting for a value nothing would ever send again, call Kill on an
+// already-dead process, and then block on a second receive that could never
+// fire either. err is only safe to read once a receive on done has
+// completed: that receive happens-after the close, which happens-after the
+// goroutine below assigns err, so no separate lock is needed for it.
+type processExit struct {
+	done chan struct{}
+	err  error
+}
+
+// watchProcess runs the single cmd.Wait call for cmd and publishes the
+// result through the returned *processExit.
+func watchProcess(cmd *exec.Cmd) *processExit {
+	pe := &processExit{done: make(chan struct{})}
+	go func() {
+		pe.err = cmd.Wait()
+		close(pe.done)
+	}()
+	return pe
+}
+
 // bootProcess execs binary with env, capturing its combined stdout and
-// stderr into a buffer any later failure message can embed, and returns a
-// channel that carries the exact result of the one and only cmd.Wait call
-// this file ever makes for this process - both awaitReady and registerStop
-// read from it, never from a second Wait, which would panic.
-func bootProcess(t testing.TB, binary string, env []string) (*exec.Cmd, *syncBuffer, chan error) {
+// stderr into a buffer any later failure message can embed, and returns the
+// one *processExit both awaitReady and registerStop read from - see that
+// type's own doc comment for why a plain channel cannot safely serve both.
+func bootProcess(t testing.TB, binary string, env []string) (*exec.Cmd, *syncBuffer, *processExit) {
 	t.Helper()
 	cmd := exec.Command(binary)
 	cmd.Env = env
@@ -246,9 +277,7 @@ func bootProcess(t testing.TB, binary string, env []string) (*exec.Cmd, *syncBuf
 		return nil, nil, nil
 	}
 
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	return cmd, out, exited
+	return cmd, out, watchProcess(cmd)
 }
 
 // registerStop arranges for cmd to be stopped when t ends: SIGTERM first,
@@ -256,8 +285,11 @@ func bootProcess(t testing.TB, binary string, env []string) (*exec.Cmd, *syncBuf
 // killGrace for it to exit on its own before escalating to SIGKILL. A test
 // left running forever by a child it forgot to stop is exactly the kind of
 // failure this harness exists to make impossible; every path through this
-// cleanup ends only once exited has actually reported the process gone.
-func registerStop(t testing.TB, cmd *exec.Cmd, exited chan error) {
+// cleanup ends only once pe.done confirms the process is actually gone -
+// including the escalation path, where returning right after Kill without
+// that confirmation would let this test's own process-table entry outlive
+// the test that spawned it.
+func registerStop(t testing.TB, cmd *exec.Cmd, pe *processExit) {
 	t.Helper()
 	t.Cleanup(func() {
 		proc := cmd.Process
@@ -266,29 +298,29 @@ func registerStop(t testing.TB, cmd *exec.Cmd, exited chan error) {
 		}
 		if err := proc.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			// A signal that failed for a reason other than the process
-			// already being gone still leaves exited as the authority on
+			// already being gone still leaves pe.done as the authority on
 			// whether it is running; the select below settles that either
 			// way.
 			_ = err
 		}
 		select {
-		case <-exited:
+		case <-pe.done:
 			return
 		case <-time.After(killGrace):
 		}
 		_ = proc.Kill()
-		<-exited
+		<-pe.done
 	})
 }
 
-// awaitReady polls adminAddr's own /readyz until it answers 200, exited
+// awaitReady polls adminAddr's own /readyz until it answers exactly 200, pe
 // reports the process has already ended, or readyTimeout elapses -
 // whichever happens first - and fails t loudly with the process's own
 // captured output in every losing case, rather than a bare timeout with
 // nothing to point at. A process that exits before ever becoming ready is
 // reported the moment that is known, not after waiting out the rest of the
 // deadline regardless.
-func awaitReady(t testing.TB, adminAddr string, exited chan error, out *syncBuffer) {
+func awaitReady(t testing.TB, adminAddr string, pe *processExit, out *syncBuffer) {
 	t.Helper()
 	client := &http.Client{Timeout: 2 * time.Second}
 	url := "http://" + adminAddr + "/readyz"
@@ -301,8 +333,8 @@ func awaitReady(t testing.TB, adminAddr string, exited chan error, out *syncBuff
 			return
 		}
 		select {
-		case err := <-exited:
-			t.Fatalf("acceptance server exited before reporting ready at %s (exit result: %v); combined output:\n%s", url, err, out.String())
+		case <-pe.done:
+			t.Fatalf("acceptance server exited before reporting ready at %s (exit result: %v); combined output:\n%s", url, pe.err, out.String())
 			return
 		case <-deadline:
 			t.Fatalf("acceptance server did not report ready at %s within %s; combined output:\n%s", url, readyTimeout, out.String())
@@ -922,11 +954,11 @@ func TestAwaitReadySucceedsAfterGenuinelyPolling(t *testing.T) {
 	t.Cleanup(func() { readyPollInterval = origInterval })
 
 	adminAddr := strings.TrimPrefix(srv.URL, "http://")
-	exited := make(chan error, 1)
+	pe := &processExit{done: make(chan struct{})}
 	out := &syncBuffer{}
 
 	stub := &recordingTB{TB: t}
-	awaitReady(stub, adminAddr, exited, out)
+	awaitReady(stub, adminAddr, pe, out)
 
 	if len(stub.fatalMessages) != 0 {
 		t.Fatalf("awaitReady reported failure against a server that did become ready: %v", stub.fatalMessages)
@@ -940,8 +972,9 @@ func TestAwaitReadySucceedsAfterGenuinelyPolling(t *testing.T) {
 }
 
 func TestAwaitReadyFailsLoudlyWhenProcessExitsFirst(t *testing.T) {
-	exited := make(chan error, 1)
-	exited <- errors.New("exit status 1")
+	pe := &processExit{done: make(chan struct{})}
+	pe.err = errors.New("exit status 1")
+	close(pe.done)
 	out := &syncBuffer{}
 	out.Write([]byte("fatal: configuration:\nSRS_UPSTREAM_BASE_URL: is required\n"))
 
@@ -950,7 +983,7 @@ func TestAwaitReadyFailsLoudlyWhenProcessExitsFirst(t *testing.T) {
 	// 127.0.0.1:1 is a real, always-closed low port: connecting to it fails
 	// immediately rather than hanging, without depending on anything
 	// actually listening there.
-	awaitReady(stub, "127.0.0.1:1", exited, out)
+	awaitReady(stub, "127.0.0.1:1", pe, out)
 	elapsed := time.Since(start)
 
 	if len(stub.fatalMessages) != 1 {
@@ -983,13 +1016,13 @@ func TestAwaitReadyTimesOutLoudlyWhenNeverReady(t *testing.T) {
 	t.Cleanup(func() { readyTimeout, readyPollInterval = origTimeout, origInterval })
 
 	adminAddr := strings.TrimPrefix(srv.URL, "http://")
-	exited := make(chan error, 1)
+	pe := &processExit{done: make(chan struct{})}
 	out := &syncBuffer{}
 	out.Write([]byte("server-still-running-marker"))
 
 	stub := &recordingTB{TB: t}
 	start := time.Now()
-	awaitReady(stub, adminAddr, exited, out)
+	awaitReady(stub, adminAddr, pe, out)
 	elapsed := time.Since(start)
 
 	if len(stub.fatalMessages) != 1 {
@@ -1001,14 +1034,46 @@ func TestAwaitReadyTimesOutLoudlyWhenNeverReady(t *testing.T) {
 	if elapsed < readyTimeout {
 		t.Fatalf("awaitReady returned after %s, before its own %s deadline elapsed", elapsed, readyTimeout)
 	}
-	if elapsed > readyTimeout+2*time.Second {
-		t.Fatalf("awaitReady took %s to time out against a %s deadline, want it bounded close to the deadline", elapsed, readyTimeout)
+	// The slack above readyTimeout is generous for the same reason
+	// TestRegisterStopEscalatesToSIGKILLWhenChildIgnoresTERM's own ceiling
+	// is: observed scheduler jitter under -race -count=5 concurrent-package
+	// pressure has reached several seconds, and the point here is to catch
+	// awaitReady never returning, not to pin its exact latency.
+	if elapsed > readyTimeout+15*time.Second {
+		t.Fatalf("awaitReady took %s to time out against a %s deadline, want it bounded well above the deadline, not unbounded", elapsed, readyTimeout)
 	}
 	mu.Lock()
 	n := calls
 	mu.Unlock()
 	if n < 2 {
 		t.Fatalf("readyz was polled %d time(s) before the deadline, want more than one: this must be a real poll, not a single check", n)
+	}
+}
+
+// TestAwaitReadyRequiresExactSuccessStatus pins readyOnce's own check to
+// exactly 200, not merely "not the 503 a real /readyz answers while
+// unready": a laxer check would treat a redirect, a 4xx from a misrouted
+// proxy in front of the real listener, or any other non-503 code as if the
+// server had actually reported itself ready.
+func TestAwaitReadyRequiresExactSuccessStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(srv.Close)
+
+	origTimeout, origInterval := readyTimeout, readyPollInterval
+	readyTimeout, readyPollInterval = 200*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { readyTimeout, readyPollInterval = origTimeout, origInterval })
+
+	adminAddr := strings.TrimPrefix(srv.URL, "http://")
+	pe := &processExit{done: make(chan struct{})}
+	out := &syncBuffer{}
+
+	stub := &recordingTB{TB: t}
+	awaitReady(stub, adminAddr, pe, out)
+
+	if len(stub.fatalMessages) != 1 {
+		t.Fatalf("awaitReady against a 201 (neither the real 200 nor the real 503) Fatalf calls = %d, want exactly 1: a status check looser than exact-200 would accept this as ready", len(stub.fatalMessages))
 	}
 }
 
@@ -1031,10 +1096,16 @@ func TestRegisterStopSendsSIGTERMAndReturnsPromptlyOnGracefulExit(t *testing.T) 
 		"#!/bin/sh\n%s\ntrap 'touch %q; exit 0' TERM\ntouch %q\nwhile :; do sleep 1; done\n",
 		closeInheritedPipes, marker, ready))
 
-	origGrace := killGrace
-	killGrace = 5 * time.Second
-	t.Cleanup(func() { killGrace = origGrace })
-
+	// killGrace is deliberately left at its real, unshortened default here
+	// rather than shrunk the way the escalation test below shrinks it: a
+	// shell's own trap-checking latency under real scheduler load is
+	// nowhere near instant (observed up to several seconds under -race
+	// -count=5 concurrent-package pressure), and a tight artificial ceiling
+	// turned that ordinary jitter into a false failure. The full default
+	// still catches the mutant this test exists for - registerStop always
+	// waiting out killGrace regardless of pe.done - since that mutant makes
+	// elapsed approximate killGrace exactly rather than track however long
+	// the trap actually took to run.
 	start := time.Now()
 	t.Run("boot-and-stop", func(t *testing.T) {
 		cmd, _, exited := bootProcess(t, script, os.Environ())
@@ -1081,19 +1152,35 @@ func TestRegisterStopEscalatesToSIGKILLWhenChildIgnoresTERM(t *testing.T) {
 	killGrace = 300 * time.Millisecond
 	t.Cleanup(func() { killGrace = origGrace })
 
+	var cmd *exec.Cmd
 	start := time.Now()
 	t.Run("boot-and-stop", func(t *testing.T) {
-		cmd, _, exited := bootProcess(t, script, os.Environ())
+		var pe *processExit
+		cmd, _, pe = bootProcess(t, script, os.Environ())
 		waitForFile(t, marker)
-		registerStop(t, cmd, exited)
+		registerStop(t, cmd, pe)
 	})
 	elapsed := time.Since(start)
 
 	if elapsed < killGrace {
 		t.Fatalf("cleanup took only %s against a child that ignores SIGTERM, want at least the %s kill grace period before escalating", elapsed, killGrace)
 	}
-	if elapsed > killGrace+5*time.Second {
-		t.Fatalf("cleanup took %s to escalate to SIGKILL after a %s grace period, want it bounded close to the deadline", elapsed, killGrace)
+	// The slack above killGrace is generous - observed scheduler jitter
+	// under -race -count=5 concurrent-package pressure has reached several
+	// seconds on its own - since the point of this ceiling is to catch
+	// cleanup never returning at all, not to pin down exactly how fast a
+	// forced SIGKILL is reaped.
+	if elapsed > killGrace+15*time.Second {
+		t.Fatalf("cleanup took %s to escalate to SIGKILL after a %s grace period, want it bounded well above the deadline, not unbounded", elapsed, killGrace)
+	}
+	// registerStop's own cleanup must not return until the SIGKILL it sent
+	// has actually been reaped - the escalation path's own counterpart of
+	// the graceful test's marker-file check above. A killed process dies
+	// about as fast as a well-behaved one exiting on its own, so nothing
+	// about elapsed wall time alone would ever notice cleanup returning one
+	// statement too early, before cmd.Wait had actually completed.
+	if cmd.ProcessState == nil {
+		t.Fatal("the child process was not confirmed reaped before registerStop's own cleanup returned: cleanup must wait for the SIGKILL to actually take effect, not merely send it")
 	}
 }
 
@@ -1124,6 +1211,13 @@ func TestRunSuiteFailsLoudlyWhenTheCommandCannotStart(t *testing.T) {
 
 	if len(stub.fatalMessages) != 1 {
 		t.Fatalf("Fatalf calls = %d, want exactly 1; messages: %v", len(stub.fatalMessages), stub.fatalMessages)
+	}
+	msg := stub.fatalMessages[0]
+	if !strings.Contains(msg, "probe") {
+		t.Fatalf("failure message %q does not name the suite (%q)", msg, "probe")
+	}
+	if !strings.Contains(msg, missing) {
+		t.Fatalf("failure message %q does not name the command that could not start (%q)", msg, missing)
 	}
 }
 
@@ -1180,6 +1274,13 @@ func TestRunSuiteRequiresAtLeastOneArgv(t *testing.T) {
 
 	if len(stub.fatalMessages) != 1 {
 		t.Fatalf("Fatalf calls = %d, want exactly 1; messages: %v", len(stub.fatalMessages), stub.fatalMessages)
+	}
+	msg := stub.fatalMessages[0]
+	if !strings.Contains(msg, "probe") {
+		t.Fatalf("failure message %q does not name the suite (%q)", msg, "probe")
+	}
+	if !strings.Contains(msg, "no command given") {
+		t.Fatalf("failure message %q does not say no command was given", msg)
 	}
 }
 
@@ -1295,6 +1396,19 @@ func TestStartHarnessCleansUpChildProcessOnTestEnd(t *testing.T) {
 // server's own net.Listen for its public API address is guaranteed to hit
 // EADDRINUSE rather than racing anything else on the machine for it - the
 // one deterministic way to produce this exact failure on demand.
+//
+// registerStop is exercised here in exactly the order startHarness itself
+// calls it - registered before awaitReady runs, not tested through
+// awaitReady alone - because that composition, and only that composition,
+// used to deadlock: awaitReady's own early-exit branch and registerStop's
+// own cleanup read from the same single-buffered channel, so whichever one
+// reached it first left the other blocked forever. Driving awaitReady in
+// isolation (this test's own earlier shape) proved the failure message was
+// right while never noticing that booting the real harness this way could
+// hang for the entire test timeout instead. killGrace is deliberately left
+// at its real, unshortened default: the point is to prove the harness never
+// enters that grace period at all when the process is already dead, not
+// merely that it gives up quickly under a shortened one.
 func TestStartHarnessSurfacesAPortConflictLoudly(t *testing.T) {
 	binary := resolveBinary(t)
 
@@ -1319,15 +1433,40 @@ func TestStartHarnessSurfacesAPortConflictLoudly(t *testing.T) {
 	readyTimeout, readyPollInterval = 5*time.Second, 20*time.Millisecond
 	t.Cleanup(func() { readyTimeout, readyPollInterval = origTimeout, origInterval })
 
-	_, out, exited := bootProcess(t, binary, env)
+	var fatalMessages []string
+	var out *syncBuffer
+	start := time.Now()
+	t.Run("boot-register-await", func(t *testing.T) {
+		var cmd *exec.Cmd
+		var pe *processExit
+		cmd, out, pe = bootProcess(t, binary, env)
+		registerStop(t, cmd, pe)
 
-	stub := &recordingTB{TB: t}
-	awaitReady(stub, adminAddr, exited, out)
+		stub := &recordingTB{TB: t}
+		awaitReady(stub, adminAddr, pe, out)
+		fatalMessages = stub.fatalMessages
+	})
+	elapsed := time.Since(start)
 
-	if len(stub.fatalMessages) != 1 {
-		t.Fatalf("Fatalf calls = %d, want exactly 1; messages: %v", len(stub.fatalMessages), stub.fatalMessages)
+	if len(fatalMessages) != 1 {
+		t.Fatalf("Fatalf calls = %d, want exactly 1; messages: %v", len(fatalMessages), fatalMessages)
 	}
-	if !strings.Contains(stub.fatalMessages[0], "already in use") {
-		t.Fatalf("failure message %q does not surface the real port-conflict error from the process's own output; got combined output:\n%s", stub.fatalMessages[0], out.String())
+	if !strings.Contains(fatalMessages[0], "already in use") {
+		t.Fatalf("failure message %q does not surface the real port-conflict error from the process's own output; got combined output:\n%s", fatalMessages[0], out.String())
+	}
+
+	// Before the processExit fix, this exact composition hung right here
+	// until the outer `go test -timeout` killed the whole binary: cleanup
+	// burned the real killGrace waiting for a value that could never arrive
+	// again, then blocked forever on a second receive after killing an
+	// already-dead process. This bound sits well below the real killGrace
+	// to prove that grace period is never even entered, not just that
+	// cleanup eventually gives up; the slack above what a healthy machine
+	// needs (well under a second) matches the other timing bounds in this
+	// file, set generously for the same observed scheduler jitter under
+	// -race -count=5 concurrent-package pressure.
+	const bound = 15 * time.Second
+	if elapsed > bound {
+		t.Fatalf("boot+register+await+cleanup for a port conflict took %s, want it bounded well under %s (real killGrace=%s): registerStop's cleanup must not wait out killGrace, let alone hang, against an already-dead process", elapsed, bound, killGrace)
 	}
 }
