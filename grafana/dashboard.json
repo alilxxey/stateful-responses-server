@@ -1863,8 +1863,8 @@
     {
       "id": 28,
       "type": "timeseries",
-      "title": "Redis hit ratio",
-      "description": "Redis is optional: a miss costs a Postgres read, not an error.",
+      "title": "Job staleness (time since last success)",
+      "description": "Age of each maintenance kind's last error-free run. A kind that has never succeeded (fresh install, or no Postgres configured) reads a very large value here by design; see the jobsStale alert for the guarded version of this same signal.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1877,7 +1877,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "s",
           "custom": {
             "drawStyle": "line",
             "lineWidth": 1,
@@ -1902,8 +1902,7 @@
               }
             ]
           },
-          "min": 0,
-          "max": 1
+          "min": 0
         },
         "overrides": []
       },
@@ -1929,8 +1928,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "avg(stateful_responses_redis_hit_ratio{namespace=~\"$namespace\",job=~\"$job\"})",
-          "legendFormat": "hit ratio",
+          "expr": "time() - stateful_responses_jobs_last_success_unix_seconds{namespace=~\"$namespace\",job=~\"$job\"}",
+          "legendFormat": "{{kind}}",
           "range": true,
           "refId": "A"
         }
@@ -1939,8 +1938,8 @@
     {
       "id": 29,
       "type": "timeseries",
-      "title": "Job queue depth and workers",
-      "description": "",
+      "title": "Job last-run rows and workers",
+      "description": "jobs_queue_depth is the row count each maintenance kind's LAST run acted on (reaped, created, deleted), not a live backlog - a periodic sweep has no queue to measure depth of.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2003,8 +2002,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(stateful_responses_jobs_queue_depth{namespace=~\"$namespace\",job=~\"$job\"})",
-          "legendFormat": "queue depth",
+          "expr": "stateful_responses_jobs_queue_depth{namespace=~\"$namespace\",job=~\"$job\"}",
+          "legendFormat": "{{kind}}",
           "range": true,
           "refId": "A"
         },

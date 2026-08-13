@@ -1,7 +1,26 @@
 {{- if .Values.migration.enabled }}
 {{- $managed := include "stateful-responses-server.createSecret" . -}}
+{{- $usesSubchart := or .Values.postgresql.enabled .Values.valkey.enabled -}}
+{{- /*
+A pre-install hook runs strictly before every other resource in the release,
+including a bundled dependency's own Secret and StatefulSet: referencing the
+postgresql/valkey subchart's generated Secret from a pre-install hook on this
+release's FIRST install is not merely racy but a hard deadlock, since nothing
+will ever create that Secret until the hook blocking that from happening
+finishes. This chart avoids the deadlock the one place it can occur -
+Release.IsInstall with a bundled subchart enabled - by not marking this Job a
+hook there at all, at the cost of the ordering guarantee hook Jobs otherwise
+give: migrations may then race the app Deployment's own rollout, only on
+that one first install of what is, at that point, a brand-new and still
+empty database. Every other combination - upgrades, and the external-
+Postgres path regardless of install or upgrade - keeps the hook, and with it
+the full guarantee that migrations complete before the app ever sees
+traffic.
+*/}}
+{{- $skipHook := and $usesSubchart .Release.IsInstall -}}
 {{- $migrateSecret := printf "%s-migrate" (include "stateful-responses-server.fullname" .) -}}
-{{- if $managed }}
+{{- $migrateSecretRendered := and (ne $managed "") (not $skipHook) -}}
+{{- if $migrateSecretRendered }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -33,6 +52,7 @@ metadata:
     {{- with .Values.migration.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- if not $skipHook }}
   annotations:
     helm.sh/hook: pre-install,pre-upgrade
     helm.sh/hook-weight: "-5"
@@ -43,6 +63,15 @@ metadata:
     {{- with .Values.migration.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- else if or .Values.commonAnnotations .Values.migration.annotations }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.migration.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
 spec:
   backoffLimit: {{ .Values.migration.backoffLimit }}
   activeDeadlineSeconds: {{ .Values.migration.activeDeadlineSeconds }}
@@ -76,7 +105,7 @@ spec:
           args:
             {{- toYaml .Values.migration.args | nindent 12 }}
           env:
-            {{- include "stateful-responses-server.env" (dict "ctx" . "secretName" (ternary $migrateSecret "" (ne $managed ""))) | nindent 12 }}
+            {{- include "stateful-responses-server.env" (dict "ctx" . "secretName" (ternary $migrateSecret "" $migrateSecretRendered)) | nindent 12 }}
           {{- with .Values.extraEnvFrom }}
           envFrom:
             {{- toYaml . | nindent 12 }}

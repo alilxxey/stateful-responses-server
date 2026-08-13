@@ -56,19 +56,71 @@ spec:
               History reconstruction is non-deterministic, so upstream prefix cache hits are being lost
               and replayed turns may differ byte for byte from what was sent originally.
         {{- end }}
-        {{- if $rules.jobsQueueDepth.enabled }}
-        - alert: StatefulResponsesJobsQueueDepthHigh
+        {{- /*
+        stateful_responses_jobs_queue_depth no longer measures a queue: each
+        of the three maintenance kinds is a periodic sweep, not a claimable
+        work queue, so the metric is the row count its LAST run acted on -
+        legitimately large right after a long outage (the reaper catching up
+        on a backlog of stale responses is success, not a problem) and
+        legitimately zero on every healthy, idle tick. No threshold on that
+        number is true in general, so there is no "retargeted" version of
+        the old StatefulResponsesJobsQueueDepthHigh alert; jobsStale below,
+        against jobs_last_success_unix_seconds, is what replaced it as the
+        real "is background maintenance still running" signal.
+
+        Rendered only when this chart itself wires a Postgres (in-cluster or
+        external): all three kinds are no-ops without one (see internal/jobs'
+        own doc comment - "no store configured" is not an error and never
+        advances the metric this alert reads), so a deployment that points
+        at a database this chart doesn't know about, or runs store:false
+        only, would otherwise page forever on a metric that was never
+        going to move. jobs_last_success_unix_seconds is pre-created at 0
+        for a kind that has never completed a run; each `for` window below
+        is sized past that kind's own tick interval so a pod's first
+        successful tick lands before the alert could ever fire.
+        */}}
+        {{- if and $rules.jobsStale.enabled (include "stateful-responses-server.postgresConfigured" .) }}
+        - alert: StatefulResponsesReaperStale
           expr: >-
-            max(stateful_responses_jobs_queue_depth{ {{- $sel }} }) > {{ $rules.jobsQueueDepth.threshold }}
-          for: {{ $rules.jobsQueueDepth.for }}
+            max(time() - stateful_responses_jobs_last_success_unix_seconds{ {{- $sel }}, kind="reaper" }) > {{ $rules.jobsStale.reaper.thresholdSeconds }}
+          for: {{ $rules.jobsStale.reaper.for }}
           labels:
-            severity: {{ $rules.jobsQueueDepth.severity }}
+            severity: {{ $rules.jobsStale.severity }}
             service: {{ include "stateful-responses-server.name" . }}
           annotations:
-            summary: Background job queue depth above {{ $rules.jobsQueueDepth.threshold }}
+            summary: The reaper has not completed a run in over {{ $rules.jobsStale.reaper.thresholdSeconds }}s
             description: >-
-              {{ `{{ $value | printf "%.0f" }}` }} queued jobs. Background responses are not being picked up
-              fast enough; check worker count and database contention.
+              No error-free reaper tick in {{ `{{ $value | humanizeDuration }}` }}, well past its own
+              {{ .Values.jobs.pollIntervalSeconds }}s poll interval. Responses left in_progress by a pod
+              that died mid-turn are no longer being retired; GET on any of them, and every later turn
+              chaining off one, will keep answering as if that turn were still running.
+        - alert: StatefulResponsesPartitionMaintenanceStale
+          expr: >-
+            max(time() - stateful_responses_jobs_last_success_unix_seconds{ {{- $sel }}, kind="partitions" }) > {{ $rules.jobsStale.partitions.thresholdSeconds }}
+          for: {{ $rules.jobsStale.partitions.for }}
+          labels:
+            severity: {{ $rules.jobsStale.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Partition maintenance has not completed a run in over {{ $rules.jobsStale.partitions.thresholdSeconds }}s
+            description: >-
+              No error-free partition-maintenance tick in {{ `{{ $value | humanizeDuration }}` }}. The
+              partition window this deployment pre-creates ahead of the clock is eroding; once it runs
+              out, rows start landing in the default partition and the month that happened in can never
+              get its own partition again.
+        - alert: StatefulResponsesRetentionStale
+          expr: >-
+            max(time() - stateful_responses_jobs_last_success_unix_seconds{ {{- $sel }}, kind="retention" }) > {{ $rules.jobsStale.retention.thresholdSeconds }}
+          for: {{ $rules.jobsStale.retention.for }}
+          labels:
+            severity: {{ $rules.jobsStale.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Retention has not completed a run in over {{ $rules.jobsStale.retention.thresholdSeconds }}s
+            description: >-
+              No error-free retention tick in {{ `{{ $value | humanizeDuration }}` }}. Conversations and
+              partitions past store.retentionDays are no longer being reclaimed; storage grows unbounded
+              until this resumes.
         {{- end }}
         {{- if $rules.nonTerminatedStreams.enabled }}
         - alert: StatefulResponsesNonTerminatedStreams

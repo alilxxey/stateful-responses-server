@@ -84,12 +84,6 @@ func (e *Emitter) Start() error {
 	return e.flush()
 }
 
-// LastSequence returns the highest sequence number written so far.
-func (e *Emitter) LastSequence() int64 { return e.lastSeq }
-
-// Terminated reports whether a terminating event has been written.
-func (e *Emitter) Terminated() bool { return e.terminated }
-
 // Emit writes one event. The sequence number comes from the caller because it
 // is a durable cursor for stream resumption, not a per-pod counter.
 func (e *Emitter) Emit(eventType string, seq int64, payload any) error {
@@ -139,18 +133,6 @@ func (e *Emitter) EmitRaw(eventType string, seq int64, payload []byte) error {
 		obs.StreamTerminationsTotal.WithLabelValues(terminationReason(eventType)).Inc()
 	}
 	return nil
-}
-
-// Comment writes an SSE comment frame, used as a keepalive that no client
-// parses as an event.
-func (e *Emitter) Comment(text string) error {
-	if e.closed {
-		return ErrStreamClosed
-	}
-	if err := e.Start(); err != nil {
-		return err
-	}
-	return e.write([]byte(": " + text + "\n\n"))
 }
 
 // Close finishes the stream. If the handler never emitted a terminator, one is

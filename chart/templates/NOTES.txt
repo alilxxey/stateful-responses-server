@@ -6,12 +6,13 @@ Admin service: {{ include "stateful-responses-server.fullname" . }}-admin:{{ .Va
 {{- end }}
 Upstream:      {{ .Values.upstream.baseUrl }}
 Auth mode:     {{ .Values.auth.mode }}
-Redis:         {{ ternary "enabled" "disabled" .Values.redis.enabled }}
+Postgres:      {{ if .Values.postgresql.enabled }}in-cluster (postgresql subchart){{ else if include "stateful-responses-server.postgresConfigured" . }}external{{ else }}NOT CONFIGURED{{ end }}
+Redis:         {{ if .Values.valkey.enabled }}in-cluster (valkey subchart){{ else if include "stateful-responses-server.redisConfigured" . }}external{{ else }}not configured (optional){{ end }}
 
-{{- if not (or .Values.postgres.dsn .Values.postgres.existingSecret) }}
+{{- if not (include "stateful-responses-server.postgresConfigured" .) }}
 
-WARNING: no Postgres DSN is configured. Only the store:false request path will work.
-Set postgres.dsn or postgres.existingSecret.
+WARNING: no Postgres is configured. Only the store:false request path will work.
+Set postgresql.enabled=true for an in-cluster database, or postgres.external.dsn / postgres.external.existingSecret for a managed one.
 {{- end }}
 {{- if and .Values.autoscaling.enabled .Values.autoscaling.streams.enabled }}
 

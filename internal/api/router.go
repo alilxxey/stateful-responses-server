@@ -12,7 +12,6 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/auth"
-	"github.com/stateful-responses/stateful-responses-server/internal/cache"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
@@ -75,9 +74,7 @@ type Deps struct {
 	// database IS configured, Store is never nil, but Store.Get() can
 	// still return nil while the initial connection or a background
 	// reconnect is still in flight; see StoreHandle's own doc comment.
-	Store *StoreHandle
-	// Cache is nil when Redis is not configured.
-	Cache    *cache.Cache
+	Store    *StoreHandle
 	Upstream *upstream.Client
 	Streams  *StreamGate
 	// Readiness is what AdminHandler serves at /readyz and what BeginShutdown
@@ -111,6 +108,10 @@ type Deps struct {
 	// looking for the nearest snapshot before giving up on the fast path
 	// and falling back to a from-items rebuild.
 	PrefixWalkDepth int
+	// Compress selects whether a prefix blob is written zstd-compressed.
+	// DecompressBlob reads either shape regardless of this setting, so
+	// flipping it on a running deployment is safe: only new writes change.
+	Compress bool
 }
 
 type Server struct {

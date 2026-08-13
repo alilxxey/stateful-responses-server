@@ -1,3 +1,17 @@
+{{- /*
+Deployment, not StatefulSet, despite the name "stateful-responses-server":
+every durable fact this service owns lives in Postgres, and the one thing
+that looks pod-local - an open SSE stream - is pinned to whichever pod
+accepted that one TCP connection under EITHER workload kind, so a
+StatefulSet's stable per-pod network identity buys that stream nothing a
+Service-routed Deployment doesn't already give it, and its ordered,
+one-at-a-time-by-default rollout would only slow down the rolling update
+this chart's own drain machinery (drain.timeoutSeconds, the preStop sleep,
+terminationGracePeriodSeconds below) exists specifically to make fast and
+lossless. No replica needs a stable hostname, a per-pod PersistentVolume, or
+ordered startup relative to its siblings - the three things a StatefulSet is
+for - so this stays a Deployment.
+*/}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

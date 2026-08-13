@@ -196,7 +196,7 @@ func mustWritePrefixChain(t *testing.T, ctx context.Context, st store.Store, tur
 			t.Fatalf("MarshalMessages(%s): %v", ft.id, err)
 		}
 		hash := translate.PromptHash(full)
-		compressed := store.CompressBlob(nil, bodyBytes)
+		compressed := store.CompressBlob(true, nil, bodyBytes)
 
 		if err := st.PutPrefixBlob(ctx, store.PrefixBlob{
 			ResponseID: ft.id, Kind: kind, ParentID: parent,
@@ -485,7 +485,7 @@ func TestRebuildFromPrefixRefusesBlobChainThatCrossesTenantBoundary(t *testing.T
 	foreignRootID := foreign[0].id
 	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: headID, Kind: store.BlobDelta, ParentID: &foreignRootID,
-		Body: store.CompressBlob(nil, tamperedBody), RawLen: int32(len(tamperedBody)),
+		Body: store.CompressBlob(true, nil, tamperedBody), RawLen: int32(len(tamperedBody)),
 		PromptHash: translate.PromptHash(fullFake),
 	}); err != nil {
 		t.Fatalf("PutPrefixBlob(tampered parent): %v", err)
@@ -576,7 +576,7 @@ func TestRebuildFromPrefixRefusesForeignBlobInTheMiddleOfAnOwnedChain(t *testing
 	}
 	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: root.id, Kind: store.BlobSnapshot,
-		Body: store.CompressBlob(nil, rootBody), RawLen: int32(len(rootBody)),
+		Body: store.CompressBlob(true, nil, rootBody), RawLen: int32(len(rootBody)),
 		PromptHash: translate.PromptHash(rootMessages),
 	}); err != nil {
 		t.Fatalf("PutPrefixBlob(root): %v", err)
@@ -590,7 +590,7 @@ func TestRebuildFromPrefixRefusesForeignBlobInTheMiddleOfAnOwnedChain(t *testing
 	}
 	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: foreignMiddle.id, Kind: store.BlobDelta, ParentID: &rootID,
-		Body: store.CompressBlob(nil, foreignBody), RawLen: int32(len(foreignBody)),
+		Body: store.CompressBlob(true, nil, foreignBody), RawLen: int32(len(foreignBody)),
 		PromptHash: translate.PromptHash(throughForeign),
 	}); err != nil {
 		t.Fatalf("PutPrefixBlob(foreignMiddle): %v", err)
@@ -605,7 +605,7 @@ func TestRebuildFromPrefixRefusesForeignBlobInTheMiddleOfAnOwnedChain(t *testing
 	foreignMiddleID := foreignMiddle.id
 	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: head.id, Kind: store.BlobDelta, ParentID: &foreignMiddleID,
-		Body: store.CompressBlob(nil, headBody), RawLen: int32(len(headBody)),
+		Body: store.CompressBlob(true, nil, headBody), RawLen: int32(len(headBody)),
 		PromptHash: translate.PromptHash(throughHead),
 	}); err != nil {
 		t.Fatalf("PutPrefixBlob(head): %v", err)
@@ -732,7 +732,7 @@ func TestResolveHistoryFallsBackWhenPrefixChainIncomplete(t *testing.T) {
 	}
 	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: headID, Kind: store.BlobDelta, ParentID: &turns[1].id,
-		Body:       store.CompressBlob(nil, orphanBody),
+		Body:       store.CompressBlob(true, nil, orphanBody),
 		RawLen:     int32(len(orphanBody)),
 		PromptHash: []byte("irrelevant, never reached"),
 	}); err != nil {

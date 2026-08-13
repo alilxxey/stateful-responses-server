@@ -290,28 +290,28 @@ func TestHistogramUnobservedScalarReadsZero(t *testing.T) {
 // accumulation of every Set ever made on the series: the second, different
 // value must fully replace the first.
 func TestGaugeValueReflectsLatestSet(t *testing.T) {
-	const cache = "obstest_gauge_probe"
-	labels := map[string]string{"cache": cache}
+	const kind = "obstest_gauge_probe"
+	labels := map[string]string{"kind": kind}
 
-	obs.RedisHitRatio.WithLabelValues(cache).Set(0.25)
-	if got := obstest.GaugeValue(t, "redis_hit_ratio", labels); got != 0.25 {
+	obs.JobsRunning.WithLabelValues(kind).Set(0.25)
+	if got := obstest.GaugeValue(t, "jobs_running", labels); got != 0.25 {
 		t.Fatalf("GaugeValue after Set(0.25) = %v, want 0.25", got)
 	}
 
-	obs.RedisHitRatio.WithLabelValues(cache).Set(0.75)
-	if got := obstest.GaugeValue(t, "redis_hit_ratio", labels); got != 0.75 {
+	obs.JobsRunning.WithLabelValues(kind).Set(0.75)
+	if got := obstest.GaugeValue(t, "jobs_running", labels); got != 0.75 {
 		t.Fatalf("GaugeValue after Set(0.75) = %v, want 0.75 (a second Set must replace, not add to, the first)", got)
 	}
 }
 
 // TestGaugeValueAbsentLabelReadsZero is the gauge counterpart of
-// TestCounterValueAbsentLabelComboReadsZero: redis_hit_ratio is populated
-// by other tests in this file, but a cache name nobody ever Set must still
+// TestCounterValueAbsentLabelComboReadsZero: jobs_running is populated
+// by other tests in this file, but a kind nobody ever Set must still
 // read 0.
 func TestGaugeValueAbsentLabelReadsZero(t *testing.T) {
-	got := obstest.GaugeValue(t, "redis_hit_ratio", map[string]string{"cache": "obstest_gauge_absent_probe"})
+	got := obstest.GaugeValue(t, "jobs_running", map[string]string{"kind": "obstest_gauge_absent_probe"})
 	if got != 0 {
-		t.Fatalf("GaugeValue for a cache label never Set = %v, want 0", got)
+		t.Fatalf("GaugeValue for a kind label never Set = %v, want 0", got)
 	}
 }
 
@@ -342,7 +342,7 @@ func TestGaugeValueUnobservedVecFamilyReadsZero(t *testing.T) {
 func TestValueHelperOnWrongMetricKindFailsLoudly(t *testing.T) {
 	const probe = "obstest_kind_mismatch_probe"
 	obs.RequestsTotal.WithLabelValues(probe, "200", "memory").Inc()
-	obs.RedisHitRatio.WithLabelValues(probe).Set(0.5)
+	obs.JobsRunning.WithLabelValues(probe).Set(0.5)
 	obs.OverheadSeconds.WithLabelValues(probe, "false").Observe(0.25)
 
 	cases := []struct {
@@ -354,10 +354,10 @@ func TestValueHelperOnWrongMetricKindFailsLoudly(t *testing.T) {
 			return obstest.GaugeValue(tb, "requests_total", map[string]string{"endpoint": probe, "code": "200", "store": "memory"})
 		}, "not a gauge"},
 		{"counter helper on a gauge", func(tb testing.TB) float64 {
-			return obstest.CounterValue(tb, "redis_hit_ratio", map[string]string{"cache": probe})
+			return obstest.CounterValue(tb, "jobs_running", map[string]string{"kind": probe})
 		}, "not a counter"},
 		{"histogram count helper on a gauge", func(tb testing.TB) float64 {
-			return float64(obstest.HistogramCount(tb, "redis_hit_ratio", map[string]string{"cache": probe}))
+			return float64(obstest.HistogramCount(tb, "jobs_running", map[string]string{"kind": probe}))
 		}, "not a histogram"},
 		{"gauge helper on a histogram", func(tb testing.TB) float64 {
 			return obstest.GaugeValue(tb, "overhead_seconds", map[string]string{"phase": probe, "streaming": "false"})

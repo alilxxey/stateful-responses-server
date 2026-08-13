@@ -1,7 +1,10 @@
 .DS_Store
 .git/
 .gitignore
-*.tgz
+# Anchored to the chart root only: charts/*.tgz are real dependency
+# archives helm dependency update/build fetches there and must stay
+# visible, or the loader reports them as missing entirely.
+/*.tgz
 *.swp
 *.bak
 *.tmp

@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "stateful-responses-server",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "replicaCount": { "type": "integer", "minimum": 0 },
+    "image": {
+      "type": "object",
+      "required": ["repository"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "ports": {
+      "type": "object",
+      "properties": {
+        "api": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "admin": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "server": {
+      "type": "object",
+      "properties": {
+        "logLevel": { "type": "string", "enum": ["debug", "info", "warn", "error"] },
+        "logFormat": { "type": "string", "enum": ["json", "text"] },
+        "maxConcurrentStreams": { "type": "integer", "minimum": 1 },
+        "maxRequestBytes": { "type": "integer", "minimum": 1 },
+        "requestTimeoutSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "drain": {
+      "type": "object",
+      "properties": {
+        "timeoutSeconds": { "type": "integer", "minimum": 0 },
+        "gracePeriodBufferSeconds": { "type": "integer", "minimum": 0 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "upstream": {
+      "type": "object",
+      "required": ["baseUrl"],
+      "properties": {
+        "baseUrl": { "type": "string", "minLength": 1, "pattern": "^https?://" },
+        "apiKeyMode": { "type": "string", "enum": ["passthrough", "static", "none"] },
+        "reasoningMode": {
+          "type": "string",
+          "enum": ["auto", "reasoning_content", "inline_think", "inline_think_preseeded"]
+        },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
+        "connectTimeoutSeconds": { "type": "integer", "minimum": 1 },
+        "maxRetries": { "type": "integer", "minimum": 0 },
+        "maxIdleConnsPerHost": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["passthrough", "static", "none", "upstream-introspect", "oidc"]
+        }
+      }
+    },
+    "reasoning": {
+      "type": "object",
+      "properties": {
+        "sealKeys": { "type": "string" },
+        "activeSealKey": { "type": "string" },
+        "existingSecret": { "type": "string" }
+      }
+    },
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "postgres": {
+      "type": "object",
+      "properties": {
+        "maxConns": { "type": "integer", "minimum": 1 },
+        "minConns": { "type": "integer", "minimum": 0 },
+        "statementTimeoutSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "valkey": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "store": {
+      "type": "object",
+      "properties": {
+        "retentionDays": { "type": "integer", "minimum": 1 },
+        "prefixSnapshotInterval": { "type": "integer", "minimum": 1 },
+        "compression": { "type": "string", "enum": ["zstd", "none"] },
+        "maxChainDepth": { "type": "integer", "minimum": 1 },
+        "maxHistoryItems": { "type": "integer", "minimum": 1 },
+        "prefixWalkDepth": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "jobs": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "pollIntervalSeconds": { "type": "integer", "minimum": 1 },
+        "reaperTimeoutSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "properties": {
+        "requests": { "type": "object" },
+        "limits": { "type": "object" }
+      }
+    },
+    "autoscaling": {
+      "type": "object",
+      "required": ["minReplicas", "maxReplicas"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minReplicas": { "type": "integer", "minimum": 1 },
+        "maxReplicas": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": {
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }]
+        },
+        "maxUnavailable": {
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "string" }]
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object",
+      "properties": {
+        "runAsNonRoot": { "type": "boolean" },
+        "runAsUser": { "type": "integer" },
+        "runAsGroup": { "type": "integer" }
+      }
+    },
+    "securityContext": {
+      "type": "object",
+      "properties": {
+        "allowPrivilegeEscalation": { "type": "boolean", "enum": [false] },
+        "readOnlyRootFilesystem": { "type": "boolean" },
+        "runAsNonRoot": { "type": "boolean" }
+      }
+    },
+    "service": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["ClusterIP", "NodePort", "LoadBalancer", "ExternalName"]
+        },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "extraEnv": { "type": "array" },
+    "extraEnvFrom": { "type": "array" }
+  }
+}

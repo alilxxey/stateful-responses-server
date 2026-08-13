@@ -99,7 +99,6 @@ type Upstream struct {
 type Auth struct {
 	Mode          AuthMode
 	OwnerClaim    string
-	CacheTTL      time.Duration
 	IntrospectURL string
 	OIDCIssuer    string
 	OIDCAudience  string
@@ -122,9 +121,8 @@ type Postgres struct {
 func (p Postgres) Configured() bool { return p.DSN != "" }
 
 type Redis struct {
-	Enabled        bool
-	URL            string
-	EventBufferTTL time.Duration
+	Enabled bool
+	URL     string
 }
 
 // Configured reports whether the optional cache is usable. Without it the server
@@ -231,7 +229,6 @@ func Load(lookup Lookup) (*Config, error) {
 			Mode: AuthMode(l.enum("AUTH_MODE", string(AuthPassthrough),
 				string(AuthPassthrough), string(AuthUpstreamIntrospect), string(AuthOIDC), string(AuthStatic), string(AuthNone))),
 			OwnerClaim:       l.str("AUTH_OWNER_CLAIM", "sub"),
-			CacheTTL:         l.duration("AUTH_CACHE_TTL", 5*time.Minute),
 			IntrospectURL:    l.str("AUTH_INTROSPECT_URL", ""),
 			OIDCIssuer:       l.str("AUTH_OIDC_ISSUER", ""),
 			OIDCAudience:     l.str("AUTH_OIDC_AUDIENCE", ""),
@@ -248,9 +245,8 @@ func Load(lookup Lookup) (*Config, error) {
 		},
 
 		Redis: Redis{
-			Enabled:        l.boolean("REDIS_ENABLED", true),
-			URL:            l.str("REDIS_URL", ""),
-			EventBufferTTL: l.duration("REDIS_EVENT_BUFFER_TTL", 24*time.Hour),
+			Enabled: l.boolean("REDIS_ENABLED", true),
+			URL:     l.str("REDIS_URL", ""),
 		},
 
 		Store: Store{

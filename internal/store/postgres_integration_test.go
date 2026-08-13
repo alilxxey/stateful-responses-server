@@ -305,7 +305,7 @@ func TestBlobRoundTripSurvivesCompression(t *testing.T) {
 
 	resp := mustCreateResponse(t, ctx, s, store.NewResponse{OwnerID: owner})
 	original := []byte(`{"messages":[{"role":"user","content":"hello, this compresses well well well well well"}]}`)
-	compressed := store.CompressBlob(nil, original)
+	compressed := store.CompressBlob(true, nil, original)
 
 	if err := s.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: resp.ID, Kind: store.BlobSnapshot,

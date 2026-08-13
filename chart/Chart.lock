@@ -1,0 +1,9 @@
+dependencies:
+- name: postgres
+  repository: oci://registry-1.docker.io/cloudpirates
+  version: 0.19.15
+- name: valkey
+  repository: oci://registry-1.docker.io/cloudpirates
+  version: 0.25.4
+digest: sha256:dc803f5cd88bf07850640745d45fe5d6b3b9a3a4d4f72672a6b7c81948e18cb8
+generated: "2026-08-14T01:32:23.671951+03:00"
