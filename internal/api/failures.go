@@ -218,15 +218,29 @@ type listEnvelope struct {
 // client iterates data directly, with no nil check. first_id and last_id
 // stay null on an empty page rather than being omitted, since a client that
 // dereferences them unconditionally needs the key present either way.
-func newListEnvelope(items []translate.Item, hasMore bool) any {
+//
+// rowIDs is the storage row's own id for each entry in items, one per item
+// and in the same order - the value the caller's own cursor (after) already
+// resolves against, via store.GetItem - never items[i].ID(), the item
+// PAYLOAD's own id. The two coincide for an ordinary modelled item, but not
+// always: Item.ID() is a documented no-op that reports "" for any item type
+// this build does not model, so a page boundary on an unmodelled item would
+// publish an empty-string cursor that can never resolve back to a row (the
+// official SDK's own auto-pagination just stops there, silently truncating
+// the caller's view); and an item_reference's own ID() names the item it
+// points AT, not this row, so it is never a safe stand-in for this row's own
+// cursor either. Building first_id/last_id from the row id side-steps both:
+// it is what a client's after actually gets resolved against, so it is what
+// must be published as the value that resolves it again.
+func newListEnvelope(items []translate.Item, rowIDs []string, hasMore bool) any {
 	data := items
 	if data == nil {
 		data = []translate.Item{}
 	}
 	env := listEnvelope{Data: data, HasMore: hasMore, Object: "list"}
-	if len(items) > 0 {
-		first := items[0].ID()
-		last := items[len(items)-1].ID()
+	if len(rowIDs) > 0 {
+		first := rowIDs[0]
+		last := rowIDs[len(rowIDs)-1]
 		env.FirstID = &first
 		env.LastID = &last
 	}

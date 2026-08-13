@@ -798,6 +798,138 @@ func TestListInputItemsIntegrationOneItemMoreThanAPage(t *testing.T) {
 	}
 }
 
+// TestListInputItemsIntegrationUnmodelledItemAtPageBoundaryYieldsAResolvableCursor
+// proves end to end that a page whose boundary item is a type this build
+// does not model still publishes a real, resolvable cursor - never the
+// empty string translate.Item.ID() reports for an Unknown item - because an
+// empty string is not distinguishable, on the wire, from "no cursor at all"
+// (parseListParams treats after="" as absent), which is exactly what would
+// send a client that follows last_id literally back to page one forever.
+// The unmodelled item is placed at the exact input index that lands on the
+// page-1/page-2 boundary in the endpoint's default desc order, so the test
+// is actually exercising the boundary case rather than an item that merely
+// happens to sit somewhere in the middle of a page.
+func TestListInputItemsIntegrationUnmodelledItemAtPageBoundaryYieldsAResolvableCursor(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	const total = maxListLimit + 1
+	// boundaryIndex is the one submitted-order index that ends up as the
+	// LAST element of page 1 in desc order: page 1 covers the newest
+	// maxListLimit items (indices total-1 down to total-maxListLimit), so
+	// its own last (oldest-of-the-page) entry is always index
+	// total-maxListLimit.
+	const boundaryIndex = total - maxListLimit
+	parts := make([]string, total)
+	for i := range parts {
+		if i == boundaryIndex {
+			parts[i] = `{"type":"custom_tool_call","call_id":"call_probe","name":"unsupported","input":"raw"}`
+			continue
+		}
+		text, _ := json.Marshal(fmt.Sprintf("item-%02d", i))
+		parts[i] = fmt.Sprintf(`{"role":"user","content":%s}`, text)
+	}
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[%s]}`, fakeupstream.ModelText, strings.Join(parts, ","))
+	resp := createResponseHTTP(t, hs.URL, goodBearer, body)
+
+	status1, raw1 := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items", goodBearer, "")
+	if status1 != http.StatusOK {
+		t.Fatalf("page 1 status = %d, want 200 (body=%s)", status1, raw1)
+	}
+	page1 := decodeListEnvelope(t, raw1)
+	if len(page1.Data) != maxListLimit {
+		t.Fatalf("page 1 len(Data) = %d, want %d", len(page1.Data), maxListLimit)
+	}
+	if !page1.HasMore {
+		t.Fatal("page 1 HasMore = false, want true")
+	}
+
+	var lastItem struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(page1.Data[len(page1.Data)-1], &lastItem); err != nil {
+		t.Fatalf("decode page 1's last item type: %v", err)
+	}
+	if lastItem.Type != "custom_tool_call" {
+		t.Fatalf("page 1's last item type = %q, want %q: the fixture must place the unmodelled item exactly on the boundary for this test to mean anything", lastItem.Type, "custom_tool_call")
+	}
+	if page1.LastID == nil || *page1.LastID == "" {
+		t.Fatalf("page 1 LastID = %v, want a non-empty cursor even though the boundary item is a type this build does not model", page1.LastID)
+	}
+
+	status2, raw2 := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items?after="+*page1.LastID, goodBearer, "")
+	if status2 != http.StatusOK {
+		t.Fatalf("page 2 status = %d, want 200 (body=%s)", status2, raw2)
+	}
+	page2 := decodeListEnvelope(t, raw2)
+	if page2.HasMore {
+		t.Fatal("page 2 HasMore = true, want false")
+	}
+	if len(page2.Data) != total-maxListLimit {
+		t.Fatalf("page 2 len(Data) = %d, want %d: following the cursor must make forward progress, not repeat page 1", len(page2.Data), total-maxListLimit)
+	}
+	gotLast := itemTexts(t, page2.Data)
+	if gotLast[len(gotLast)-1] != "item-00" {
+		t.Fatalf("page 2 texts = %v, want the walk to reach item-00, the one item older than the boundary", gotLast)
+	}
+}
+
+// TestListInputItemsIntegrationItemReferenceReplayedInALaterTurnDoesNotShadowAnOlderTurnsCursor
+// proves a cursor a client legitimately obtained from an OLDER turn (A)
+// keeps resolving even after a NEWER turn (B) replays the exact same item
+// id via item_reference. rowID mints B's reference row a row id of its
+// own rather than reusing the referenced item's id, so GetItem's "order by
+// created_at desc limit 1" tie-break has nothing to resolve A's own cursor
+// to except A's own row, and listInputItems' cursor.ResponseID != id guard
+// never has a reason to fire.
+func TestListInputItemsIntegrationItemReferenceReplayedInALaterTurnDoesNotShadowAnOlderTurnsCursor(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	bodyA := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"a0"},{"role":"user","content":"a1"}]}`, fakeupstream.ModelText)
+	respA := createResponseHTTP(t, hs.URL, goodBearer, bodyA)
+
+	statusPre, rawPre := doHTTP(t, http.MethodGet,
+		hs.URL+"/v1/responses/"+respA.ID+"/input_items?order=asc&limit=1", goodBearer, "")
+	if statusPre != http.StatusOK {
+		t.Fatalf("A page 1 status = %d, want 200 (body=%s)", statusPre, rawPre)
+	}
+	pagePre := decodeListEnvelope(t, rawPre)
+	if pagePre.LastID == nil || *pagePre.LastID == "" {
+		t.Fatalf("A page 1 LastID = %v, want a real cursor", pagePre.LastID)
+	}
+	targetID := *pagePre.LastID
+	cursorURL := hs.URL + "/v1/responses/" + respA.ID + "/input_items?order=asc&limit=1&after=" + targetID
+
+	statusBefore, rawBefore := doHTTP(t, http.MethodGet, cursorURL, goodBearer, "")
+	if statusBefore != http.StatusOK {
+		t.Fatalf("A cursor GET before B exists: status = %d, want 200 (body=%s)", statusBefore, rawBefore)
+	}
+
+	bodyB := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"type":"item_reference","id":%q},{"role":"user","content":"b1"}]}`,
+		fakeupstream.ModelText, respA.ID, targetID)
+	createResponseHTTP(t, hs.URL, goodBearer, bodyB)
+
+	statusAfter, rawAfter := doHTTP(t, http.MethodGet, cursorURL, goodBearer, "")
+	if statusAfter != http.StatusOK {
+		t.Fatalf("A's own cursor after B replayed the same item id: status = %d, want 200 (body=%s): an older turn's cursor must survive a later turn replaying its item", statusAfter, rawAfter)
+	}
+	pageAfter := decodeListEnvelope(t, rawAfter)
+	if len(pageAfter.Data) != 1 {
+		t.Fatalf("A cursor page after B len(Data) = %d, want 1", len(pageAfter.Data))
+	}
+	gotTexts := itemTexts(t, pageAfter.Data)
+	if gotTexts[0] != "a1" {
+		t.Fatalf("A cursor page after B = %v, want [%q]: it must still answer A's own next input item, not B's", gotTexts, "a1")
+	}
+}
+
 // TestListInputItemsIntegrationCursorPointingAtADeletedItemIsNotFound is the
 // fourth named boundary: a cursor naming a row that existed when the client
 // first saw it, but was removed before the next page was requested, must

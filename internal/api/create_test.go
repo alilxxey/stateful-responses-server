@@ -730,27 +730,35 @@ func TestErrorFromUpstreamFallsBackOnUnclassifiedError(t *testing.T) {
 }
 
 func TestNewListEnvelopeEmptyPage(t *testing.T) {
-	got, err := json.Marshal(newListEnvelope(nil, false))
+	got, err := json.Marshal(newListEnvelope(nil, nil, false))
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
 	want := `{"data":[],"first_id":null,"last_id":null,"has_more":false,"object":"list"}`
 	if string(got) != want {
-		t.Fatalf("newListEnvelope(nil, false) = %s, want %s", got, want)
+		t.Fatalf("newListEnvelope(nil, nil, false) = %s, want %s", got, want)
 	}
 }
 
 func TestNewListEnvelopeEmptyPageHasMoreTrue(t *testing.T) {
-	got, err := json.Marshal(newListEnvelope(nil, true))
+	got, err := json.Marshal(newListEnvelope(nil, nil, true))
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
 	want := `{"data":[],"first_id":null,"last_id":null,"has_more":true,"object":"list"}`
 	if string(got) != want {
-		t.Fatalf("newListEnvelope(nil, true) = %s, want %s", got, want)
+		t.Fatalf("newListEnvelope(nil, nil, true) = %s, want %s", got, want)
 	}
 }
 
+// TestNewListEnvelopeNonEmptyPage deliberately gives the two items a payload
+// id ("item_a"/"item_b") that differs from the row id passed alongside them
+// ("row_a"/"row_b"): the cursor fields must track the row ids, never the
+// item payload's own id, since a cursor is only ever resolved back against
+// a storage row, never against a payload field a client happened to send.
+// A mutant that read items[i].ID() instead would still produce a
+// non-empty cursor here (both items carry a real id), so this only catches
+// the regression because the two values are made to disagree on purpose.
 func TestNewListEnvelopeNonEmptyPage(t *testing.T) {
 	a := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
 		Role: translate.ChatRoleUser, Content: []translate.ContentPart{translate.NewInputText("hi")},
@@ -761,15 +769,15 @@ func TestNewListEnvelopeNonEmptyPage(t *testing.T) {
 	}}
 	b.SetID("item_b")
 
-	env := newListEnvelope([]translate.Item{a, b}, true).(listEnvelope)
+	env := newListEnvelope([]translate.Item{a, b}, []string{"row_a", "row_b"}, true).(listEnvelope)
 	if len(env.Data) != 2 {
 		t.Fatalf("len(Data) = %d, want 2", len(env.Data))
 	}
-	if env.FirstID == nil || *env.FirstID != "item_a" {
-		t.Fatalf("FirstID = %v, want %q", env.FirstID, "item_a")
+	if env.FirstID == nil || *env.FirstID != "row_a" {
+		t.Fatalf("FirstID = %v, want %q", env.FirstID, "row_a")
 	}
-	if env.LastID == nil || *env.LastID != "item_b" {
-		t.Fatalf("LastID = %v, want %q", env.LastID, "item_b")
+	if env.LastID == nil || *env.LastID != "row_b" {
+		t.Fatalf("LastID = %v, want %q", env.LastID, "row_b")
 	}
 	if !env.HasMore {
 		t.Fatal("HasMore = false, want true")
@@ -786,11 +794,11 @@ func TestNewListEnvelopeNonEmptyPage(t *testing.T) {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if string(fields["first_id"]) != `"item_a"` {
-		t.Fatalf(`first_id = %s, want "item_a"`, fields["first_id"])
+	if string(fields["first_id"]) != `"row_a"` {
+		t.Fatalf(`first_id = %s, want "row_a"`, fields["first_id"])
 	}
-	if string(fields["last_id"]) != `"item_b"` {
-		t.Fatalf(`last_id = %s, want "item_b"`, fields["last_id"])
+	if string(fields["last_id"]) != `"row_b"` {
+		t.Fatalf(`last_id = %s, want "row_b"`, fields["last_id"])
 	}
 }
 

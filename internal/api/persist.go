@@ -82,25 +82,47 @@ func stampItemIDs(items []translate.Item) {
 }
 
 // rowID resolves the identifier a stored row's own ID column gets, which is
-// NOT always item.ID(): item_reference and any item type this layer never
-// learned to model at all are the two kinds itemIDStampPrefix already
-// refuses to mint an id for (see its own doc comment - a reference's id
-// names something else, and an unmodelled item has no typed field to mint
-// one into), so item.ID() can legitimately still be empty by the time a
-// batch reaches here. Two such items in one AppendItems batch previously
-// wrote the SAME empty string into this column: every row in one batch
-// shares one created_at, the table's primary key is (id, created_at), and
+// NOT always item.ID(). Two cases diverge from it, for different reasons:
+//
+// An item_reference's own ID() names the item it points AT, never a row of
+// its own (translate.ItemReference's own doc comment says so directly), so
+// it is never safe to reuse as this row's storage key even when it is
+// non-empty - especially when it is non-empty, since that is the ordinary,
+// working case (a bare id-less reference is the malformed one). Reusing the
+// referenced item's own id as this row's key would let one turn's replay of
+// an earlier item share a storage key with rows from other responses
+// entirely: GetItem's own tie-break (order by created_at desc limit 1)
+// resolves an id to whichever row under it is newest, so a cursor another
+// turn already holds for its own, older row under that same id would stop
+// resolving to that row the moment a newer turn wrote one sharing it. A row
+// id minted here instead is never handed to a caller as if it were the
+// reference's own target - see newListEnvelope and listInputItems' own
+// row-id stamping, both of which already treat this column as a storage
+// detail distinct from the item's own identity - so nothing a client reads
+// back changes.
+//
+// Any other item type this layer never learned to model at all is the
+// second case: itemIDStampPrefix already refuses to mint an id for it (see
+// its own doc comment - an unmodelled item has no typed field to mint one
+// into), so item.ID() can legitimately still be empty by the time a batch
+// reaches here. Two such items sharing one AppendItems call would otherwise
+// share the SAME empty string in this column: every row in one batch shares
+// one created_at, the table's primary key is (id, created_at), and
 // AppendItems' own ON CONFLICT (id, created_at) DO NOTHING - added for
-// retry idempotency, never for this - silently kept only the first and
-// discarded the second, real, distinct item a client actually sent. A fresh
-// id minted here only for the ROW's own column, never written back onto
-// the item's own typed payload, gives every row its own storage key while
-// leaving translate.ToStored's byte-for-byte contract on the payload itself
-// untouched: this is a storage-key detail an unmodelled item's own
-// Item.ID() accessor already refuses to surface back to a client (see that
-// method's own doc comment), so a synthetic value here changes nothing a
-// caller could ever read off the item itself.
+// retry idempotency, never for this - would keep only the first and discard
+// the second, real, distinct item a client actually sent.
+// validateItemBatchIDs (internal/store/postgres_items.go) rejects that
+// collision outright as a second line of defence, but minting a fresh id
+// here in the first place is what keeps two such rows from ever sharing a
+// key at all.
+//
+// Either way, a fresh id minted here is only ever written into the ROW's
+// own column, never back onto the item's own typed payload: translate.
+// ToStored's byte-for-byte contract on the payload itself stays untouched.
 func rowID(item translate.Item) string {
+	if item.Reference != nil {
+		return ids.Mint(ids.PrefixItem)
+	}
 	if id := item.ID(); id != "" {
 		return id
 	}

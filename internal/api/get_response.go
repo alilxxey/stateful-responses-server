@@ -369,6 +369,7 @@ func (s *Server) listInputItems(w http.ResponseWriter, r *http.Request) {
 	}
 
 	items := make([]translate.Item, 0, len(rows))
+	rowIDs := make([]string, 0, len(rows))
 	for _, row := range rows {
 		item, err := translate.FromStored(row.Type, row.Payload)
 		if err != nil {
@@ -390,7 +391,8 @@ func (s *Server) listInputItems(w http.ResponseWriter, r *http.Request) {
 			item.SetID(row.ID)
 		}
 		items = append(items, item)
+		rowIDs = append(rowIDs, row.ID)
 	}
 
-	writeJSON(w, http.StatusOK, newListEnvelope(items, hasMore))
+	writeJSON(w, http.StatusOK, newListEnvelope(items, rowIDs, hasMore))
 }

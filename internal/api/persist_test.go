@@ -206,6 +206,62 @@ func TestItemRowsPropagatesEncodeErrorNamingTheIndex(t *testing.T) {
 	}
 }
 
+// --- rowID ---
+
+// TestRowIDNeverReusesAnItemReferenceTargetAsTheRowsOwnKey pins the
+// item_reference half of rowID's own contract: unlike every other modelled
+// item, a non-empty item.ID() must NOT become the row id, because that id
+// names the item being pointed at, not this row. The assertion rules out
+// reuse directly: rowID(reference) must differ from reference.ID itself,
+// not merely be non-empty (a mutant that special-cased item_reference to a
+// constant instead of a fresh mint would still be non-empty and would
+// still be wrong).
+func TestRowIDNeverReusesAnItemReferenceTargetAsTheRowsOwnKey(t *testing.T) {
+	ref := translate.Item{Reference: &translate.ItemReference{ID: "msg_target"}}
+	got := rowID(ref)
+	if got == "msg_target" {
+		t.Fatalf("rowID(item_reference) = %q, want a fresh row id distinct from the referenced item's own id", got)
+	}
+	if got == "" {
+		t.Fatal("rowID(item_reference) = \"\", want a minted id")
+	}
+	// The item's own payload identity must stay untouched: rowID mints only
+	// for the row's own column, never writes back onto the item.
+	if ref.ID() != "msg_target" {
+		t.Fatalf("ref.ID() after rowID = %q, want unchanged %q: rowID must never mutate the item's own payload", ref.ID(), "msg_target")
+	}
+}
+
+// TestRowIDMintsDistinctIDsForTwoReferencesToTheSameTarget is the batch-
+// level consequence of rowID always minting for an item_reference: two such
+// items in the same call that both point at the same target id must not
+// collide with each other, the same way two references to different
+// targets never collide either - a bare mint call, called once per item,
+// has no way to know about a sibling in the same batch and so cannot
+// accidentally repeat a value for one.
+func TestRowIDMintsDistinctIDsForTwoReferencesToTheSameTarget(t *testing.T) {
+	a := rowID(translate.Item{Reference: &translate.ItemReference{ID: "msg_target"}})
+	b := rowID(translate.Item{Reference: &translate.ItemReference{ID: "msg_target"}})
+	if a == b {
+		t.Fatalf("rowID(ref1) = rowID(ref2) = %q, want two distinct row ids for two references to the same target", a)
+	}
+}
+
+// TestRowIDPreservesEveryOtherModelledItemsOwnID is the negative control:
+// the item_reference special case must not spill over onto any other
+// modelled kind, each of which must keep using its own, already-stamped id
+// unchanged.
+func TestRowIDPreservesEveryOtherModelledItemsOwnID(t *testing.T) {
+	msg := translate.Item{Message: &translate.MessageItem{ID: "msg_fixed", Role: translate.ChatRoleUser}}
+	if got := rowID(msg); got != "msg_fixed" {
+		t.Fatalf("rowID(message) = %q, want unchanged %q", got, "msg_fixed")
+	}
+	fc := translate.Item{FunctionCall: &translate.FunctionCallItem{ID: "fc_fixed", CallID: "call_1"}}
+	if got := rowID(fc); got != "fc_fixed" {
+		t.Fatalf("rowID(function_call) = %q, want unchanged %q", got, "fc_fixed")
+	}
+}
+
 // --- openTurn ---
 
 // mustDecodeCreateRequest runs the real decodeCreate path against body, the
