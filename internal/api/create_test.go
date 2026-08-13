@@ -507,6 +507,27 @@ func TestOwnerForRendersOpaque500OnPluginFailureNotCredentialRejection(t *testin
 		"The server had an error while processing your request.", "")
 }
 
+// TestOwnerForTreatsWrappedUnauthenticatedAsCredentialRejection pins that
+// ownerFor's classification recognises auth.ErrUnauthenticated wrapped
+// inside another error, not only the bare sentinel every plugin shipped
+// in this module happens to return today: a future plugin that adds its
+// own context around the sentinel must still produce a 401, not a 500.
+func TestOwnerForTreatsWrappedUnauthenticatedAsCredentialRejection(t *testing.T) {
+	wrapped := fmt.Errorf("credential rejected: %w", auth.ErrUnauthenticated)
+	s := New(Deps{Auth: stubAuthenticator{err: wrapped}})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set("Authorization", "Bearer whatever-the-caller-sent")
+	rec := httptest.NewRecorder()
+
+	_, _, ok := s.ownerFor(rec, req)
+	if ok {
+		t.Fatal("ownerFor(...) ok = true, want false: the credential was rejected")
+	}
+	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey,
+		"Incorrect API key provided.", "")
+}
+
 // --- createResponse (the wired handler) ---
 
 // TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding pins that

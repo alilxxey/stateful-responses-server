@@ -23,13 +23,15 @@ func TestNewStaticRejectsEmptyToken(t *testing.T) {
 	}
 }
 
-// TestNewStaticRejectsEmptyOwner pins the guard M27 names as the last line
-// of defence against a token that would otherwise authenticate as no
-// tenant at all: config's own staticTokens loader only rejects the
-// token:owner_id shape with an empty owner, never a bare
-// SRS_AUTH_STATIC_TOKEN combined with an empty SRS_AUTH_STATIC_OWNER_ID, so
-// this constructor-level check is the only place that combination is ever
-// caught.
+// TestNewStaticRejectsEmptyOwner pins the last line of defence against a
+// token that would otherwise authenticate as no tenant at all: an empty
+// owner_id passed straight to NewStatic, bypassing config's own loader
+// entirely, must still be rejected here. config.loader.str always falls
+// back to its own default for a variable an operator sets to the empty
+// string, so an explicitly-empty SRS_AUTH_STATIC_OWNER_ID can never reach
+// this map either - but nothing about that loader-level behaviour is
+// something a caller of NewStatic itself, such as a future entry point
+// that does not go through config.Load at all, can rely on.
 func TestNewStaticRejectsEmptyOwner(t *testing.T) {
 	if _, err := NewStatic(map[string]string{"tok-1": ""}); err == nil {
 		t.Fatal("NewStatic({\"tok-1\":\"\"}) = nil error, want rejection of an empty owner_id")
