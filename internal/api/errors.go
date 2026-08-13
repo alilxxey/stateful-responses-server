@@ -102,6 +102,21 @@ func writeTooManyStreams(w http.ResponseWriter, retryAfter string) {
 		ErrorTypeRateLimit, CodeRateLimitExceeded)
 }
 
+// writeShuttingDown deliberately shares {type: server_error, code:
+// server_error} with writeInternal rather than carrying a code of its own:
+// the closed vocabulary above (CodeInvalidRequest, CodeInvalidAPIKey,
+// CodeNotFound, CodeRateLimitExceeded, CodeServerError) has no member that
+// fits a pod refusing work because it is about to exit - rate_limit_exceeded
+// already names a distinct, real condition (writeTooManyStreams, a caller
+// that could get in if it waited for a slot rather than a pod that will
+// never open one) and reusing it here would make the two indistinguishable
+// to a client that does treat them differently. Inventing a new code
+// instead would make a strict client that switches on this closed enum fail
+// to classify the response at all - worse than answering with the nearest
+// existing member. The distinction a client that does care can still make
+// lives one level up, in what the closed enum does not have to carry twice:
+// the 503 status itself, which HTTP already defines as temporary and
+// retryable where a bare 500 is not, plus Retry-After naming how long.
 func writeShuttingDown(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "5")
 	WriteError(w, http.StatusServiceUnavailable,

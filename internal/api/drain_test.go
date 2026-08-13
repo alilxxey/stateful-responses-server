@@ -253,31 +253,60 @@ func TestReadinessFlipsBeforeDrainCompletes(t *testing.T) {
 // refusal that still dialed the upstream or still held a stream slot before
 // failing would be exactly the accept-then-kill shape this exists to rule
 // out.
+//
+// A valid bearer and a valid body alone cannot tell "refused before auth"
+// from "refused after auth": both produce the same 503 when the request
+// itself has nothing else wrong with it. The invalid-credentials and
+// unparseable-body cases below are what actually pin the gate's position:
+// if it ever ran after ownerFor or decodeCreate instead of before, these
+// two would come back 401 or 400 - the ordinary error for the thing wrong
+// with them - rather than the shutdown refusal, which is exactly the
+// wasted auth/decode work and the masked "come back later" signal
+// shutdownGate's own doc comment says running first avoids.
 func TestCreateResponseRefusedAfterShutdownBegins(t *testing.T) {
 	fake := fakeupstream.Default()
 	up := newFakeUpstream(t, fake.ServeHTTP)
 	srv := newIntegrationServer(t, nil, up)
 	srv.BeginShutdown()
 
-	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false,"stream":true}`, fakeupstream.ModelText)
-	rec := doJSON(t, srv.Handler(), http.MethodPost, "/v1/responses", body, testBearer)
+	validBody := fmt.Sprintf(`{"model":%q,"input":"hi","store":false,"stream":true}`, fakeupstream.ModelText)
 
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+	cases := []struct {
+		name   string
+		bearer string
+		body   string
+	}{
+		{"valid credentials and body", testBearer, validBody},
+		{"credentials no owner resolves", "bearer-nobody-ever-registered", validBody},
+		{"body is not valid json", testBearer, `{"model":`},
 	}
 
-	var env ErrorEnvelope
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
-		t.Fatalf("decode error envelope: %v (body=%s)", err, rec.Body.String())
-	}
-	if env.Error.Type != ErrorTypeServer {
-		t.Fatalf("error.type = %q, want %q", env.Error.Type, ErrorTypeServer)
-	}
-	if env.Error.Code == nil || *env.Error.Code != CodeServerError {
-		t.Fatalf("error.code = %v, want %q", env.Error.Code, CodeServerError)
-	}
-	if env.Error.Message == "" {
-		t.Fatal("error.message is empty: a caller refused during shutdown still needs a real reason, not a blank one")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSON(t, srv.Handler(), http.MethodPost, "/v1/responses", tc.body, tc.bearer)
+
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want %d (body=%s): the shutdown gate must run before auth and body decoding, so whatever else is wrong with this request never gets the chance to answer first",
+					rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+			}
+			if got := rec.Header().Get("Retry-After"); got != "5" {
+				t.Fatalf("Retry-After header = %q, want %q", got, "5")
+			}
+
+			var env ErrorEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode error envelope: %v (body=%s)", err, rec.Body.String())
+			}
+			if env.Error.Type != ErrorTypeServer {
+				t.Fatalf("error.type = %q, want %q", env.Error.Type, ErrorTypeServer)
+			}
+			if env.Error.Code == nil || *env.Error.Code != CodeServerError {
+				t.Fatalf("error.code = %v, want %q", env.Error.Code, CodeServerError)
+			}
+			if env.Error.Message == "" {
+				t.Fatal("error.message is empty: a caller refused during shutdown still needs a real reason, not a blank one")
+			}
+		})
 	}
 
 	if got := fake.RequestCount(); got != 0 {

@@ -242,25 +242,7 @@ func run() error {
 	go func() { defer drainWG.Done(); abandonedPersist = server.DrainPersistence(drainCtx) }()
 	drainWG.Wait()
 
-	if abandonedStreams > 0 {
-		// Every stream still open at the deadline is one the client never saw
-		// terminated, which is exactly what the alert on non-terminated streams
-		// is looking for.
-		obs.StreamsUnterminatedTotal.Add(float64(abandonedStreams))
-		obs.StreamTerminationsTotal.WithLabelValues(obs.TerminationShutdownDeadline).Add(float64(abandonedStreams))
-		log.Error("drain deadline expired with streams still open",
-			slog.Int64("abandoned_streams", abandonedStreams),
-		)
-	}
-	if abandonedPersist > 0 {
-		// Every goroutine still running at the deadline is a turn whose
-		// client already read "completed" but whose store write had not
-		// landed yet; the reaper will retire it as failed once it goes stale.
-		obs.PersistAbandonedTotal.Add(float64(abandonedPersist))
-		log.Error("drain deadline expired with persistence writes still in flight",
-			slog.Int64("abandoned_persist_goroutines", abandonedPersist),
-		)
-	}
+	reportAbandonedWork(log, abandonedStreams, abandonedPersist)
 
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelClose()
