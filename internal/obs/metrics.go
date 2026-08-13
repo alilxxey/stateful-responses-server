@@ -146,6 +146,22 @@ var (
 	}, []string{"field"})
 )
 
+// init pre-creates every RequestStateField* child of
+// LateRequestStateWriteTotal at 0. Its vocabulary is small and closed (see
+// that var's own doc comment), and it exists to let an operator, or a test
+// reading the same scrape an operator would, confirm this server has never
+// hit the bug it signals - a claim that needs the series to actually be on
+// the wire to check. A *Vec collector with no child yet observed
+// contributes nothing at all to a Gather pass, so without this, "never
+// happened" and "not wired up" are the same invisible absence; touching
+// each child once here with Add(0), rather than waiting for a real late
+// write to create it, is what keeps them apart.
+func init() {
+	LateRequestStateWriteTotal.WithLabelValues(RequestStateFieldOwner).Add(0)
+	LateRequestStateWriteTotal.WithLabelValues(RequestStateFieldStore).Add(0)
+	LateRequestStateWriteTotal.WithLabelValues(RequestStateFieldStreaming).Add(0)
+}
+
 // Conversations, history and prefix reuse.
 var (
 	HistoryDepth = factory.NewHistogramVec(prometheus.HistogramOpts{
