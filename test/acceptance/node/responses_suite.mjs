@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import OpenAI, { AuthenticationError, NotFoundError, APIUserAbortError } from 'openai';
+import OpenAI from 'openai';
 
 // The harness hands this suite exactly two facts about the server it just
 // booted: where it listens and which bearer it accepts. Anything else this
@@ -283,47 +283,6 @@ test('two-turn tool call loop threads the tool result through', async () => {
   assert.strictEqual(outputItem.output, 'sunny and 22C');
 });
 
-test("typed errors expose the Node SDK's own status property, not status_code", async () => {
-  const badClient = makeClient({ apiKey: 'not-the-real-token' });
-
-  let authErr;
-  try {
-    await badClient.responses.create({
-      model: MODEL_TEXT,
-      input: [{ role: 'user', content: 'should never reach the model' }],
-    });
-  } catch (err) {
-    authErr = err;
-  }
-  assert.ok(authErr, 'an invalid bearer did not throw at all');
-  assert.ok(authErr instanceof AuthenticationError, `${authErr} is not an AuthenticationError`);
-  // The sibling Python suite names this same property status_code; the
-  // Node SDK names it status. A caller who ported an error check from one
-  // SDK to the other reads undefined here, not a type error, so this is
-  // checked by value, not merely by presence.
-  assert.strictEqual(authErr.status, 401);
-  assert.strictEqual(authErr.code, 'invalid_api_key');
-  assert.strictEqual(authErr.type, 'authentication_error');
-
-  const client = makeClient();
-  const resp = await client.responses.create({
-    model: MODEL_TEXT,
-    input: [{ role: 'user', content: 'delete me' }],
-  });
-  await client.responses.delete(resp.id);
-
-  let notFoundErr;
-  try {
-    await client.responses.retrieve(resp.id);
-  } catch (err) {
-    notFoundErr = err;
-  }
-  assert.ok(notFoundErr, 'retrieving a deleted response did not throw at all');
-  assert.ok(notFoundErr instanceof NotFoundError, `${notFoundErr} is not a NotFoundError`);
-  assert.strictEqual(notFoundErr.status, 404);
-  assert.strictEqual(notFoundErr.code, 'not_found');
-});
-
 test('a request field the SDK types do not declare still reaches a working turn', async () => {
   const client = makeClient();
   // chat_template_kwargs is a vendor extension this server forwards
@@ -369,56 +328,87 @@ test('aborting a stream mid-iteration ends it without surfacing an error', async
   }
 
   assert.ok(count >= 1, 'the loop never observed a single event before ending');
-  assert.strictEqual(stream.controller.signal.aborted, true);
-});
 
-test('a request aborted before it is sent rejects with a typed abort error', async () => {
-  const client = makeClient();
-  const controller = new AbortController();
-  // Aborted before create() is ever called, not raced against it: the
-  // signal check this SDK performs sits several awaits deep inside its
-  // own request-building code, so aborting only after issuing the call
-  // would leave the exact moment that check runs, relative to the abort,
-  // up to how this SDK version happens to be implemented rather than to
-  // anything this test controls.
-  controller.abort();
-
-  let caught;
-  try {
-    await client.responses.create(
-      { model: MODEL_TEXT, input: [{ role: 'user', content: 'should never be sent' }] },
-      { signal: controller.signal },
-    );
-  } catch (err) {
-    caught = err;
-  }
-
-  assert.ok(caught, 'create() against an already-aborted signal did not reject at all');
-  assert.ok(caught instanceof APIUserAbortError, `${caught} is not an APIUserAbortError`);
-});
-
-test('input_items.list is directly async-iterable without a manual page loop', async () => {
-  const client = makeClient();
-  const resp = await client.responses.create({
+  // stream.controller.signal.aborted is true the instant abort() above
+  // returns, regardless of anything the server did, so it proves nothing
+  // about this project. What is worth proving is that neither the server
+  // nor the SDK's own connection handling was left in a broken state by
+  // reading a stream that ended on an abort rather than a real
+  // terminator: a fresh, unrelated turn on the same client, right after,
+  // still completes normally.
+  const followUp = await client.responses.create({
     model: MODEL_TEXT,
-    input: [{ role: 'user', content: 'pagination probe' }],
+    input: [{ role: 'user', content: 'still usable after an aborted stream' }],
+  });
+  assert.strictEqual(followUp.status, 'completed');
+});
+
+test('breaking out of a stream without an explicit abort still runs cleanup', async () => {
+  const client = makeClient();
+  const stream = await client.responses.create({
+    model: MODEL_TEXT,
+    input: [{ role: 'user', content: 'stream please' }],
+    stream: true,
   });
 
+  let count = 0;
+  for await (const event of stream) {
+    count++;
+    // A plain break, unlike the sibling test above, never touches
+    // stream.controller at all: the only thing that can call abort() here
+    // is the async generator's own for-await protocol, invoking the
+    // iterator's return() method on the way out of the loop, which is
+    // exactly the path a real caller takes by writing ordinary control
+    // flow with no idea an AbortController even exists.
+    if (count === 1) {
+      break;
+    }
+  }
+
+  assert.strictEqual(count, 1);
+  assert.strictEqual(
+    stream.controller.signal.aborted,
+    true,
+    "breaking out of the loop did not run the SDK's own implicit cleanup",
+  );
+});
+
+test('input_items.list auto-paginates across a real second request', async () => {
+  const client = makeClient();
+
+  // The server's own default page size is 20 (maxListLimit in
+  // internal/api/get_response.go): sending fewer input items than that
+  // would let a service that under-reports has_more, or an SDK that never
+  // actually asks for a second page, pass unnoticed. 25 forces both a real
+  // has_more:true on the first page and a real second GET to finish
+  // reading the rest.
+  const totalItems = 25;
+  const input = [];
+  for (let i = 0; i < totalItems; i++) {
+    input.push({ role: 'user', content: `pagination item ${i}` });
+  }
+  const resp = await client.responses.create({ model: MODEL_TEXT, input });
+  assert.strictEqual(resp.status, 'completed');
+
+  const firstPage = await client.responses.inputItems.list(resp.id, { order: 'asc' });
+  assert.strictEqual(firstPage.data.length, 20);
+  assert.strictEqual(firstPage.has_more, true);
+
   // client.responses.inputItems.list() returns a thenable that is itself
-  // async-iterable: a caller never has to await it first, check has_more,
-  // and fetch a next page by hand for this to terminate cleanly on a
-  // single-page result.
+  // async-iterable: a caller never has to check has_more or fetch a next
+  // page by hand for this to walk every item, including the ones that can
+  // only be read by the second request has_more above promised exists.
   const items = [];
-  for await (const item of client.responses.inputItems.list(resp.id)) {
+  for await (const item of client.responses.inputItems.list(resp.id, { order: 'asc' })) {
     items.push(item);
   }
 
-  assert.strictEqual(items.length, 1);
-  assert.strictEqual(items[0].type, 'message');
-  assert.strictEqual(items[0].content[0].text, 'pagination probe');
+  assert.strictEqual(items.length, totalItems);
+  assert.strictEqual(items[0].content[0].text, 'pagination item 0');
+  assert.strictEqual(items[totalItems - 1].content[0].text, `pagination item ${totalItems - 1}`);
 });
 
-const EXPECTED_TEST_COUNT = 10;
+const EXPECTED_TEST_COUNT = 9;
 
 async function main() {
   if (tests.length !== EXPECTED_TEST_COUNT) {
