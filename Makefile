@@ -21,6 +21,7 @@ IMAGE ?= $(BINARY):$(VERSION)
 
 DATABASE_URL ?= postgres://postgres:postgres@localhost:5432/stateful_responses?sslmode=disable
 INTEGRATION_TAGS ?= integration
+ACCEPTANCE_TAGS ?= acceptance
 
 GOOSE_VERSION ?= latest
 # Pinned, not latest: sqlc's own type catalog is what decides whether the
@@ -35,7 +36,7 @@ SQLC_VERSION ?= v1.31.1
 GOOSE ?= $(GO) run github.com/pressly/goose/v3/cmd/goose@$(GOOSE_VERSION)
 SQLC ?= $(GO) run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)
 
-.PHONY: build run test test-integration lint fmt migrate-up migrate-down sqlc sqlc-check docker chart-lint help
+.PHONY: build run test test-integration acceptance lint fmt migrate-up migrate-down sqlc sqlc-check docker chart-lint help
 
 build: ## Build the server binary into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY) $(MAIN_PKG)
@@ -50,6 +51,10 @@ test: ## Run unit tests with the race detector and coverage
 test-integration: ## Run store and client contract tests against a real Postgres
 	DATABASE_URL="$(DATABASE_URL)" TEST_DATABASE_URL="$(DATABASE_URL)" \
 		$(GO) test -race -count=1 -tags=$(INTEGRATION_TAGS) -timeout 20m ./...
+
+acceptance: build ## Drive the built binary with the real OpenAI Python and Node SDKs
+	SRS_ACCEPTANCE_BINARY="$(CURDIR)/$(BIN_DIR)/$(BINARY)" \
+		$(GO) test -count=1 -tags=$(ACCEPTANCE_TAGS) -timeout 20m ./test/acceptance/...
 
 lint: ## Run golangci-lint over the whole module
 	golangci-lint run ./...
