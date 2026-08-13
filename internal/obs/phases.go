@@ -1,6 +1,8 @@
 package obs
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -294,4 +296,69 @@ func CountUnknownRole(role string) {
 // label; see UnknownCallIDTotal's own doc comment for why.
 func CountUnknownCallID(string) {
 	UnknownCallIDTotal.Inc()
+}
+
+// Maintenance kinds for the jobs_* family's "kind" label: the three periodic
+// sweeps internal/jobs.Runner schedules, one per replica, mutually exclusive
+// across replicas at the store layer (see runMaintenanceLocked in
+// internal/store). Nothing outside internal/jobs spells one of these as a
+// bare literal.
+const (
+	JobKindReaper     = "reaper"
+	JobKindPartitions = "partitions"
+	JobKindRetention  = "retention"
+)
+
+// Reasons for JobsFailedTotal's "reason" label: a bounded classification of
+// why a maintenance run's underlying store call returned an error, so the
+// label stays a small closed set regardless of what the store's own error
+// text happens to say.
+const (
+	JobFailureTimeout = "timeout"
+	JobFailureStore   = "store_error"
+)
+
+// ObserveJobWait records how long a maintenance kind's tick waited between
+// becoming due and actually starting - ordinarily near zero, and only large
+// when a previous run of the same kind overran into this one's own slot.
+func ObserveJobWait(kind string, d time.Duration) {
+	JobsWaitSeconds.WithLabelValues(kind).Observe(d.Seconds())
+}
+
+// RecordJobResult reports one maintenance kind's completed run. affected is
+// the row or partition count JobsQueueDepth publishes as its best available
+// backlog proxy (see JobsQueueDepth's own doc comment in metrics.go). A nil
+// err advances the kind's last-success clock, which is the one thing that
+// lets an operator tell "ran and found nothing to do" apart from "stopped
+// running altogether" - the failure this whole mechanism exists to surface.
+// A non-nil err is classified into a bounded reason rather than using the
+// error's own free-text message as a label, and does not advance the clock.
+func RecordJobResult(kind string, affected int, err error) {
+	if err != nil {
+		JobsFailedTotal.WithLabelValues(kind, jobFailureReason(err)).Inc()
+		return
+	}
+	JobsQueueDepth.WithLabelValues(kind).Set(float64(affected))
+	JobsLastSuccessUnixSeconds.WithLabelValues(kind).Set(float64(time.Now().Unix()))
+}
+
+func jobFailureReason(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return JobFailureTimeout
+	}
+	return JobFailureStore
+}
+
+// ObserveJobRunning marks kind as executing on this pod for the duration of
+// fn. Publishing through Inc/Dec rather than reading the running count back
+// and Set-ing it is deliberate: an atomic increment paired with a separate,
+// unordered Set call lets two concurrent publishes interleave and settle the
+// gauge on a stale non-zero value even once nothing is actually running.
+// Inc/Dec makes the publish itself the atomic step, so no such window
+// exists here.
+func ObserveJobRunning(kind string, fn func()) {
+	g := JobsRunning.WithLabelValues(kind)
+	g.Inc()
+	defer g.Dec()
+	fn()
 }

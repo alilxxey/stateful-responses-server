@@ -279,33 +279,80 @@ var (
 	}, []string{"table"})
 )
 
-// Background jobs.
+// Background jobs. "kind" is one of the JobKind* constants in phases.go: the
+// reaper, partition maintenance, and retention runs internal/jobs.Runner
+// schedules. Each is a periodic sweep over the whole table, not a queue of
+// discrete claimable work items, so JobsQueueDepth reads the count of rows a
+// kind's last run actually acted on (reaped, created, deleted) rather than a
+// backlog awaiting a future claim - the closest honest proxy this shape of
+// job has for "how much work is there".
 var (
 	JobsQueueDepth = factory.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: Namespace,
 		Name:      "jobs_queue_depth",
-		Help:      "Jobs waiting to be claimed, by kind.",
+		Help:      "Rows a maintenance kind's last run acted on, by kind.",
 	}, []string{"kind"})
 
 	JobsWaitSeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: Namespace,
 		Name:      "jobs_wait_seconds",
-		Help:      "Time a job waited before being claimed, by kind.",
+		Help:      "Delay between a maintenance kind's tick becoming due and starting, by kind.",
 		Buckets:   latencyBuckets,
 	}, []string{"kind"})
 
 	JobsRunning = factory.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: Namespace,
 		Name:      "jobs_running",
-		Help:      "Jobs currently executing on this pod, by kind.",
+		Help:      "Maintenance kinds currently executing on this pod, by kind.",
 	}, []string{"kind"})
 
 	JobsFailedTotal = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Name:      "jobs_failed_total",
-		Help:      "Job executions that failed, by kind and reason.",
+		Help:      "Maintenance runs that failed, by kind and reason.",
 	}, []string{"kind", "reason"})
+
+	// JobsLastSuccessUnixSeconds is the signal that a kind has stopped
+	// running at all, as opposed to having run and found nothing to do: a
+	// tick that completes without error advances this to the current time
+	// regardless of how much work it found, so a value that stops moving
+	// (time() minus this, growing without bound) means the kind's own
+	// ticker died, its lock is permanently lost, or every recent run has
+	// errored - not that the system is simply healthy and idle.
+	JobsLastSuccessUnixSeconds = factory.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "jobs_last_success_unix_seconds",
+		Help:      "Unix time a maintenance kind last completed without error, by kind.",
+	}, []string{"kind"})
 )
+
+// jobKinds lists every JobKind* constant once, for the pre-creation loop
+// below - the one place a fourth maintenance kind would need to be added
+// for its metrics to start existing at process start rather than on first
+// use.
+var jobKinds = []string{JobKindReaper, JobKindPartitions, JobKindRetention}
+
+// The jobs_* family and retention_deleted_rows_total's "conversations" child
+// are pre-created at zero for the same reason LateRequestStateWriteTotal is
+// above: an operator - or a test reading the same scrape an operator would -
+// needs "this kind has never run" and "this kind ran and found nothing to
+// do" to be genuinely distinguishable series, not a family that is simply
+// absent from the scrape until the first tick.
+func init() {
+	for _, kind := range jobKinds {
+		JobsQueueDepth.WithLabelValues(kind).Set(0)
+		JobsRunning.WithLabelValues(kind).Set(0)
+		JobsWaitSeconds.WithLabelValues(kind)
+		// Zero, not the process start time: a pod that has never completed
+		// a run must not read as recently healthy just because it recently
+		// booted.
+		JobsLastSuccessUnixSeconds.WithLabelValues(kind).Set(0)
+		for _, reason := range []string{JobFailureTimeout, JobFailureStore} {
+			JobsFailedTotal.WithLabelValues(kind, reason).Add(0)
+		}
+	}
+	RetentionDeletedRows.WithLabelValues("conversations").Add(0)
+}
 
 // Specification drift. The unknown_* counters are the early warning that
 // OpenAI shipped a type or role we do not model yet.
