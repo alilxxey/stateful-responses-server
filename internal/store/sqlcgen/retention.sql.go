@@ -9,31 +9,17 @@ import (
 	"context"
 )
 
-const deleteExpiredConversations = `-- name: DeleteExpiredConversations :execrows
-
-delete from conversations c
-using (
-    select id
-    from conversations
-    where created_at < now() - make_interval(secs => $1::double precision)
-    order by created_at asc
-    limit $2
-) expired
-where c.id = expired.id
+const deleteConversationsByID = `-- name: DeleteConversationsByID :execrows
+delete from conversations
+where id = any ($1::text[])
 `
 
-type DeleteExpiredConversationsParams struct {
-	RetentionSeconds float64
-	RowLimit         int32
-}
-
-// srs_maintain_partitions() is deliberately not exposed here: it returns a two
-// column table, which sqlc collapses into a single opaque value. It stays a psql
-// and cron entry point; callers in Go use the two scalar functions above.
-// conversations is not partitioned, so it needs row-level retention. Bounded by
-// row_limit and driven from a subquery so one call never holds a long delete lock.
-func (q *Queries) DeleteExpiredConversations(ctx context.Context, arg DeleteExpiredConversationsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteExpiredConversations, arg.RetentionSeconds, arg.RowLimit)
+// responses.conversation_id cascades from this delete on its own (see
+// migrations/00001_core_schema.sql); the two statements above must run first
+// because once this commits there is no join left back to the responses that
+// belonged to these conversations.
+func (q *Queries) DeleteConversationsByID(ctx context.Context, ids []string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteConversationsByID, ids)
 	if err != nil {
 		return 0, err
 	}
@@ -48,6 +34,43 @@ where state in ('done', 'failed')
 
 func (q *Queries) DeleteFinishedJobs(ctx context.Context, retentionSeconds float64) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteFinishedJobs, retentionSeconds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteItemsForConversations = `-- name: DeleteItemsForConversations :execrows
+delete from items
+using responses
+where items.response_id = responses.id
+  and responses.conversation_id = any ($1::text[])
+`
+
+// Cascade half of DeleteExpiredConversations (internal/store/postgres_rest.go):
+// items and prefix_blobs carry no FK to conversations at all, only responses
+// does (on delete cascade), so deleting a conversation without this and its
+// sibling below leaves every item and prefix blob of its responses behind,
+// reachable forever by response_id even though the conversation that reached
+// them is gone. Same shape as DeleteResponse's own cascade, scoped to a batch
+// of conversation ids instead of one response id.
+func (q *Queries) DeleteItemsForConversations(ctx context.Context, conversationIds []string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteItemsForConversations, conversationIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deletePrefixBlobsForConversations = `-- name: DeletePrefixBlobsForConversations :execrows
+delete from prefix_blobs
+using responses
+where prefix_blobs.response_id = responses.id
+  and responses.conversation_id = any ($1::text[])
+`
+
+func (q *Queries) DeletePrefixBlobsForConversations(ctx context.Context, conversationIds []string) (int64, error) {
+	result, err := q.db.Exec(ctx, deletePrefixBlobsForConversations, conversationIds)
 	if err != nil {
 		return 0, err
 	}
@@ -101,6 +124,47 @@ func (q *Queries) EnsurePartitions(ctx context.Context, aheadMonths int32) ([]st
 			return nil, err
 		}
 		items = append(items, partition_name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const selectExpiredConversationIDs = `-- name: SelectExpiredConversationIDs :many
+
+select id
+from conversations
+where created_at < now() - make_interval(secs => $1::double precision)
+order by created_at asc
+limit $2
+`
+
+type SelectExpiredConversationIDsParams struct {
+	RetentionSeconds float64
+	RowLimit         int32
+}
+
+// srs_maintain_partitions() is deliberately not exposed here: it returns a two
+// column table, which sqlc collapses into a single opaque value. It stays a psql
+// and cron entry point; callers in Go use the two scalar functions above.
+// conversations is not partitioned, so it needs row-level retention. Bounded by
+// row_limit so one call never holds a long delete lock; the caller re-invokes
+// this to work through a larger backlog rather than this query growing its own
+// limit unbounded.
+func (q *Queries) SelectExpiredConversationIDs(ctx context.Context, arg SelectExpiredConversationIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, selectExpiredConversationIDs, arg.RetentionSeconds, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

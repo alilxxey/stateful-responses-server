@@ -15,17 +15,42 @@ select srs_drop_old_partitions(make_interval(secs => @retention_seconds::double 
 -- and cron entry point; callers in Go use the two scalar functions above.
 
 -- conversations is not partitioned, so it needs row-level retention. Bounded by
--- row_limit and driven from a subquery so one call never holds a long delete lock.
--- name: DeleteExpiredConversations :execrows
-delete from conversations c
-using (
-    select id
-    from conversations
-    where created_at < now() - make_interval(secs => @retention_seconds::double precision)
-    order by created_at asc
-    limit @row_limit
-) expired
-where c.id = expired.id;
+-- row_limit so one call never holds a long delete lock; the caller re-invokes
+-- this to work through a larger backlog rather than this query growing its own
+-- limit unbounded.
+-- name: SelectExpiredConversationIDs :many
+select id
+from conversations
+where created_at < now() - make_interval(secs => @retention_seconds::double precision)
+order by created_at asc
+limit @row_limit;
+
+-- Cascade half of DeleteExpiredConversations (internal/store/postgres_rest.go):
+-- items and prefix_blobs carry no FK to conversations at all, only responses
+-- does (on delete cascade), so deleting a conversation without this and its
+-- sibling below leaves every item and prefix blob of its responses behind,
+-- reachable forever by response_id even though the conversation that reached
+-- them is gone. Same shape as DeleteResponse's own cascade, scoped to a batch
+-- of conversation ids instead of one response id.
+-- name: DeleteItemsForConversations :execrows
+delete from items
+using responses
+where items.response_id = responses.id
+  and responses.conversation_id = any (@conversation_ids::text[]);
+
+-- name: DeletePrefixBlobsForConversations :execrows
+delete from prefix_blobs
+using responses
+where prefix_blobs.response_id = responses.id
+  and responses.conversation_id = any (@conversation_ids::text[]);
+
+-- responses.conversation_id cascades from this delete on its own (see
+-- migrations/00001_core_schema.sql); the two statements above must run first
+-- because once this commits there is no join left back to the responses that
+-- belonged to these conversations.
+-- name: DeleteConversationsByID :execrows
+delete from conversations
+where id = any (@ids::text[]);
 
 -- name: DeleteFinishedJobs :execrows
 delete from jobs

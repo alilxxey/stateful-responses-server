@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
 )
 
@@ -158,28 +161,63 @@ func (p *Postgres) OldestQueuedJobAge(ctx context.Context) (time.Duration, error
 
 // --- Maintenance ---
 
-// maintenanceStatementTimeout bounds partition DDL and the retention sweep on
-// the one connection that runs them, in place of the pool-wide statement_timeout
-// OpenPostgres sets (postgres.go), which is sized for request-path queries and
-// would abort these.
-const maintenanceStatementTimeout = 5 * time.Minute
+// maintenanceStatementTimeout bounds partition DDL, the reaper sweep and the
+// retention sweep on the one connection that runs them, in place of the
+// pool-wide statement_timeout OpenPostgres sets (postgres.go), which is sized
+// for request-path queries and would abort these. A var, not a const, so a
+// test can shrink it and prove the timeout genuinely applies, without waiting
+// out a production-sized interval - the same technique cmd/server's own
+// postgresRetryInterval and internal/api's detachedPersistTimeout use.
+var maintenanceStatementTimeout = 5 * time.Minute
 
-// runMaintenance runs fn inside a transaction on a pool connection whose
-// statement_timeout has been raised for that transaction only.
-// set_config's third argument (is_local = true) is the parameterized
-// equivalent of SET LOCAL: the change reverts automatically at commit or
-// rollback, so a raised timeout can never leak onto a connection the pool
-// later hands back to an ordinary, owner-scoped request.
-func (p *Postgres) runMaintenance(ctx context.Context, fn func(ctx context.Context, q *sqlcgen.Queries) ([]string, error)) ([]string, error) {
-	conn, err := p.pool.Acquire(ctx)
+// Advisory lock keys, one per maintenance operation, so a replica running the
+// reaper never blocks a sibling replica's partition sweep even though both go
+// through runMaintenanceLocked. Values are arbitrary and fixed, the same
+// precedent internal/store/testpg's crossProcessLockKey documents: a
+// session/transaction-scoped Postgres advisory lock lives on the server, not
+// in any one replica's memory, which is what actually excludes a concurrent
+// destructive run across pods rather than only within one process. Picked
+// well clear of testpg's own 913621175 so a test binary sharing the same
+// database can never collide with these.
+const (
+	lockKeyReaper               = 913700001
+	lockKeyPartitionMaintenance = 913700002
+	lockKeyRetention            = 913700003
+)
+
+// runMaintenanceLocked runs fn inside a transaction on a dedicated pool
+// connection whose statement_timeout has been raised for maintenance work,
+// after first taking a transaction-scoped advisory lock keyed by lockKey.
+//
+// pg_try_advisory_xact_lock is non-blocking and atomic in the database's own
+// lock manager: across every replica connected to this database, at most one
+// caller ever observes it granted for a given key at a given moment, which is
+// the actual mutual-exclusion guarantee - not an assumption about how the Go
+// processes calling it happen to be scheduled. Scoping it to the transaction
+// rather than taking and later releasing a session-level lock means Postgres
+// itself drops it at commit, rollback, or a connection that simply vanishes
+// (a killed pod, a network partition), so there is no unlock path to forget
+// and no way for a crashed replica to wedge the lock held forever - unlike a
+// session-level lock, which survives until something explicitly releases it
+// or the session ends.
+//
+// A caller that loses the race is not an error: fn simply never runs, and
+// the zero value of T returns with a nil error, so a beaten replica's tick
+// is indistinguishable from a tick that found nothing to do. That is a
+// deliberate simplification - see internal/jobs' own doc comment for why the
+// runner does not need to tell the two apart.
+func runMaintenanceLocked[T any](ctx context.Context, pool *pgxpool.Pool, lockKey int64, fn func(ctx context.Context, tx pgx.Tx) (T, error)) (T, error) {
+	var zero T
+
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("store: acquire maintenance connection: %w", err)
+		return zero, fmt.Errorf("store: acquire maintenance connection: %w", err)
 	}
 	defer conn.Release()
 
 	tx, err := conn.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("store: begin maintenance tx: %w", err)
+		return zero, fmt.Errorf("store: begin maintenance tx: %w", err)
 	}
 	// A rollback after a successful commit is a documented no-op (pgx.ErrTxClosed);
 	// this defer exists only to release the transaction on an early return.
@@ -187,23 +225,31 @@ func (p *Postgres) runMaintenance(ctx context.Context, fn func(ctx context.Conte
 
 	timeoutMS := strconv.FormatInt(maintenanceStatementTimeout.Milliseconds(), 10)
 	if _, err := tx.Exec(ctx, "select set_config('statement_timeout', $1, true)", timeoutMS); err != nil {
-		return nil, fmt.Errorf("store: raise statement timeout: %w", err)
+		return zero, fmt.Errorf("store: raise statement timeout: %w", err)
 	}
 
-	out, err := fn(ctx, sqlcgen.New(tx))
+	var acquired bool
+	if err := tx.QueryRow(ctx, "select pg_try_advisory_xact_lock($1)", lockKey).Scan(&acquired); err != nil {
+		return zero, fmt.Errorf("store: acquire maintenance lock: %w", err)
+	}
+	if !acquired {
+		return zero, nil
+	}
+
+	out, err := fn(ctx, tx)
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("store: commit maintenance tx: %w", err)
+		return zero, fmt.Errorf("store: commit maintenance tx: %w", err)
 	}
 	return out, nil
 }
 
 func (p *Postgres) EnsurePartitions(ctx context.Context, aheadMonths int) ([]string, error) {
 	start := time.Now()
-	names, err := p.runMaintenance(ctx, func(ctx context.Context, q *sqlcgen.Queries) ([]string, error) {
-		return q.EnsurePartitions(ctx, clampInt32(aheadMonths))
+	names, err := runMaintenanceLocked(ctx, p.pool, lockKeyPartitionMaintenance, func(ctx context.Context, tx pgx.Tx) ([]string, error) {
+		return sqlcgen.New(tx).EnsurePartitions(ctx, clampInt32(aheadMonths))
 	})
 	if err := observe("ensure_partitions", start, err); err != nil {
 		return nil, err
@@ -213,8 +259,8 @@ func (p *Postgres) EnsurePartitions(ctx context.Context, aheadMonths int) ([]str
 
 func (p *Postgres) DropExpiredPartitions(ctx context.Context, retention time.Duration) ([]string, error) {
 	start := time.Now()
-	names, err := p.runMaintenance(ctx, func(ctx context.Context, q *sqlcgen.Queries) ([]string, error) {
-		return q.DropExpiredPartitions(ctx, retention.Seconds())
+	names, err := runMaintenanceLocked(ctx, p.pool, lockKeyRetention, func(ctx context.Context, tx pgx.Tx) ([]string, error) {
+		return sqlcgen.New(tx).DropExpiredPartitions(ctx, retention.Seconds())
 	})
 	if err := observe("drop_expired_partitions", start, err); err != nil {
 		return nil, err
@@ -228,14 +274,40 @@ func (p *Postgres) DropExpiredPartitions(ctx context.Context, retention time.Dur
 // call makes forward progress instead of either outcome.
 const minDeleteBatch = 1
 
+// DeleteExpiredConversations removes a batch of expired conversations
+// together with the items and prefix blobs of their responses, in one
+// transaction, mirroring deleteResponseCascade's own shape: conversations
+// only cascades to responses at the schema level (migrations/00001_core_
+// schema.sql), so items and prefix blobs would otherwise survive their
+// conversation's deletion, reachable by response_id forever.
 func (p *Postgres) DeleteExpiredConversations(ctx context.Context, retention time.Duration, batch int) (int64, error) {
 	if batch < minDeleteBatch {
 		batch = minDeleteBatch
 	}
 	start := time.Now()
-	rows, err := p.q.DeleteExpiredConversations(ctx, sqlcgen.DeleteExpiredConversationsParams{
-		RetentionSeconds: retention.Seconds(),
-		RowLimit:         clampInt32(batch),
+	rows, err := runMaintenanceLocked(ctx, p.pool, lockKeyRetention, func(ctx context.Context, tx pgx.Tx) (int64, error) {
+		q := sqlcgen.New(tx)
+		ids, err := q.SelectExpiredConversationIDs(ctx, sqlcgen.SelectExpiredConversationIDsParams{
+			RetentionSeconds: retention.Seconds(),
+			RowLimit:         clampInt32(batch),
+		})
+		if err != nil {
+			return 0, fmt.Errorf("store: delete expired conversations: select candidates: %w", err)
+		}
+		if len(ids) == 0 {
+			return 0, nil
+		}
+		if _, err := q.DeleteItemsForConversations(ctx, ids); err != nil {
+			return 0, fmt.Errorf("store: delete expired conversations: delete items: %w", err)
+		}
+		if _, err := q.DeletePrefixBlobsForConversations(ctx, ids); err != nil {
+			return 0, fmt.Errorf("store: delete expired conversations: delete prefix blobs: %w", err)
+		}
+		deleted, err := q.DeleteConversationsByID(ctx, ids)
+		if err != nil {
+			return 0, fmt.Errorf("store: delete expired conversations: delete conversations: %w", err)
+		}
+		return deleted, nil
 	})
 	if err := observe("delete_expired_conversations", start, err); err != nil {
 		return 0, err

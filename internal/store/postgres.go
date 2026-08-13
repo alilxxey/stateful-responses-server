@@ -383,11 +383,18 @@ func chainEntriesFromRows(rows []sqlcgen.WalkResponseChainRow, maxDepth int) []C
 	return out
 }
 
+// FailStaleResponses runs under runMaintenanceLocked rather than directly on
+// p.q: it is a whole-table sweep with an UPDATE over an age predicate, the
+// exact shape most likely to exceed the pool-wide statement_timeout sized for
+// request-path queries, and it needs the same cross-replica exclusion the
+// other maintenance operations get from the same helper.
 func (p *Postgres) FailStaleResponses(ctx context.Context, olderThan time.Duration, cause json.RawMessage) ([]StaleResponse, error) {
 	start := time.Now()
-	rows, err := p.q.FailStaleResponses(ctx, sqlcgen.FailStaleResponsesParams{
-		Error:             cause,
-		StaleAfterSeconds: olderThan.Seconds(),
+	rows, err := runMaintenanceLocked(ctx, p.pool, lockKeyReaper, func(ctx context.Context, tx pgx.Tx) ([]sqlcgen.FailStaleResponsesRow, error) {
+		return sqlcgen.New(tx).FailStaleResponses(ctx, sqlcgen.FailStaleResponsesParams{
+			Error:             cause,
+			StaleAfterSeconds: olderThan.Seconds(),
+		})
 	})
 	if err := observe("fail_stale_responses", start, err); err != nil {
 		return nil, err

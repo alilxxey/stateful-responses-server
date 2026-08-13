@@ -39,20 +39,28 @@ type Querier interface {
 	CountJobsByState(ctx context.Context) ([]CountJobsByStateRow, error)
 	DeleteConversation(ctx context.Context, arg DeleteConversationParams) (int64, error)
 	DeleteConversationItem(ctx context.Context, arg DeleteConversationItemParams) (int64, error)
-	// srs_maintain_partitions() is deliberately not exposed here: it returns a two
-	// column table, which sqlc collapses into a single opaque value. It stays a psql
-	// and cron entry point; callers in Go use the two scalar functions above.
-	// conversations is not partitioned, so it needs row-level retention. Bounded by
-	// row_limit and driven from a subquery so one call never holds a long delete lock.
-	DeleteExpiredConversations(ctx context.Context, arg DeleteExpiredConversationsParams) (int64, error)
+	// responses.conversation_id cascades from this delete on its own (see
+	// migrations/00001_core_schema.sql); the two statements above must run first
+	// because once this commits there is no join left back to the responses that
+	// belonged to these conversations.
+	DeleteConversationsByID(ctx context.Context, ids []string) (int64, error)
 	DeleteFinishedJobs(ctx context.Context, retentionSeconds float64) (int64, error)
 	DeleteItem(ctx context.Context, arg DeleteItemParams) (int64, error)
+	// Cascade half of DeleteExpiredConversations (internal/store/postgres_rest.go):
+	// items and prefix_blobs carry no FK to conversations at all, only responses
+	// does (on delete cascade), so deleting a conversation without this and its
+	// sibling below leaves every item and prefix blob of its responses behind,
+	// reachable forever by response_id even though the conversation that reached
+	// them is gone. Same shape as DeleteResponse's own cascade, scoped to a batch
+	// of conversation ids instead of one response id.
+	DeleteItemsForConversations(ctx context.Context, conversationIds []string) (int64, error)
 	// Cascade half of DeleteResponse (internal/store/postgres.go): items are
 	// reachable by response_id and owner_id alone (ListItemsForResponses,
 	// ListResponseItems, ListInputItems), never through a join back to the
 	// responses row itself, so a response's own delete leaves every one of its
 	// item rows fully reachable forever unless this runs alongside it.
 	DeleteItemsForResponse(ctx context.Context, arg DeleteItemsForResponseParams) (int64, error)
+	DeletePrefixBlobsForConversations(ctx context.Context, conversationIds []string) (int64, error)
 	// Cascade half of DeleteResponse (internal/store/postgres.go). prefix_blobs
 	// carries no owner_id column (see PrefixStore's own doc comment in
 	// internal/store/store.go), so this statement is safe to run unconditionally
@@ -127,6 +135,14 @@ type Querier interface {
 	// Requeues work whose owner pod died while holding the row.
 	ReapStaleJobs(ctx context.Context, staleAfterSeconds float64) ([]ReapStaleJobsRow, error)
 	RescheduleJob(ctx context.Context, arg RescheduleJobParams) (int64, error)
+	// srs_maintain_partitions() is deliberately not exposed here: it returns a two
+	// column table, which sqlc collapses into a single opaque value. It stays a psql
+	// and cron entry point; callers in Go use the two scalar functions above.
+	// conversations is not partitioned, so it needs row-level retention. Bounded by
+	// row_limit so one call never holds a long delete lock; the caller re-invokes
+	// this to work through a larger backlog rather than this query growing its own
+	// limit unbounded.
+	SelectExpiredConversationIDs(ctx context.Context, arg SelectExpiredConversationIDsParams) ([]string, error)
 	// Update is a whole-metadata replace: the Responses contract updates via POST.
 	UpdateConversationMetadata(ctx context.Context, arg UpdateConversationMetadataParams) (Conversation, error)
 	UpdateResponseStatus(ctx context.Context, arg UpdateResponseStatusParams) (int64, error)
