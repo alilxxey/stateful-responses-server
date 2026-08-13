@@ -12,15 +12,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"sort"
 	"testing"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
 
 // --- fixture construction: reproduces render_test.go's hist/msg/reasoning/
@@ -1351,5 +1355,396 @@ func TestMaterialisedPrefixAnswerWinsOverADuplicateInNewInput(t *testing.T) {
 	}
 	if toolMessages != 2 {
 		t.Fatalf("tool message count after the duplicate = %d, want 2 (unchanged): the stale answer must not have rendered a second one", toolMessages)
+	}
+}
+
+// --- replay proved through the real HTTP layer, against a fake upstream
+// that keeps what it actually received ---
+
+// recordingUpstream stands up a fresh fakeupstream.Server behind a real
+// upstream.Client, via newFakeUpstream (harness_integration_test.go), and
+// hands back the fake itself alongside it. fakeupstream.Server already
+// keeps every request body it actually served (Requests/LastRequest); this
+// is the one source of truth the tests below compare against - what a real
+// HTTP round trip put on the wire, never what createSync or persist merely
+// intended to send.
+func recordingUpstream(t testing.TB) (*upstream.Client, *fakeupstream.Server) {
+	t.Helper()
+	fake := fakeupstream.Default()
+	client := newFakeUpstream(t, fake.ServeHTTP)
+	return client, fake
+}
+
+// decodeSentMessages reads the "messages" field a chat.completions upstream
+// request body carries out of one recorded fakeupstream.Request's own Body -
+// the literal bytes a real HTTP round trip sent, never t.Messages or
+// anything else the code under test itself computed.
+func decodeSentMessages(t testing.TB, body json.RawMessage) []translate.ChatMessage {
+	t.Helper()
+	var sent struct {
+		Messages []translate.ChatMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &sent); err != nil {
+		t.Fatalf("decode upstream request body: %v (raw=%s)", err, body)
+	}
+	return sent.Messages
+}
+
+// TestSecondTurnReplaysTheFirst drives two turns through the real HTTP
+// create endpoint - s.Handler(), never resolveHistory or createSync called
+// directly - and reads the second turn's own upstream request body back off
+// recordingUpstream's own log: the actual bytes a real fake upstream
+// received, not a copy of the request-building path re-run in isolation.
+// Waiting for the first turn's own prefix blob to land as a snapshot before
+// posting the follow-up is what makes the second turn's own history
+// resolution exercise finishTurn's real detached persistence write, rather
+// than racing it and passing only because items happened to still be there
+// as a fallback.
+func TestSecondTurnReplaysTheFirst(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	up, fake := recordingUpstream(t)
+	s := newIntegrationServer(t, db, up)
+	h := s.Handler()
+
+	const firstQuestion = "What is the capital of France?"
+	const secondQuestion = "And what is its population?"
+	const scriptedAnswer = "Hello" // fakeupstream's own textScenario fixture, not read off any response.
+
+	firstBody := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelText, firstQuestion)
+	rec1 := doJSON(t, h, http.MethodPost, "/v1/responses", firstBody, testBearer)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first turn status = %d, want 200 (body=%s)", rec1.Code, rec1.Body.String())
+	}
+	var resp1 translate.Response
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		blob, err := db.Store.GetPrefixBlob(ctx, resp1.ID)
+		return err == nil && blob.Kind == store.BlobSnapshot
+	})
+	blob1, err := db.Store.GetPrefixBlob(ctx, resp1.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(first turn): %v", err)
+	}
+	if blob1.Kind != store.BlobSnapshot {
+		t.Fatalf("first turn's own prefix blob kind = %v, want %v: a root turn always snapshots", blob1.Kind, store.BlobSnapshot)
+	}
+
+	secondBody := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelText, resp1.ID, secondQuestion)
+	rec2 := doJSON(t, h, http.MethodPost, "/v1/responses", secondBody, testBearer)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second turn status = %d, want 200 (body=%s)", rec2.Code, rec2.Body.String())
+	}
+	var resp2 translate.Response
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+	if resp2.PreviousResponseID == nil || *resp2.PreviousResponseID != resp1.ID {
+		t.Fatalf("second response PreviousResponseID = %v, want %q", resp2.PreviousResponseID, resp1.ID)
+	}
+
+	requests := fake.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("fake upstream received %d requests, want 2", len(requests))
+	}
+
+	got := decodeSentMessages(t, requests[1].Body)
+	want := translate.ConcatMessages(
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, firstQuestion)},
+			{Item: fxMsg(translate.ChatRoleAssistant, scriptedAnswer)},
+		}, translate.RenderOptions{}),
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, secondQuestion)},
+		}, translate.RenderOptions{}),
+	)
+	wantBytes, err := translate.MarshalMessages(want)
+	if err != nil {
+		t.Fatalf("MarshalMessages(want): %v", err)
+	}
+	gotBytes, err := translate.MarshalMessages(got)
+	if err != nil {
+		t.Fatalf("MarshalMessages(got): %v", err)
+	}
+	if !bytes.Equal(wantBytes, gotBytes) {
+		t.Fatalf("second turn's own upstream request body diverged from the first turn's own conversation plus its new input:\ngot  %s\nwant %s", gotBytes, wantBytes)
+	}
+
+	// The byte comparison above already proves the new input is the LAST
+	// element (it is the tail of the exact array just compared whole), but
+	// this states plainly, independent of that comparison, the three roles
+	// the upstream must have seen: first user, an assistant reply, the new
+	// user input last.
+	if len(got) != 3 {
+		t.Fatalf("second turn's own upstream request carried %d messages, want 3", len(got))
+	}
+	if got[0].Role != translate.ChatRoleUser || got[1].Role != translate.ChatRoleAssistant || got[2].Role != translate.ChatRoleUser {
+		t.Fatalf("second turn's own upstream request roles = [%s, %s, %s], want [user, assistant, user]", got[0].Role, got[1].Role, got[2].Role)
+	}
+
+	// Ground truth for WHY, not merely THAT: the follow-up's own history
+	// resolution actually took the fast, prefix-reuse path, not a fallback
+	// that happened to render the same bytes by coincidence.
+	full, err := s.resolveHistory(ctx, testOwner, &resp1.ID)
+	if err != nil {
+		t.Fatalf("resolveHistory: %v", err)
+	}
+	if !full.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = false, want true: the first turn's own prefix blob was confirmed a snapshot above")
+	}
+}
+
+// TestPrefixAndItemRebuildAgree closes a gap
+// TestPrefixAndItemRebuildAgreeByteForByte's own fixture cannot:
+// mustWritePrefixChain writes its prefix blobs directly through
+// st.PutPrefixBlob, using the same rendering calls savePrefix itself uses
+// but never savePrefix's own code path or a real finishTurn run. Here the
+// chain under test is whatever a real two-turn conversation - an
+// Instructions root turn, an upstream tool call answered by the client's
+// own next turn - actually produced through the real HTTP handler,
+// openTurn/finishTurn/savePrefix included, so resolveHistory's own
+// FromPrefix answer and rebuildFromItems's own independent read of the same
+// rows are checked against each other on the genuine path, not a stand-in
+// for it.
+func TestPrefixAndItemRebuildAgree(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	up, _ := recordingUpstream(t)
+	s := newIntegrationServer(t, db, up)
+	h := s.Handler()
+
+	const instructions = "Respond as a terse weather assistant."
+	const question = "What is the weather like in Paris right now?"
+	const toolOutput = "58F and sunny in Paris"
+
+	firstBody := fmt.Sprintf(`{"model":%q,"store":true,"instructions":%q,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelTools, instructions, question)
+	rec1 := doJSON(t, h, http.MethodPost, "/v1/responses", firstBody, testBearer)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first turn status = %d, want 200 (body=%s)", rec1.Code, rec1.Body.String())
+	}
+	var resp1 translate.Response
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+	var callID string
+	for _, item := range resp1.Output {
+		if item.Type == translate.ItemTypeFunctionCall && item.FunctionCall != nil {
+			callID = item.FunctionCall.CallID
+		}
+	}
+	if callID == "" {
+		t.Fatalf("first response carried no function_call item, want the scripted tool call: output=%+v", resp1.Output)
+	}
+
+	waitFor(t, func() bool {
+		blob, err := db.Store.GetPrefixBlob(ctx, resp1.ID)
+		return err == nil && blob.Kind == store.BlobSnapshot
+	})
+
+	secondBody := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":%q}]}`,
+		fakeupstream.ModelTools, resp1.ID, callID, toolOutput)
+	rec2 := doJSON(t, h, http.MethodPost, "/v1/responses", secondBody, testBearer)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second turn status = %d, want 200 (body=%s)", rec2.Code, rec2.Body.String())
+	}
+	var resp2 translate.Response
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		blob, err := db.Store.GetPrefixBlob(ctx, resp2.ID)
+		return err == nil && blob.Kind == store.BlobDelta
+	})
+	blob2, err := db.Store.GetPrefixBlob(ctx, resp2.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(second turn): %v", err)
+	}
+	if blob2.Kind != store.BlobDelta {
+		t.Fatalf("second turn's own prefix blob kind = %v, want %v: chain length 1 is well under SnapshotInterval, or this test is not exercising delta reconstruction at all", blob2.Kind, store.BlobDelta)
+	}
+
+	chain := mustWalkResponseChain(t, ctx, db.Store, testOwner, resp2.ID, 50)
+
+	viaPrefix, err := s.rebuildFromPrefix(ctx, chain)
+	if err != nil {
+		t.Fatalf("rebuildFromPrefix: %v", err)
+	}
+	if !viaPrefix.FromPrefix {
+		t.Fatal("rebuildFromPrefix.FromPrefix = false, want true: a real, hash-verified two-turn prefix chain was just written through the real HTTP handler")
+	}
+
+	viaItemsMessages, _, err := s.rebuildFromItems(ctx, testOwner, chain)
+	if err != nil {
+		t.Fatalf("rebuildFromItems: %v", err)
+	}
+
+	prefixBytes, err := translate.MarshalMessages(viaPrefix.Messages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(prefix path): %v", err)
+	}
+	itemsBytes, err := translate.MarshalMessages(viaItemsMessages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(items path): %v", err)
+	}
+	if !bytes.Equal(prefixBytes, itemsBytes) {
+		t.Fatalf("prefix and items rebuild diverged over a real HTTP-produced chain:\nprefix %s\nitems  %s", prefixBytes, itemsBytes)
+	}
+
+	full, err := s.resolveHistory(ctx, testOwner, &resp2.ID)
+	if err != nil {
+		t.Fatalf("resolveHistory: %v", err)
+	}
+	if !full.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = false, want true")
+	}
+	fullBytes, err := translate.MarshalMessages(full.Messages)
+	if err != nil {
+		t.Fatalf("MarshalMessages(resolveHistory): %v", err)
+	}
+	if !bytes.Equal(fullBytes, prefixBytes) {
+		t.Fatalf("resolveHistory diverged from rebuildFromPrefix's own bytes:\nresolveHistory %s\nrebuildFromPrefix %s", fullBytes, prefixBytes)
+	}
+
+	// Setup check: this fixture only proves the byte comparison above is not
+	// vacuous if the rendered conversation really does carry the Instructions
+	// message, the assistant's own tool call, and its answer - not merely a
+	// user/assistant text pair a trivial two-turn exchange would also
+	// produce identically on both paths.
+	var decoded []translate.ChatMessage
+	if err := json.Unmarshal(itemsBytes, &decoded); err != nil {
+		t.Fatalf("Unmarshal rendered conversation: %v", err)
+	}
+	if len(decoded) < 4 {
+		t.Fatalf("rendered conversation has only %d messages, want at least 4 (system, user, assistant tool-call, tool result): this property is meant to exercise a real tool-calling turn, not a trivial exchange", len(decoded))
+	}
+	if decoded[0].Role != translate.ChatRoleSystem {
+		t.Fatalf("rendered conversation's first message has role %q, want %q (the Instructions message)", decoded[0].Role, translate.ChatRoleSystem)
+	}
+	var haveTool bool
+	for _, m := range decoded {
+		if m.Role == translate.ChatRoleTool {
+			haveTool = true
+		}
+	}
+	if !haveTool {
+		t.Fatal("rendered conversation carries no tool-role message, want the tool call's own answer rendered")
+	}
+}
+
+// TestForeignPreviousResponseIdIs404 drives the real create endpoint, not
+// resolveHistory directly: a second tenant naming the first tenant's own
+// response id as previous_response_id must get 404 before generation ever
+// starts - proven here by the fake upstream never receiving that request at
+// all, not merely by the HTTP status - and the first tenant's own row must
+// read back untouched afterward. A version that instead silently started a
+// brand-new, empty conversation for the second tenant (rather than a hard
+// failure) would look like a model regression to whoever debugged it, not
+// like an access-control decision, which is why this checks that nothing
+// was generated at all, not only the status code.
+func TestForeignPreviousResponseIdIs404(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	up, fake := recordingUpstream(t)
+	s := newIntegrationServer(t, db, up)
+	h := s.Handler()
+
+	id := createOneTurn(t, h)
+	waitFor(t, func() bool {
+		got, err := db.Store.GetResponse(ctx, testOwner, id)
+		return err == nil && got.Status == store.StatusCompleted
+	})
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":"a different tenant's own follow-up"}]}`,
+		fakeupstream.ModelText, id)
+	rec := doJSON(t, h, http.MethodPost, "/v1/responses", body, otherBearer)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusNotFound, rec.Body.String())
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if env.Error.Param != nil {
+		t.Fatalf("error.param = %q, want null: a foreign id carries no field-specific signal, the same shape a genuinely missing one gets", *env.Error.Param)
+	}
+
+	if got := fake.RequestCount(); got != 1 {
+		t.Fatalf("fake upstream received %d requests, want exactly 1 (only the first tenant's own root turn): the rejected cross-tenant request must never reach the upstream", got)
+	}
+
+	still, err := db.Store.GetResponse(ctx, testOwner, id)
+	if err != nil {
+		t.Fatalf("GetResponse(testOwner, %s) after the foreign attempt: %v", id, err)
+	}
+	if still.Status != store.StatusCompleted {
+		t.Fatalf("testOwner's own row Status = %q after the foreign attempt, want %q: untouched", still.Status, store.StatusCompleted)
+	}
+}
+
+// --- WalkPrefixChain must never fan out ---
+
+// TestOneBlobPerResponse proves WalkPrefixChain's own recursive walk visits
+// each response in the chain exactly once: a fan-out bug in the recursive
+// query - a join that widens instead of following a single parent_id per
+// step - would show up here as either a wrong length or a response id
+// repeated in the result, not merely as wrong rendered bytes the way a
+// rendering-layer bug would surface.
+func TestOneBlobPerResponse(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	const owner = "owner-one-blob-per-response"
+
+	turns := standardConversation("oneblob")
+	mustStoreChain(t, ctx, db.Store, owner, turns)
+	mustWritePrefixChain(t, ctx, db.Store, turns, failOnDrift(t))
+	headID := turns[len(turns)-1].id
+
+	blobs, err := db.Store.WalkPrefixChain(ctx, headID, 50)
+	if err != nil {
+		t.Fatalf("WalkPrefixChain: %v", err)
+	}
+	if len(blobs) != len(turns) {
+		t.Fatalf("WalkPrefixChain returned %d blobs, want %d (one per turn): a fan-out walk would return more", len(blobs), len(turns))
+	}
+
+	seen := make(map[string]int, len(blobs))
+	order := make([]string, len(blobs))
+	for i, b := range blobs {
+		seen[b.ResponseID]++
+		order[i] = b.ResponseID
+	}
+	for id, count := range seen {
+		if count != 1 {
+			t.Fatalf("WalkPrefixChain returned response %q %d times, want exactly once: order=%v", id, count, order)
+		}
+	}
+
+	wantOrder := make([]string, len(turns))
+	for i, ft := range turns {
+		wantOrder[i] = ft.id
+	}
+	if len(order) != len(wantOrder) {
+		t.Fatalf("WalkPrefixChain response id order = %v, want %v", order, wantOrder)
+	}
+	for i := range wantOrder {
+		if order[i] != wantOrder[i] {
+			t.Fatalf("WalkPrefixChain response id order = %v, want %v (root-first apply order)", order, wantOrder)
+		}
+	}
+
+	if blobs[0].Kind != store.BlobSnapshot {
+		t.Fatalf("blobs[0].Kind = %v, want %v: the root turn's own blob", blobs[0].Kind, store.BlobSnapshot)
+	}
+	for i := 1; i < len(blobs); i++ {
+		if blobs[i].Kind != store.BlobDelta {
+			t.Fatalf("blobs[%d].Kind = %v, want %v: every non-root turn's own blob", i, blobs[i].Kind, store.BlobDelta)
+		}
 	}
 }
