@@ -241,11 +241,17 @@ func TestRunDoesNotAbandonAnInFlightTickOnShutdown(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var startedOnce sync.Once
+	var ctxErrAtRelease atomic.Value // error, possibly nil
 
 	fs := noopFakeStore()
 	fs.failStale = func(ctx context.Context, _ time.Duration, _ json.RawMessage) ([]store.StaleResponse, error) {
 		startedOnce.Do(func() { close(started) })
 		<-release
+		// Captured the instant this call is unblocked, well after the
+		// outer Run context was cancelled below: a non-detached context
+		// would already report ctx.Err() != nil here, which is exactly
+		// the "abandoned mid-call" shape this test exists to rule out.
+		ctxErrAtRelease.Store(errValue{ctx.Err()})
 		return nil, nil
 	}
 
@@ -320,7 +326,18 @@ func TestRunDoesNotAbandonAnInFlightTickOnShutdown(t *testing.T) {
 	if got := r.ActiveJobs(); got != 0 {
 		t.Fatalf("ActiveJobs() = %d after Run returned, want 0", got)
 	}
+
+	got, _ := ctxErrAtRelease.Load().(errValue)
+	if got.err != nil {
+		t.Fatalf("the tick's own context reported %v at the moment it unblocked, well after the outer Run context was cancelled: it was not detached from that cancellation", got.err)
+	}
 }
+
+// errValue wraps an error so it can be stored in an atomic.Value: the bare
+// error interface cannot round-trip a nil value through Store/Load
+// consistently, since atomic.Value requires every stored value to share one
+// concrete type.
+type errValue struct{ err error }
 
 // TestRunTickExecutionTimeoutBoundsAWedgedCall proves the other half of the
 // shutdown guarantee: a tick's own detached context is bounded, so a call
