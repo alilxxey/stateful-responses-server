@@ -6,12 +6,14 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/auth"
 	"github.com/stateful-responses/stateful-responses-server/internal/cache"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
@@ -78,6 +80,16 @@ type Deps struct {
 	Cache    *cache.Cache
 	Upstream *upstream.Client
 	Streams  *StreamGate
+	// Readiness is what AdminHandler serves at /readyz and what BeginShutdown
+	// flips unhealthy. Left nil, New builds a private one: every existing
+	// caller that never wires this - every test in this package included -
+	// keeps working exactly as before, since nothing about request handling
+	// depends on it, only BeginShutdown and AdminHandler do. cmd/server
+	// supplies its own, built before Postgres connects, so a background
+	// store's own check (attachStore's own doc comment) publishes into the
+	// same object AdminHandler answers from - not a second one this package
+	// would otherwise have to build independently and keep in step.
+	Readiness *obs.Readiness
 	// Sealer is nil when no reasoning seal key is configured, which turns
 	// sealed reasoning off end to end: include: ["reasoning.encrypted_content"]
 	// is still accepted, it simply never produces an encrypted_content
@@ -108,6 +120,13 @@ type Server struct {
 	// so shutdown can wait for them; a plain zero value is already usable,
 	// there is nothing for New to default.
 	persist *persistTracker
+	// shuttingDown gates createResponse (see shutdown.go): false, its zero
+	// value, is what every existing construction of a *Server - production
+	// and every test alike - must start as, since that is the only state in
+	// which this server has ever been able to accept a request. Only
+	// BeginShutdown ever sets it, and only ever to true, permanently, for
+	// the rest of this Server's life.
+	shuttingDown atomic.Bool
 }
 
 // defaultMaxChainDepth, defaultMaxHistoryItems and defaultPrefixWalkDepth
@@ -138,6 +157,9 @@ func New(deps Deps) *Server {
 	}
 	if deps.PrefixWalkDepth <= 0 {
 		deps.PrefixWalkDepth = defaultPrefixWalkDepth
+	}
+	if deps.Readiness == nil {
+		deps.Readiness = obs.NewReadiness()
 	}
 	return &Server{deps: deps, log: deps.Logger, persist: &persistTracker{}}
 }

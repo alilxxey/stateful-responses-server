@@ -152,6 +152,7 @@ func run() error {
 		Cache:            hot,
 		Upstream:         upstreamClient,
 		Streams:          streams,
+		Readiness:        readiness,
 		Sealer:           reasoningSealer,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		SnapshotInterval: cfg.Store.SnapshotInterval,
@@ -173,7 +174,7 @@ func run() error {
 
 	admin := &http.Server{
 		Addr:              cfg.AdminAddr,
-		Handler:           obs.AdminHandler(readiness),
+		Handler:           server.AdminHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -213,9 +214,11 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	// Readiness drops before anything else so the load balancer stops adding
-	// work while the streams already in flight run to their terminating event.
-	readiness.Set(false)
+	// Readiness drops and new requests are refused before anything else, so
+	// the load balancer stops adding work and any request that slips through
+	// anyway is turned away cleanly, while the streams already in flight run
+	// to their terminating event.
+	server.BeginShutdown()
 	stop()
 	log.Info("shutdown started",
 		slog.Int64("active_streams", streams.Active()),

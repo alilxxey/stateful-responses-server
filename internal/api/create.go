@@ -192,6 +192,9 @@ func jsonFieldPresent(raw json.RawMessage) bool {
 // the same point a defer registered here would, with the added benefit of
 // staying next to the emitter it is actually paired with.
 func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
+	if !s.shutdownGate(w) {
+		return
+	}
 	ownerID, bearer, ok := s.ownerFor(w, r)
 	if !ok {
 		return

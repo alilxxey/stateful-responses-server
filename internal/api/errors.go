@@ -101,3 +101,10 @@ func writeTooManyStreams(w http.ResponseWriter, retryAfter string) {
 		"Too many concurrent streams on this server. Retry shortly.",
 		ErrorTypeRateLimit, CodeRateLimitExceeded)
 }
+
+func writeShuttingDown(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	WriteError(w, http.StatusServiceUnavailable,
+		"The server is shutting down and is not accepting new requests.",
+		ErrorTypeServer, CodeServerError)
+}
