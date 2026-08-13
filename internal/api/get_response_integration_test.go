@@ -636,6 +636,18 @@ func TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncat
 // this server's own trouble, so it renders the same truthful 400 naming
 // previous_response_id that errChainBroken does, never the opaque 500 that
 // would tell a caller a retry might help.
+//
+// signalingStore/waitForFinishTurn, the same pattern
+// TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncated
+// above already uses, is required here for the same reason it is there: A's
+// and B's own terminal status write both run on finishTurn's detached
+// goroutine, off the request that already answered the client, so without
+// waiting for each one this test can name a turn as previous_response_id
+// before its own row has actually reached "completed" in Postgres. Under
+// enough concurrent load that race is real, not theoretical: it was
+// observed to make this exact test fail with the chain-broken 400 the
+// sibling test covers, naming a turn that "did not complete successfully",
+// instead of the chain-depth-exceeded 400 this test exists to prove.
 func TestCreateIntegrationChainDepthExceededAnswersTruthful400NotOpaque500(t *testing.T) {
 	db := testpg.Open(t)
 	_, upURL := startFakeUpstream(t)
@@ -649,16 +661,19 @@ func TestCreateIntegrationChainDepthExceededAnswersTruthful400NotOpaque500(t *te
 	if err != nil {
 		t.Fatalf("upstream.New: %v", err)
 	}
+	st := &signalingStore{Postgres: db.Store, done: make(chan struct{}, 8)}
 	s := New(Deps{
-		Auth: authenticator, Upstream: upClient, Store: storeHandleFor(db.Store), Streams: NewStreamGate(8),
+		Auth: authenticator, Upstream: upClient, Store: storeHandleFor(st), Streams: NewStreamGate(8),
 		MaxRequestBytes: testMaxRequestBytes, MaxChainDepth: 1, MaxHistoryItems: 1000, PrefixWalkDepth: 50,
 	})
 	hs := httptest.NewServer(s.Handler())
 	t.Cleanup(hs.Close)
 
 	respA := createResponseHTTP(t, hs.URL, goodBearer, fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"AAAA"}]}`, fakeupstream.ModelText))
+	st.waitForFinishTurn(t)
 	respB := createResponseHTTP(t, hs.URL, goodBearer, fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":"BBBB"}]}`,
 		fakeupstream.ModelText, respA.ID))
+	st.waitForFinishTurn(t)
 
 	body := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":"CCCC"}]}`, fakeupstream.ModelText, respB.ID)
 	status, raw := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, body)
