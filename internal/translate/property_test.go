@@ -257,7 +257,7 @@ func historyItemAtoms(items []HistoryItem) []string {
 		case it.Message != nil:
 			atoms = append(atoms, renderContentText(it.Message.Content))
 		case it.Reasoning != nil:
-			atoms = append(atoms, reasoningText(it.Reasoning))
+			atoms = append(atoms, ReasoningItemText(it.Reasoning))
 		case it.FunctionCall != nil:
 			atoms = append(atoms, it.FunctionCall.CallID, it.FunctionCall.Name, it.FunctionCall.Arguments)
 		case it.FunctionCallOutput != nil:

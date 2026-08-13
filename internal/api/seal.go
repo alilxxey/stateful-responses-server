@@ -2,7 +2,6 @@ package api
 
 import (
 	"log/slog"
-	"strings"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
@@ -18,6 +17,21 @@ import (
 // previous_response_id to carry the token's own originating response id
 // forward, so only the caller's own authenticated identity and the item id
 // it echoes back unchanged are guaranteed to still be known here.
+//
+// A token carries no notion of which conversation it was minted for beyond
+// that: the same owner can lift a token minted on one turn and echo it into
+// a turn with no server-side relationship to the first at all, and it still
+// opens. This is an accepted limit, not an oversight — it buys an attacker
+// nothing a same-owner replay into the SAME conversation would not already
+// buy them (this service has always accepted plaintext reasoning content
+// from a client's own input regardless), the tenancy boundary that actually
+// matters is enforced by ownerID above, and there is no value the Responses
+// input schema gives a client anywhere to echo a stronger binding back
+// through even if this package wanted one. A token also carries no expiry:
+// it stays replayable for as long as its key id remains configured, and key
+// rotation (config.Reasoning.ActiveSealKey) is the only revocation this
+// feature offers. Both are deliberate scope decisions for this milestone,
+// not gaps left by accident.
 func (s *Server) unsealOpen(ownerID string) func(itemID, token string) ([]byte, error) {
 	if s.deps.Sealer == nil {
 		return nil
@@ -27,6 +41,60 @@ func (s *Server) unsealOpen(ownerID string) func(itemID, token string) ([]byte, 
 	}
 }
 
+// sealReasoningItem seals r's own text under ownerID and returns a FRESH
+// *translate.ReasoningItem carrying the token, with BOTH Content and
+// Summary cleared — never r itself, and never a partial redaction that
+// clears one but not the other.
+//
+// # Why Summary is cleared, not merely Content
+//
+// A CLIENT INTEGRATOR READING THIS: when sealing is active, a reasoning
+// item's summary is empty. This is deliberate, not a bug to route around.
+// In the API this service's wire shape imitates, a reasoning item's summary
+// is a genuinely SUMMARISED artefact, distinct from the encrypted field,
+// and safe to show a client regardless of storage settings. That
+// distinction does not hold here: this service has no summariser at all
+// (see accumulator.go's "THE TWO REASONING FAMILIES" section) — every
+// reasoning fragment is written into the summary builder and the content
+// builder identically, so Summary is a verbatim copy of the same text
+// Content holds, not an abbreviation of it. Clearing Content while leaving
+// Summary in place would hand a client the exact plaintext chain of thought
+// the token exists to keep off the wire, sitting in the very same JSON
+// object as its own ciphertext — the confidentiality property sealing
+// exists to provide would not merely be weakened, it would not exist at
+// all. There is no invented summariser here to close that gap with: a
+// client that renders "thinking…" from summary sees nothing for a sealed
+// turn, and that silence is the correct, intended trade for a token this
+// service is willing to hand back at all.
+//
+// ok is false, with item left nil, whenever there is no text worth sealing
+// (r accumulated no Content at all — see translate.ReasoningItemText) or
+// Seal itself failed (unreachable outside a broken entropy source; see
+// Sealer.Seal's own doc comment). Either way the caller keeps whatever it
+// already had rather than substituting a half-built item.
+func (s *Server) sealReasoningItem(r *translate.ReasoningItem, ownerID string) (item *translate.ReasoningItem, ok bool) {
+	text := translate.ReasoningItemText(r)
+	if text == "" {
+		return nil, false
+	}
+
+	token, err := s.deps.Sealer.Seal(sealed.AAD(ownerID, r.ID), []byte(text))
+	if err != nil {
+		// Only a crypto/rand failure reaches here (see internal/sealed's
+		// own doc comment on Seal); this is this service's own trouble, not
+		// the caller's, so the item is left sealed-less rather than failing
+		// a turn the client otherwise received cleanly.
+		s.log.Error("seal reasoning: seal failed", slog.String("item_id", r.ID), slog.Any("error", err))
+		return nil, false
+	}
+
+	clone := *r
+	clone.Content = nil
+	clone.Summary = nil
+	clone.EncryptedContent = &token
+	return &clone, true
+}
+
 // sealReasoningOutput returns resp unchanged whenever there is nothing to
 // seal: no sealer configured, the client never asked for
 // reasoning.encrypted_content, or this turn simply produced no reasoning —
@@ -34,18 +102,18 @@ func (s *Server) unsealOpen(ownerID string) func(itemID, token string) ([]byte, 
 // checks above.
 //
 // Otherwise it returns a Response whose Output is a FRESH slice, and whose
-// sealed reasoning items are FRESH *translate.ReasoningItem values, never
-// the same slice or the same pointers resp.Output already holds. That
-// independence is load-bearing, not style: resp.Output is built from the
-// exact same items a caller is about to persist as this turn's own stored
-// history (create_sync.go's translateCompletion and create_stream.go's
-// streamOutcome both pass that slice to persistTurnOutcomeSync/finishTurn
-// separately from resp itself), and the stored copy must keep its own
-// plaintext Content — a store:true replay, and this same conversation's own
-// next-turn prefix cache, both still need it. Mutating a reasoning item's
-// Content in place to strip it for the wire response would strip it from
-// the stored row too, since they are, until this function runs, the exact
-// same struct.
+// sealed reasoning items are FRESH *translate.ReasoningItem values (via
+// sealReasoningItem), never the same slice or the same pointers resp.Output
+// already holds. That independence is load-bearing, not style: resp.Output
+// is built from the exact same items a caller is about to persist as this
+// turn's own stored history (create_sync.go's translateCompletion and
+// create_stream.go's streamOutcome both pass that slice to
+// persistTurnOutcomeSync/finishTurn separately from resp itself), and the
+// stored copy must keep its own plaintext Content and Summary — a
+// store:true replay, and this same conversation's own next-turn prefix
+// cache, both still need them. Mutating a reasoning item's fields in place
+// to strip them for the wire response would strip them from the stored row
+// too, since they are, until this function runs, the exact same struct.
 func (s *Server) sealReasoningOutput(resp *translate.Response, ownerID string, wantsSeal bool) *translate.Response {
 	if !wantsSeal || s.deps.Sealer == nil || len(resp.Output) == 0 {
 		return resp
@@ -58,31 +126,11 @@ func (s *Server) sealReasoningOutput(resp *translate.Response, ownerID string, w
 		if item.Reasoning == nil {
 			continue
 		}
-		text := reasoningPlaintext(item.Reasoning)
-		if text == "" {
+		sealedItem, ok := s.sealReasoningItem(item.Reasoning, ownerID)
+		if !ok {
 			continue
 		}
-
-		aad := sealed.AAD(ownerID, item.Reasoning.ID)
-		token, err := s.deps.Sealer.Seal(aad, []byte(text))
-		if err != nil {
-			// Only a crypto/rand failure reaches here (see internal/sealed's
-			// own doc comment on Seal); this is this service's own trouble,
-			// not the caller's, so the item is left sealed-less rather than
-			// failing a turn the client otherwise received cleanly.
-			s.log.Error("seal reasoning output: seal failed",
-				slog.String("item_id", item.Reasoning.ID), slog.Any("error", err))
-			continue
-		}
-
-		clone := *item.Reasoning
-		// Content is the raw reasoning text the token exists to replace on
-		// the wire: sending both would let a client that persists its own
-		// full item objects for replay keep the exact plaintext this
-		// mechanism is here to keep out of that store.
-		clone.Content = nil
-		clone.EncryptedContent = &token
-		out[i] = translate.Item{Type: item.Type, Reasoning: &clone}
+		out[i] = translate.Item{Type: item.Type, Reasoning: sealedItem}
 		sealedAny = true
 	}
 	if !sealedAny {
@@ -94,15 +142,79 @@ func (s *Server) sealReasoningOutput(resp *translate.Response, ownerID string, w
 	return &result
 }
 
-// reasoningPlaintext concatenates a reasoning item's own text fragments,
-// mirroring internal/translate's own (unexported) reasoningText exactly:
-// the two must agree, since the stored path renders history through that
-// function and the sealed path must produce byte-identical prompts once
-// its own token is later opened and replayed.
-func reasoningPlaintext(r *translate.ReasoningItem) string {
-	var b strings.Builder
-	for _, part := range r.Content {
-		b.WriteString(part.Text)
+// sealStreamEvent seals or redacts one streaming event's own reasoning
+// plaintext when sealing is active for this turn: the identical
+// wantsSeal-and-configured-Sealer gate sealReasoningOutput uses, so a turn
+// that never asked for encrypted_content streams exactly as it always has.
+// Every event family that can carry a reasoning fragment is a case in the
+// switch below — the two delta families, both "done" families, the summary
+// part family, and the item snapshot embedded in
+// output_item.added/output_item.done — so a family this function does not
+// yet know about falls through to the default case, unchanged, rather than
+// silently matching a case it does not belong to.
+//
+// # response.output_item.done is where the real token is minted
+//
+// closeReasoning (accumulator.go) only ever fires once a reasoning item's
+// own text has stopped growing, so by the time output_item.done fires for
+// it, sealReasoningItem has everything it needs to mint a genuine,
+// immediately usable token — not merely to redact. That matters beyond
+// symmetry with the non-streaming path: a real SDK's own local item store
+// is built from output_item.done, not from the terminal response.completed
+// snapshot, so a token that only appeared later would leave a streaming
+// client with an item it can still see (however redacted) but can never
+// actually replay — dead, not merely delayed. Every sibling event in the
+// SAME closing batch — reasoning_summary_text.done,
+// reasoning_summary_part.done, reasoning_text.done — carries that identical
+// plaintext a moment earlier on the way to the same fate and is blanked,
+// not sealed: none of those payloads has a field to carry a token in, and
+// blanking is what keeps the plaintext its own sibling event is about to
+// encrypt from having already reached the client one frame earlier.
+// output_item.added and every delta already carry no complete text of
+// their own (the item opens empty; a delta is one in-flight fragment, never
+// the whole), so routing them through here is a no-op today and a
+// correctness backstop against a future accumulator change that pre-fills
+// either one.
+func (s *Server) sealStreamEvent(ev translate.Event, ownerID string, wantsSeal bool) translate.Event {
+	if !wantsSeal || s.deps.Sealer == nil {
+		return ev
 	}
-	return b.String()
+	switch p := ev.Payload.(type) {
+	case translate.OutputItemPayload:
+		if p.Item.Reasoning == nil {
+			return ev
+		}
+		sealedItem, ok := s.sealReasoningItem(p.Item.Reasoning, ownerID)
+		if !ok {
+			// Nothing accumulated yet (output_item.added, or an item that
+			// closed carrying no text at all): the item already carries no
+			// plaintext to redact.
+			return ev
+		}
+		p.Item = translate.Item{Type: p.Item.Type, Reasoning: sealedItem}
+		ev.Payload = p
+		return ev
+	case translate.ReasoningSummaryPartPayload:
+		p.Part.Text = ""
+		ev.Payload = p
+		return ev
+	case translate.ReasoningSummaryTextDeltaPayload:
+		p.Delta = ""
+		ev.Payload = p
+		return ev
+	case translate.ReasoningSummaryTextDonePayload:
+		p.Text = ""
+		ev.Payload = p
+		return ev
+	case translate.ReasoningTextDeltaPayload:
+		p.Delta = ""
+		ev.Payload = p
+		return ev
+	case translate.ReasoningTextDonePayload:
+		p.Text = ""
+		ev.Payload = p
+		return ev
+	default:
+		return ev
+	}
 }

@@ -295,7 +295,7 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 			// UI-facing event family and is never part of the prompt, so a
 			// summary-only item (Content empty) contributes no text and
 			// must not open an otherwise-empty pending message on its own.
-			if text := reasoningText(item.Reasoning); text != "" {
+			if text := ReasoningItemText(item.Reasoning); text != "" {
 				pending.open = true
 				pending.reasoning.WriteString(text)
 			}
@@ -399,11 +399,19 @@ func RenderMessages(items []HistoryItem, opts RenderOptions) []ChatMessage {
 	return out
 }
 
-// reasoningText concatenates a reasoning item's own text fragments, the
+// ReasoningItemText concatenates a reasoning item's own text fragments, the
 // ones RenderMessages actually replays. It is empty whenever the item only
 // carries a Summary, the standard shape when the upstream engine does not
 // expose its raw thinking text back to this service.
-func reasoningText(r *ReasoningItem) string {
+//
+// Exported so a caller outside this package that needs the same plaintext
+// this function feeds into the rendered prompt - internal/api's own sealing
+// wiring is the one that exists today - reads it through this single
+// implementation rather than keeping its own copy of the concatenation
+// rule. Two divergent copies is exactly how a caller could seal one string
+// while the stored/replayed path renders a different one from the same
+// item, silently.
+func ReasoningItemText(r *ReasoningItem) string {
 	var b strings.Builder
 	for _, part := range r.Content {
 		b.WriteString(part.Text)

@@ -360,6 +360,17 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 	// never calls Close - the statement right after it does, strictly
 	// after every stream.Next() call above has already returned false. No
 	// chunk this loop ever feeds Ingest can therefore reach that state.
+	//
+	// Every event acc produces, in this loop and in the closing batch
+	// below, passes through sealStreamEvent before emit ever sees it: the
+	// accumulator's own reasoning events carry real plaintext the instant
+	// they are built, deltas included, so sealing only the terminal
+	// response.completed snapshot (as create_sync.go's non-streaming
+	// sibling does with sealReasoningOutput alone) would leave every one of
+	// those earlier frames leaking the exact text a client asked this
+	// service not to hand back. See sealStreamEvent's own doc comment for
+	// which event families that covers and why response.output_item.done
+	// is where the real token gets minted, not merely redacted.
 	var ingestErr error
 readLoop:
 	for stream.Next() {
@@ -370,6 +381,7 @@ readLoop:
 		}
 		events, err := acc.Ingest(chunk)
 		for _, ev := range events {
+			ev = s.sealStreamEvent(ev, ownerID, t.Req.WantsReasoningEncryptedContent)
 			if !emit(ev.Type, ev.Payload) {
 				break readLoop
 			}
@@ -394,6 +406,7 @@ readLoop:
 		s.log.Error("create streaming: accumulator close", slog.String("response_id", t.ID), slog.Any("error", closeErr))
 	}
 	for _, ev := range closingEvents {
+		ev = s.sealStreamEvent(ev, ownerID, t.Req.WantsReasoningEncryptedContent)
 		if !emit(ev.Type, ev.Payload) {
 			break
 		}

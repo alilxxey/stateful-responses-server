@@ -13,6 +13,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -115,12 +116,21 @@ func TestEncryptedContentAbsentWithoutInclude(t *testing.T) {
 // TestEncryptedContentPresentWithInclude is the positive case: a sealer
 // configured, the client asking for it, on a request that also happens to
 // carry store:true (proving sealing is gated on include, not on
-// store:false — a client can legitimately want both). It checks the same
-// three things TestEncryptedContentAbsentWithoutInclude's negative
-// counterpart checks, the value each field actually holds, not merely
-// whether a key is present: a real token shape, a preserved summary, and
-// the raw content stripped so the wire response never hands back both the
-// opaque replacement and the plaintext it exists to replace.
+// store:false — a client can legitimately want both). It checks a real
+// token shape, AND — this is the confidentiality property the feature
+// exists for, not a cosmetic detail — that neither content nor summary
+// carries the plaintext reasoning text anywhere in the response body.
+// This service mirrors every reasoning fragment into both fields
+// identically (there is no separate summariser), so a summary field left
+// populated would hand the client the exact chain of thought the token
+// exists to keep off the wire, defeating the whole feature; see
+// sealReasoningItem's own doc comment for the full reasoning. A sealed
+// item's summary is therefore empty, not merely absent, and that is
+// checked directly against the known plaintext rather than only against
+// "is the array non-empty" (an empty array read as "no summary content" is
+// exactly as compatible with a real, non-empty-but-different summary a
+// future summariser might one day add — this assertion must survive that
+// change too).
 func TestEncryptedContentPresentWithInclude(t *testing.T) {
 	db := testpg.Open(t)
 	h := newSealedIntegrationServer(t, db.Store, newFakeUpstream(t, fakeReasoningHandler), testSealer(t)).Handler()
@@ -132,6 +142,10 @@ func TestEncryptedContentPresentWithInclude(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
+	const plaintext = "Considering the request before answering."
+	if strings.Contains(rec.Body.String(), plaintext) {
+		t.Fatalf("the sealed response body contains the plaintext reasoning text in the clear: %s", rec.Body.String())
+	}
 	for _, item := range reasoningItems(t, rec.Body.Bytes()) {
 		tok, _ := item["encrypted_content"].(string)
 		if tok == "" {
@@ -140,10 +154,10 @@ func TestEncryptedContentPresentWithInclude(t *testing.T) {
 		if !strings.HasPrefix(tok, "k1.") {
 			t.Fatalf("token %q must carry the active key id prefix so rotation stays readable", tok)
 		}
-		// The plaintext summary the user sees is unchanged by sealing.
-		summary, _ := item["summary"].([]any)
-		if len(summary) == 0 {
-			t.Fatalf("sealing must not strip the human-readable summary: %v", item)
+		if summary, ok := item["summary"]; !ok {
+			t.Fatalf("sealed reasoning item carries no summary key at all, want an explicit empty array: %v", item)
+		} else if arr, _ := summary.([]any); len(arr) != 0 {
+			t.Fatalf("sealed reasoning item's summary is not empty: %v", summary)
 		}
 		if content, ok := item["content"]; ok {
 			t.Fatalf("sealed reasoning item still carries raw content on the wire: %v", content)
@@ -348,9 +362,189 @@ func TestSealingDoesNotCorruptStoredReasoningContent(t *testing.T) {
 	}
 }
 
+// --- the streaming path: every reasoning-carrying event, not only the
+// terminal one, must never carry plaintext once sealing is active, and the
+// event a real SDK actually builds its item store from must carry a real,
+// openable token. ---
+
+// TestStreamingEncryptedContentLeaksNoPlaintextAnywhereInTheStream drives a
+// real streaming turn with sealing active and scans the ENTIRE raw SSE
+// body — not one named event, every frame the accumulator ever produced —
+// for the known plaintext reasoning text. Before sealStreamEvent existed,
+// this failed: the same accumulator that eventually feeds the terminal,
+// correctly-sealed response.completed snapshot also streams
+// reasoning_summary_text.delta/done, reasoning_text.delta/done and
+// reasoning_summary_part.added/done frames as the turn runs, all carrying
+// the identical plaintext in the clear, well before sealing on the
+// terminal snapshot alone would ever run.
+func TestStreamingEncryptedContentLeaksNoPlaintextAnywhereInTheStream(t *testing.T) {
+	db := testpg.Open(t)
+	h := newSealedIntegrationServer(t, db.Store, newFakeUpstream(t, fakeReasoningHandler), testSealer(t)).Handler()
+
+	rec := doJSON(t, h, http.MethodPost, "/v1/responses",
+		fmt.Sprintf(`{"model":%q,"input":"hi","store":true,"stream":true,"include":[%q]}`,
+			fakeupstream.ModelReasoning, translate.IncludeReasoningEncryptedContent),
+		testBearer)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	body := rec.Body.String()
+	const plaintext = "Considering the request before answering."
+	if strings.Contains(body, plaintext) {
+		t.Fatalf("the raw SSE stream contains the plaintext reasoning text in the clear:\n%s", body)
+	}
+
+	frames := parseSSE(t, body)
+	assertStreamContract(t, frames)
+
+	// A stream that happened to never mention reasoning at all would also
+	// pass the plaintext-absence check above, for the wrong reason: prove
+	// sealing actually ran, on the specific event a real SDK's own item
+	// store is built from (response.output_item.done — see
+	// sealStreamEvent's own doc comment for why that event specifically
+	// matters) and on the terminal snapshot.
+	var sawItemDoneToken, sawTerminalToken bool
+	for _, f := range frames {
+		if f.Type == translate.EventOutputItemDone {
+			if raw, ok := f.Fields["item"]; ok {
+				var item map[string]any
+				if err := json.Unmarshal(raw, &item); err == nil && item["type"] == "reasoning" {
+					if tok, _ := item["encrypted_content"].(string); tok != "" {
+						sawItemDoneToken = true
+					}
+					if _, hasContent := item["content"]; hasContent {
+						t.Fatalf("response.output_item.done still carries raw content on a reasoning item: %v", item)
+					}
+					if summary, hasSummary := item["summary"].([]any); hasSummary && len(summary) != 0 {
+						t.Fatalf("response.output_item.done still carries a non-empty summary on a sealed reasoning item: %v", item)
+					}
+				}
+			}
+		}
+		if respRaw, ok := f.Fields["response"]; ok {
+			var respFields map[string]json.RawMessage
+			if err := json.Unmarshal(respRaw, &respFields); err == nil {
+				if strings.Contains(string(respFields["output"]), "encrypted_content") {
+					sawTerminalToken = true
+				}
+			}
+		}
+	}
+	if !sawItemDoneToken {
+		t.Fatal("no response.output_item.done event carried a reasoning item with encrypted_content: a real SDK builds its item store from that event, so the token must reach it, not only the terminal snapshot")
+	}
+	if !sawTerminalToken {
+		t.Fatal("the terminal response snapshot's own output array never carried encrypted_content")
+	}
+}
+
+// TestStreamingNeverSealsMutantWouldFailHere is intentionally the same
+// scenario as TestStreamingEncryptedContentLeaksNoPlaintextAnywhereInTheStream
+// with one addition: it asserts the plaintext-absence property on its own,
+// in isolation, so removing sealStreamEvent's own call sites in
+// create_stream.go — deleting the seal step from the streaming path
+// entirely, as opposed to any narrower regression — fails exactly this
+// test for exactly that reason, independent of whatever else changed.
+func TestStreamingNeverSealsMutantWouldFailHere(t *testing.T) {
+	db := testpg.Open(t)
+	h := newSealedIntegrationServer(t, db.Store, newFakeUpstream(t, fakeReasoningHandler), testSealer(t)).Handler()
+
+	rec := doJSON(t, h, http.MethodPost, "/v1/responses",
+		fmt.Sprintf(`{"model":%q,"input":"hi","store":true,"stream":true,"include":[%q]}`,
+			fakeupstream.ModelReasoning, translate.IncludeReasoningEncryptedContent),
+		testBearer)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "Considering the request before answering.") {
+		t.Fatal("a streaming turn with sealing active must never carry the plaintext reasoning text anywhere on the wire")
+	}
+}
+
+// TestStreamingSealingDoesNotCorruptStoredReasoningContent is
+// TestSealingDoesNotCorruptStoredReasoningContent for the streaming path:
+// sealStreamEvent mutates the Item embedded in each event's own payload,
+// which snapshotItem (accumulator.go) already builds as an independent
+// copy per call site, so sealing an event's own item must never reach the
+// SEPARATE snapshot acc.Items() later returns for persistence. A store:true
+// streaming turn that also asks for encrypted_content is continued through
+// previous_response_id, this service's own server-side replay path, which
+// only works at all if the stored row still holds the real reasoning text.
+func TestStreamingSealingDoesNotCorruptStoredReasoningContent(t *testing.T) {
+	db := testpg.Open(t)
+	fake := fakeupstream.Default()
+	h := newSealedIntegrationServer(t, db.Store, newFakeUpstream(t, fake.ServeHTTP), testSealer(t)).Handler()
+
+	rec1 := doJSON(t, h, http.MethodPost, "/v1/responses",
+		fmt.Sprintf(`{"model":%q,"input":"hi","store":true,"stream":true,"include":[%q]}`,
+			fakeupstream.ModelReasoning, translate.IncludeReasoningEncryptedContent),
+		testBearer)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1: status = %d: %s", rec1.Code, rec1.Body.String())
+	}
+	frames := parseSSE(t, rec1.Body.String())
+	assertStreamContract(t, frames)
+	terminator := frames[len(frames)-2]
+	respRaw, ok := terminator.Fields["response"]
+	if !ok {
+		t.Fatalf("terminator %q carries no response field", terminator.Type)
+	}
+	var resp1 translate.Response
+	if err := json.Unmarshal(respRaw, &resp1); err != nil {
+		t.Fatalf("decode terminal response: %v", err)
+	}
+
+	rec2 := doJSON(t, h, http.MethodPost, "/v1/responses",
+		fmt.Sprintf(`{"model":%q,"input":"and now?","store":true,"previous_response_id":%q}`,
+			fakeupstream.ModelReasoning, resp1.ID),
+		testBearer)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2: status = %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	last, ok := fake.LastRequest()
+	if !ok {
+		t.Fatal("fake upstream received no second request")
+	}
+	got := chatRequestReasoningContent(t, last.Body)
+	const want = "Considering the request before answering."
+	if got != want {
+		t.Fatalf("turn 2 upstream reasoning_content = %q, want %q: sealing turn 1's streaming events corrupted the stored row this replay depends on", got, want)
+	}
+}
+
 // --- the functional requirement itself: a store:false client that gets
 // sealed reasoning back and replays it must produce the exact same
 // upstream prompt a store:true turn's own server-side replay would. ---
+
+// chatRequestMessages decodes body as the chat.completions request this
+// service sent upstream and returns its own "messages" field verbatim —
+// the FULL rendered array, not one field pulled out of it. A caller
+// compares this wholesale between two paths precisely because a divergence
+// in message order, role, tool calls, or any other rendered field would be
+// invisible to a check that only inspects one named field (see
+// chatRequestReasoningContent below) but is exactly what "the two paths
+// produce the same conversation" has to mean to be a meaningful claim.
+// Byte-for-byte comparison is legitimate here, not merely convenient: this
+// service already depends on its own chat message rendering being
+// deterministic (render.go's PromptHash is built on exactly that
+// assumption), so two renders of what is, by construction, the identical
+// conversation must produce identical bytes or something in the render
+// pipeline itself has a determinism bug this test should also catch.
+func chatRequestMessages(t *testing.T, body json.RawMessage) json.RawMessage {
+	t.Helper()
+	var decoded struct {
+		Messages json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("decode upstream chat request: %v: %s", err, body)
+	}
+	if len(decoded.Messages) == 0 {
+		t.Fatalf("upstream chat request carries no messages field at all: %s", body)
+	}
+	return decoded.Messages
+}
 
 // chatRequestReasoningContent decodes body as the chat.completions request
 // this service sent upstream and returns the assistant message's own
@@ -387,7 +581,12 @@ func chatRequestReasoningContent(t *testing.T, body json.RawMessage) string {
 // SDK would have kept from turn one (its own sealed reasoning item and the
 // assistant's text) as the whole of turn two's input — and asserts the
 // chat.completions request BOTH turn twos actually sent upstream carried
-// the identical reasoning_content, byte for byte.
+// the SAME FULL RENDERED MESSAGES ARRAY, byte for byte, not merely the same
+// reasoning_content field. Comparing one field would pass on a divergence
+// in message order, role, or any other rendered field between the two
+// paths; comparing the whole array is the assertion that actually proves
+// the two paths produce the same conversation, which is this test's own
+// name.
 func TestSealedReplayProducesSameConversationAsStoredPath(t *testing.T) {
 	db := testpg.Open(t)
 
@@ -425,6 +624,7 @@ func TestSealedReplayProducesSameConversationAsStoredPath(t *testing.T) {
 	if storedReasoning == "" {
 		t.Fatalf("stored path turn 2 sent no reasoning_content upstream at all: %s", storedReq.Body)
 	}
+	storedMessages := chatRequestMessages(t, storedReq.Body)
 
 	// --- sealed store:false path: turn one asks for encrypted_content and
 	// gets one back since nothing is stored server-side; turn two's whole
@@ -487,5 +687,13 @@ func TestSealedReplayProducesSameConversationAsStoredPath(t *testing.T) {
 	if sealedReasoning != storedReasoning {
 		t.Fatalf("sealed replay produced a different upstream prompt than the stored path:\n sealed = %q\n stored = %q",
 			sealedReasoning, storedReasoning)
+	}
+
+	// The assertion that actually proves the two paths produce the same
+	// conversation: the full rendered messages array, not one field of it.
+	sealedMessages := chatRequestMessages(t, sealedReq.Body)
+	if !bytes.Equal(sealedMessages, storedMessages) {
+		t.Fatalf("sealed replay's own rendered messages array differs from the stored path's:\n sealed = %s\n stored = %s",
+			sealedMessages, storedMessages)
 	}
 }
