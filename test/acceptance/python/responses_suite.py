@@ -1,7 +1,6 @@
 import json
 import os
 import sys
-import time
 import unittest
 
 import openai
@@ -20,8 +19,6 @@ MODEL_REASONING = "fake-reasoning"
 MODEL_INLINE_THINK = "fake-inline-think"
 MODEL_TOOLS = "fake-tools"
 MODEL_LENGTH = "fake-length"
-
-TERMINAL_STATUSES = ("completed", "incomplete", "failed")
 
 # The number of unittest.TestCase methods this file defines. main() checks
 # the loader actually collected this many before running anything: a suite
@@ -57,31 +54,6 @@ def make_client(api_key=None):
     )
 
 
-def wait_for_terminal_status(client, response_id, timeout=5.0, interval=0.02):
-    """Poll GET /v1/responses/{id} until its status is no longer in-flight.
-
-    A turn's response row is written synchronously before create() answers,
-    but that row's own output items and final status land through a
-    goroutine detached from the request that already returned - a GET
-    issued immediately afterward can genuinely still observe the
-    in-progress row create() itself wrote. Polling the real status is the
-    deterministic way to wait that out: a fixed sleep would only trade a
-    rare failure for the appearance of one.
-    """
-    deadline = time.monotonic() + timeout
-    last = None
-    while True:
-        last = client.responses.retrieve(response_id)
-        if last.status in TERMINAL_STATUSES:
-            return last
-        if time.monotonic() >= deadline:
-            raise AssertionError(
-                "response %s did not reach a terminal status within %.1fs; "
-                "last observed status was %r" % (response_id, timeout, last.status)
-            )
-        time.sleep(interval)
-
-
 class ResponsesSuite(unittest.TestCase):
     def setUp(self):
         self.client = make_client()
@@ -95,10 +67,9 @@ class ResponsesSuite(unittest.TestCase):
         self.assertEqual(resp.status, "completed")
         self.assertEqual(resp.output_text, "Hello")
 
-        # A production defect once shipped a 449 character response id; a
-        # client whose own id column is bounded to 64 characters made every
-        # later reference to that turn unresolvable. Both properties of the
-        # fix are asserted directly, not inferred from one another.
+        # A client whose own id column is bounded to 64 characters cannot
+        # store a longer one; both the prefix and the length ceiling are
+        # asserted directly here, not inferred from one another.
         self.assertTrue(resp.id.startswith("resp_"), resp.id)
         self.assertLessEqual(len(resp.id), 64, resp.id)
 
@@ -115,7 +86,10 @@ class ResponsesSuite(unittest.TestCase):
             input=[{"role": "user", "content": "retrieve me please"}],
         )
 
-        retrieved = wait_for_terminal_status(self.client, created.id)
+        # A store:true response is durably written before create() answers,
+        # so retrieving it immediately, with no wait, must already reflect
+        # exactly what create() itself just reported.
+        retrieved = self.client.responses.retrieve(created.id)
         self.assertEqual(retrieved.id, created.id)
         self.assertEqual(retrieved.status, "completed")
         self.assertEqual(retrieved.output_text, "Hello")
@@ -147,7 +121,10 @@ class ResponsesSuite(unittest.TestCase):
         self.assertEqual(seqs, list(range(1, len(events) + 1)))
 
         deltas = [ev for ev in events if ev.type == "response.output_text.delta"]
-        self.assertEqual(len(deltas), 1)
+        self.assertEqual(
+            len(deltas), 1,
+            "want exactly one response.output_text.delta; observed event types: %r" % ([ev.type for ev in events],),
+        )
         self.assertEqual(deltas[0].delta, "Hello")
 
         final = events[-1]
@@ -166,16 +143,27 @@ class ResponsesSuite(unittest.TestCase):
         self.assertEqual(events[0].type, "response.created")
         self.assertEqual(events[-1].type, "response.completed")
 
+        observed_types = [ev.type for ev in events]
+
         summary_deltas = [ev for ev in events if ev.type == "response.reasoning_summary_text.delta"]
-        self.assertEqual(len(summary_deltas), 1)
+        self.assertEqual(
+            len(summary_deltas), 1,
+            "want exactly one response.reasoning_summary_text.delta; observed event types: %r" % (observed_types,),
+        )
         self.assertEqual(summary_deltas[0].delta, "Considering the request before answering.")
 
         text_deltas = [ev for ev in events if ev.type == "response.reasoning_text.delta"]
-        self.assertEqual(len(text_deltas), 1)
+        self.assertEqual(
+            len(text_deltas), 1,
+            "want exactly one response.reasoning_text.delta; observed event types: %r" % (observed_types,),
+        )
         self.assertEqual(text_deltas[0].delta, "Considering the request before answering.")
 
         done_events = [ev for ev in events if ev.type == "response.output_item.done"]
-        self.assertEqual(len(done_events), 2)
+        self.assertEqual(
+            len(done_events), 2,
+            "want exactly two response.output_item.done events; observed event types: %r" % (observed_types,),
+        )
 
         reasoning_item = done_events[0].item
         self.assertEqual(reasoning_item.type, "reasoning")
@@ -226,9 +214,13 @@ class ResponsesSuite(unittest.TestCase):
         self.assertFalse(resp.store)
         self.assertEqual(resp.output_text, "Hello")
 
-        with self.assertRaises(openai.NotFoundError) as ctx:
+        # The typed exception alone is the point of this check: store=False
+        # must leave nothing behind to retrieve. Its status_code/code fields
+        # are already asserted thoroughly by the delete-then-retrieve case
+        # below, which is what a genuinely absent response looks like
+        # regardless of why it was never there.
+        with self.assertRaises(openai.NotFoundError):
             self.client.responses.retrieve(resp.id)
-        self.assertEqual(ctx.exception.status_code, 404)
 
     def test_length_finish_reason_maps_to_incomplete(self):
         resp = self.client.responses.create(
@@ -341,6 +333,14 @@ class ResponsesSuite(unittest.TestCase):
         self.assertEqual(second.previous_response_id, first.id)
         self.assertNotEqual(second.id, first.id)
 
+        # previous_response_id on the response create() just returned comes
+        # from this turn's own in-memory history resolution; retrieving it
+        # exercises the separate code path that reads the same field back
+        # off the stored row, which nothing else in this suite's own
+        # previous_response_id coverage happens to retrieve at all.
+        retrieved = self.client.responses.retrieve(second.id)
+        self.assertEqual(retrieved.previous_response_id, first.id)
+
         items = self.client.responses.input_items.list(second.id).data
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].content[0].text, "turn two")
@@ -380,6 +380,25 @@ def main():
         sys.stderr.write(
             "FATAL: ran %d test(s), expected exactly %d\n" % (result.testsRun, EXPECTED_TEST_COUNT)
         )
+        sys.exit(1)
+
+    # unittest counts a skipped test in testsRun, reports it in neither
+    # failures nor errors, and leaves wasSuccessful() true: a suite where
+    # every single test called self.skipTest(...) still prints a clean "OK"
+    # and would exit 0 through every check above. A skip is the realistic
+    # way this suite could go quiet - a future contributor gating a test on
+    # an environment variable that happens to be unset in CI is the
+    # ordinary way that happens, not a suite that discovers zero tests -
+    # so it is checked explicitly and unconditionally: this suite has no
+    # legitimate reason to ever skip anything against a harness it controls
+    # end to end.
+    if result.skipped:
+        sys.stderr.write(
+            "FAILED: %d of %d test(s) were skipped rather than actually asserting anything; "
+            "a skip must never be mistaken for a pass here:\n" % (len(result.skipped), result.testsRun)
+        )
+        for test, reason in result.skipped:
+            sys.stderr.write("  - %s: %s\n" % (test, reason))
         sys.exit(1)
 
     failed = len(result.failures) + len(result.errors)
