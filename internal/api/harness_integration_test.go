@@ -235,22 +235,56 @@ func waitFor(t testing.TB, predicate func() bool) {
 	}
 }
 
+// validStreamEventTypes is the closed set of every real Responses stream
+// event name: exactly the translate.Event* constants
+// internal/translate/types_events.go declares, no more and no less.
+// assertStreamContract checks every non-[DONE] frame's own Type against
+// this set, so an invented name (a typo, a renamed constant on only one
+// side of a future refactor) is rejected even when its own event: line and
+// sequence_number both look internally consistent.
+var validStreamEventTypes = map[string]bool{
+	translate.EventResponseCreated:            true,
+	translate.EventResponseInProgress:         true,
+	translate.EventOutputItemAdded:            true,
+	translate.EventOutputItemDone:             true,
+	translate.EventContentPartAdded:           true,
+	translate.EventContentPartDone:            true,
+	translate.EventOutputTextDelta:            true,
+	translate.EventOutputTextDone:             true,
+	translate.EventFunctionCallArgumentsDelta: true,
+	translate.EventFunctionCallArgumentsDone:  true,
+	translate.EventReasoningSummaryPartAdded:  true,
+	translate.EventReasoningSummaryPartDone:   true,
+	translate.EventReasoningSummaryTextDelta:  true,
+	translate.EventReasoningSummaryTextDone:   true,
+	translate.EventReasoningTextDelta:         true,
+	translate.EventReasoningTextDone:          true,
+	translate.EventResponseCompleted:          true,
+	translate.EventResponseFailed:             true,
+	translate.EventResponseIncomplete:         true,
+	translate.EventError:                      true,
+}
+
 // assertStreamContract is the one place the wire contract every streaming
 // response must satisfy is written down: the first frame is
-// response.created; every frame's event: line agrees with its own payload's
-// "type" (parseSSE already enforces this at parse time, so this only ever
-// fires here for a []sseFrame assembled some other way); sequence_number is
-// strictly increasing; the body's own last frame is the "[DONE]" sentinel -
-// checked at the frame level, since that is the only form of "ends with
-// data: [DONE]\n\n" a []sseFrame retains once parseSSE has already reduced
-// the raw bytes to frames; the frame immediately before it is one of the
-// three terminators; and that terminator's own response.usage is a real,
-// non-null object carrying numeric input_tokens/output_tokens/total_tokens
-// and both of the nested detail objects Usage's own doc comment says a
-// client dereferences unconditionally. Every failure returns immediately
-// after its own t.Fatalf so a caller driving this through a stub TB - see
-// this file's own mutation tests - observes exactly one failure per broken
-// input, not whichever check happened to run last.
+// response.created; every frame's own type is a real Responses stream event
+// name (validStreamEventTypes above), never an invented one; every frame's
+// event: line agrees with its own payload's "type" (parseSSE already
+// enforces this at parse time, so this only ever fires here for a
+// []sseFrame assembled some other way); sequence_number is strictly
+// increasing; the body's own last frame is the "[DONE]" sentinel - checked
+// at the frame level, since that is the only form of "ends with data:
+// [DONE]\n\n" a []sseFrame retains once parseSSE has already reduced the raw
+// bytes to frames; exactly one frame - the one immediately before [DONE],
+// never any other - carries one of the three terminator types, so a stream
+// that answers twice is caught the same as one that never answers at all;
+// and that one terminator's own response.usage is a real, non-null object
+// carrying numeric input_tokens/output_tokens/total_tokens and both of the
+// nested detail objects Usage's own doc comment says a client dereferences
+// unconditionally. Every failure returns immediately after its own
+// t.Fatalf so a caller driving this through a stub TB - see this file's own
+// mutation tests - observes exactly one failure per broken input, not
+// whichever check happened to run last.
 func assertStreamContract(t testing.TB, frames []sseFrame) {
 	t.Helper()
 
@@ -266,12 +300,14 @@ func assertStreamContract(t testing.TB, frames []sseFrame) {
 		t.Fatalf("assertStreamContract: last frame Type = %q, want the [DONE] sentinel: the body must end \"data: [DONE]\\n\\n\"", frames[len(frames)-1].Type)
 		return
 	}
-	if len(frames) < 2 {
-		t.Fatalf("assertStreamContract: only %d frame(s), want at least one real event before the [DONE] sentinel", len(frames))
-		return
-	}
+	// frames[0].Type == EventResponseCreated and frames[len(frames)-1].Type ==
+	// "[DONE]" already both hold at this point; the only way len(frames) could
+	// still be 1 is a single element equal to two different string constants
+	// at once, which is impossible, so indexing frames[len(frames)-2] below
+	// never runs out of bounds.
+	terminatorIndex := len(frames) - 2
 
-	terminator := frames[len(frames)-2]
+	terminator := frames[terminatorIndex]
 	switch terminator.Type {
 	case translate.EventResponseCompleted, translate.EventResponseFailed, translate.EventResponseIncomplete:
 	default:
@@ -285,6 +321,18 @@ func assertStreamContract(t testing.TB, frames []sseFrame) {
 	for i, f := range frames {
 		if f.Type == "[DONE]" {
 			continue
+		}
+		if !validStreamEventTypes[f.Type] {
+			t.Fatalf("assertStreamContract: frame[%d] carries type %q, which is not one of the real Responses stream event names", i, f.Type)
+			return
+		}
+		if i != terminatorIndex {
+			switch f.Type {
+			case translate.EventResponseCompleted, translate.EventResponseFailed, translate.EventResponseIncomplete:
+				t.Fatalf("assertStreamContract: frame[%d] carries terminator type %q, but the stream's own terminator is frame[%d]: a stream may answer exactly once",
+					i, f.Type, terminatorIndex)
+				return
+			}
 		}
 		if f.EventLine != f.Type {
 			t.Fatalf("assertStreamContract: frame[%d] event: line %q disagrees with its own payload type %q", i, f.EventLine, f.Type)
@@ -384,6 +432,14 @@ func TestNewIntegrationServerWiresRealPostgresAndFakeUpstreamEndToEnd(t *testing
 
 	id := createOneTurn(t, h)
 
+	// This waitFor call is not what proves waitFor itself polls rather than
+	// sleeping or no-opping: against a real, fast local Postgres the direct
+	// GetResponse two lines below tends to already observe the row completed
+	// by the time it runs, waitFor call or not, so a mutant that turned
+	// waitFor into a no-op would not reliably fail this test. That guarantee
+	// belongs to, and is proven by, the two dedicated TestWaitFor* tests
+	// below; this call stays here only because it is the correct, honest way
+	// to depend on the detached write in a test that is not about waitFor.
 	waitFor(t, func() bool {
 		got, err := db.Store.GetResponse(context.Background(), testOwner, id)
 		return err == nil && got.Status == store.StatusCompleted
@@ -461,6 +517,70 @@ func TestNewFakeUpstreamWrapsAnArbitraryHandlerNotOnlyFakeupstreamServer(t *test
 	}
 }
 
+// TestDoJSONActuallyDrivesTheHandler proves doJSON's own contract in
+// isolation rather than only by composition through createOneTurn's own
+// body-decode failure or parseSSE's empty-body handling, both of which
+// happen to backstop every call site this package currently has: the exact
+// method, path, body and bearer doJSON was given actually reach h.ServeHTTP,
+// and the *httptest.ResponseRecorder it returns is the very one ServeHTTP
+// wrote into. StatusTeapot, not 200, is the handler's own response code
+// specifically because *httptest.ResponseRecorder.Code already reads 200 at
+// its zero value - a caller that only checked rec.Code == 200 would not
+// notice doJSON silently never calling ServeHTTP at all, so this asserts a
+// status that value could never produce by accident.
+func TestDoJSONActuallyDrivesTheHandler(t *testing.T) {
+	var mu sync.Mutex
+	var called bool
+	var gotMethod, gotPath, gotBody, gotAuth, gotContentType string
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		called = true
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotContentType = r.Header.Get("Content-Type")
+		mu.Unlock()
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("handler: read request body: %v", err)
+		}
+		mu.Lock()
+		gotBody = string(raw)
+		mu.Unlock()
+		w.WriteHeader(http.StatusTeapot)
+		io.WriteString(w, "probe-response-body")
+	})
+
+	rec := doJSON(t, h, http.MethodPost, "/probe/path", `{"probe":true}`, "probe-bearer")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !called {
+		t.Fatal("the wrapped handler was never invoked at all: doJSON must have built a recorder nobody's own ServeHTTP ever wrote to")
+	}
+	if gotMethod != http.MethodPost {
+		t.Fatalf("handler observed method = %q, want %q", gotMethod, http.MethodPost)
+	}
+	if gotPath != "/probe/path" {
+		t.Fatalf("handler observed path = %q, want %q", gotPath, "/probe/path")
+	}
+	if gotBody != `{"probe":true}` {
+		t.Fatalf("handler observed body = %q, want %q", gotBody, `{"probe":true}`)
+	}
+	if want := "Bearer probe-bearer"; gotAuth != want {
+		t.Fatalf("handler observed Authorization = %q, want %q", gotAuth, want)
+	}
+	if gotContentType != "application/json" {
+		t.Fatalf("handler observed Content-Type = %q, want %q for a non-empty body", gotContentType, "application/json")
+	}
+	if rec.Code != http.StatusTeapot {
+		t.Fatalf("recorder Code = %d, want %d: doJSON must hand back the very recorder ServeHTTP wrote its response into, not a fresh one still at its own zero-value 200", rec.Code, http.StatusTeapot)
+	}
+	if rec.Body.String() != "probe-response-body" {
+		t.Fatalf("recorder Body = %q, want %q", rec.Body.String(), "probe-response-body")
+	}
+}
+
 // TestAuthForOwnerAuthenticatesExactlyTheNamedOwner proves the bearer
 // authForOwner mints resolves to the owner it was minted for, and only that
 // owner - not testOwner, not a placeholder that happened to let the create
@@ -497,6 +617,11 @@ func TestAuthForOwnerAuthenticatesExactlyTheNamedOwner(t *testing.T) {
 		t.Fatalf("decode create response: %v (body=%s)", err, rec.Body.String())
 	}
 
+	// As in the end-to-end smoke test above, this call is not what proves
+	// waitFor itself polls rather than no-opping - the dedicated TestWaitFor*
+	// tests own that guarantee - it is here only because it is the correct,
+	// honest way for a test that is not about waitFor to depend on a
+	// detached write.
 	waitFor(t, func() bool {
 		got, err := db.Store.GetResponse(context.Background(), thirdOwner, resp.ID)
 		return err == nil && got.Status == store.StatusCompleted
@@ -737,6 +862,29 @@ func TestAssertStreamContractCatchesEachContractViolation(t *testing.T) {
 				return frames
 			},
 			wantSubstring: "terminator type",
+		},
+		{
+			name: "a second real terminator event appears before the actual one",
+			mutate: func(t *testing.T, frames []sseFrame) []sseFrame {
+				// frames is [created, terminator, DONE]; splice in an extra,
+				// equally well-formed terminator ahead of the real one so two
+				// real terminator events both precede [DONE], not merely a
+				// non-terminator frame that happens to sit in the same slot
+				// the sibling case above already covers.
+				extra := contractFrame(t, translate.EventResponseCompleted, 2, contractUsage(t, true))
+				real := contractFrame(t, translate.EventResponseCompleted, 3, contractUsage(t, true))
+				return []sseFrame{frames[0], extra, real, frames[2]}
+			},
+			wantSubstring: "may answer exactly once",
+		},
+		{
+			name: "a mid-stream frame carries an invented event type",
+			mutate: func(t *testing.T, frames []sseFrame) []sseFrame {
+				invented := contractFrame(t, "response.this_type_does_not_exist_anywhere", 2, nil)
+				real := contractFrame(t, translate.EventResponseCompleted, 3, contractUsage(t, true))
+				return []sseFrame{frames[0], invented, real, frames[2]}
+			},
+			wantSubstring: "not one of the real Responses stream event names",
 		},
 		{
 			name: "a frame's own event: line disagrees with its payload type",
