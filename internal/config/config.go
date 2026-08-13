@@ -418,24 +418,22 @@ func (l *loader) level(key string, def slog.Level) slog.Level {
 // "static" default owner, exactly like the singular pair's own default -
 // or one carrying its own owner as "owner=<owner_id>:<token>".
 //
-// A bare entry is never split on ':' at all, however many the token itself
-// contains. Splitting positionally on the first ':' cannot tell a real
-// owner override from a token that simply happens to contain one: both
-// produce the identical shape, and there is nothing left in the string to
-// decide it by once the split has already happened, so a token containing
-// a colon would silently authenticate as a shorter, different credential
-// than the one an operator configured. The "owner=" prefix removes that
-// ambiguity by construction: an override is recognised by a literal marker
-// no bearer token has a reason to start with, not by guessing from
-// whichever delimiter shows up first, and only the text after that prefix
-// is ever split, once, on its own first ':'.
-//
-// A literal comma inside either half survives the same way a colon does in
-// a bare entry, written escaped as "\,"; a literal backslash is "\\". The
-// list is split on commas by splitStaticTokenList below rather than
-// strings.Split, because strings.Split would consume an unescaped comma
-// before any per-entry logic ever saw the value it belonged to, with the
-// same silent-truncation effect an unmarked colon has.
+// ':' and ',' are both reserved inside a bare entry, for the same reason:
+// splitting positionally on either character cannot tell a real delimiter
+// from a token that simply happens to contain one, since both produce the
+// identical shape and there is nothing left in the string to decide it by
+// once the split has already happened. Rather than guess, a bare entry
+// containing an unescaped ':' is rejected outright - see the fail call
+// below - naming both ways to fix it: escape the colon ("\:") if it is
+// really part of the token, or add the "owner=" marker if an owner
+// override was intended. A literal comma is written the same way, "\,";
+// a literal backslash is "\\". The "owner=" marker itself removes the
+// same ambiguity for an owner override without needing escaping: it is
+// recognised by a literal prefix no bearer token has a reason to start
+// with, not by guessing from whichever delimiter shows up first, and only
+// the text after that prefix is ever split, once, on its own first ':' -
+// a token after that point may contain any number of further colons with
+// no ambiguity, since the boundary is already fixed by the marker.
 func (l *loader) staticTokens() map[string]string {
 	out := map[string]string{}
 	if v, ok := l.raw("AUTH_STATIC_TOKEN"); ok {
@@ -450,7 +448,6 @@ func (l *loader) staticTokens() map[string]string {
 		if entry == "" {
 			continue
 		}
-		token, owner := entry, "static"
 		if rest, hasOwner := strings.CutPrefix(entry, "owner="); hasOwner {
 			o, t, hasColon := strings.Cut(rest, ":")
 			o = strings.TrimSpace(o)
@@ -459,21 +456,30 @@ func (l *loader) staticTokens() map[string]string {
 				l.fail("AUTH_STATIC_TOKENS", "an owner= entry must be owner=<owner_id>:<token>, got %q", entry)
 				continue
 			}
-			owner, token = o, t
+			out[unescapeStaticToken(t)] = unescapeStaticToken(o)
+			continue
 		}
-		out[token] = owner
+		if hasUnescapedColon(entry) {
+			l.fail("AUTH_STATIC_TOKENS", "entry %q contains an unescaped ':'; escape it as \\: for a literal colon in the token, or write owner=<owner_id>:<token> for an owner override", entry)
+			continue
+		}
+		out[unescapeStaticToken(entry)] = "static"
 	}
 	return out
 }
 
 // splitStaticTokenList splits raw on every comma that is not itself
-// preceded by a backslash, and unescapes "\," and "\\" within each
-// resulting entry back to a literal comma or backslash. Without this, a
+// preceded by a backslash. Escape sequences are left exactly as written in
+// each returned entry - "\," stays two characters, not one - because
+// deciding what an escape means (a literal delimiter here, a rejected
+// unescaped ':' there) depends on which of the two entry shapes staticTokens
+// resolves it against; unescapeStaticToken is what finally turns a
+// surviving escape into the literal character it names. Splitting on every
+// comma outright, the way strings.Split would, consumes an unescaped
+// comma before any per-entry logic ever saw the value it belonged to: a
 // token that must contain a literal comma would be cut into two shorter,
-// independently valid credentials the instant the list is split on every
-// comma - each fragment still authenticating on its own, silently, since
-// neither looks malformed by itself. A trailing, unpaired backslash names
-// no character to escape and is kept literal rather than dropped.
+// independently valid credentials, each authenticating on its own,
+// silently, since neither looks malformed by itself.
 func splitStaticTokenList(raw string) []string {
 	var entries []string
 	var cur strings.Builder
@@ -482,6 +488,7 @@ func splitStaticTokenList(raw string) []string {
 		c := raw[i]
 		switch {
 		case escaped:
+			cur.WriteByte('\\')
 			cur.WriteByte(c)
 			escaped = false
 		case c == '\\':
@@ -498,6 +505,48 @@ func splitStaticTokenList(raw string) []string {
 	}
 	entries = append(entries, cur.String())
 	return entries
+}
+
+// hasUnescapedColon reports whether s contains a ':' not immediately
+// preceded by a backslash. staticTokens uses this to refuse a bare entry
+// outright rather than silently deciding, on its behalf, whether a colon
+// was meant as a delimiter or as token content.
+func hasUnescapedColon(s string) bool {
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case escaped:
+			escaped = false
+		case s[i] == '\\':
+			escaped = true
+		case s[i] == ':':
+			return true
+		}
+	}
+	return false
+}
+
+// unescapeStaticToken resolves the escape sequences staticTokens' own doc
+// comment documents - "\,", "\:" and "\\" recover a literal comma, colon
+// or backslash - and passes every other byte through unchanged, including
+// a backslash followed by a character that names no recognised escape:
+// silently dropping an unrecognised escape's backslash would be its own
+// silent-truncation bug, the exact class this whole parser exists to
+// avoid.
+func unescapeStaticToken(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case ',', ':', '\\':
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // reasoningSealKeys parses SRS_REASONING_SEAL_KEYS: a comma-separated list

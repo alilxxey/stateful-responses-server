@@ -391,14 +391,38 @@ func TestLoadStaticTokensListParsesEntries(t *testing.T) {
 	}
 }
 
-// TestLoadStaticTokensListBareEntryKeepsEmbeddedColonWhole is the direct
-// reproduction of the truncation this format used to allow: a bare token
-// that happens to contain a colon must land in the map exactly as
-// configured, not split into a shorter token plus a fabricated owner.
-func TestLoadStaticTokensListBareEntryKeepsEmbeddedColonWhole(t *testing.T) {
-	cfg := mustLoad(t, map[string]string{
+// TestLoadStaticTokensListBareEntryRejectsUnescapedColon proves an
+// unmarked, unescaped colon in a bare entry is refused rather than
+// silently interpreted either way (as a token boundary or as plain
+// content): an operator gets a loud, actionable error naming both correct
+// spellings, never a table entry that quietly means something other than
+// what was written.
+func TestLoadStaticTokensListBareEntryRejectsUnescapedColon(t *testing.T) {
+	_, err := Load(env(map[string]string{
 		"SRS_AUTH_MODE":          "static",
 		"SRS_AUTH_STATIC_TOKENS": "sk-live:9f3a2b1c",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of a bare entry containing an unescaped ':'")
+	}
+	const want = `SRS_AUTH_STATIC_TOKENS: entry "sk-live:9f3a2b1c" contains an unescaped ':'`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+	if !strings.Contains(err.Error(), "owner=<owner_id>:<token>") {
+		t.Fatalf("Load() error = %q, want it to name the owner= alternative", err.Error())
+	}
+}
+
+// TestLoadStaticTokensListBareEntryWithEscapedColonKeepsColonWhole proves
+// the escaped form the rejection above points an operator at actually
+// works: a bare token that must contain a colon lands in the map with
+// that colon intact, once escaped, not split into a shorter token plus a
+// fabricated owner.
+func TestLoadStaticTokensListBareEntryWithEscapedColonKeepsColonWhole(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_AUTH_MODE":          "static",
+		"SRS_AUTH_STATIC_TOKENS": `sk-live\:9f3a2b1c`,
 	})
 	want := map[string]string{"sk-live:9f3a2b1c": "static"}
 	if len(cfg.Auth.StaticTokens) != len(want) || cfg.Auth.StaticTokens["sk-live:9f3a2b1c"] != "static" {
