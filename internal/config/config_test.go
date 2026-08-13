@@ -680,9 +680,55 @@ func TestLoadReasoningRejectsMalformedEntry(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load() = nil error, want rejection of an entry with no id:base64key shape")
 	}
-	const want = "SRS_REASONING_SEAL_KEYS: entries must be id:base64key"
+	const want = "SRS_REASONING_SEAL_KEYS: entry 1 must be id:base64key"
 	if !strings.Contains(err.Error(), want) {
 		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+// TestLoadReasoningRejectsBareKeyWithoutLoggingIt is the shape an operator
+// actually produces by this mistake: a real, valid 32-byte key with no
+// "id:" prefix at all, which is exactly what Cut leaves entirely inside id
+// once there is no colon to split on. A fixture that is not real key
+// material (as TestLoadReasoningRejectsMalformedEntry's own "not-a-key-
+// value-pair" is) cannot prove the error never echoes it — this is the
+// case that actually reached a real key into a startup error before the
+// malformed-entry branch stopped interpolating entry at all.
+func TestLoadReasoningRejectsBareKeyWithoutLoggingIt(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       reasoningKey1Base64,
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k1",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of a bare key with no id: prefix")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "entry 1 must be id:base64key") {
+		t.Fatalf("Load() error = %q, want it to name the malformed entry's position", msg)
+	}
+	if strings.Contains(msg, reasoningKey1Base64) {
+		t.Fatalf("Load() error = %q, contains the bare key's own base64 text", msg)
+	}
+}
+
+// TestLoadReasoningRejectsSecondEntryMalformedNamesItsOwnPosition proves the
+// index in the error is the entry's own 1-based position in the
+// comma-separated list, not a fixed literal that happens to read "1" for
+// every malformed entry regardless of where it actually is.
+func TestLoadReasoningRejectsSecondEntryMalformedNamesItsOwnPosition(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       "k1:" + reasoningKey1Base64 + "," + reasoningKey2Base64,
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k1",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of the second, bare-key entry")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "entry 2 must be id:base64key") {
+		t.Fatalf("Load() error = %q, want it to name entry 2, not entry 1", msg)
+	}
+	if strings.Contains(msg, reasoningKey2Base64) {
+		t.Fatalf("Load() error = %q, contains the second entry's own key material", msg)
 	}
 }
 

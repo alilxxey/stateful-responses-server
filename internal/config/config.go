@@ -456,7 +456,7 @@ func (l *loader) reasoningSealKeys() map[string][]byte {
 		return nil
 	}
 	out := map[string][]byte{}
-	for _, entry := range strings.Split(v, ",") {
+	for i, entry := range strings.Split(v, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
@@ -465,7 +465,15 @@ func (l *loader) reasoningSealKeys() map[string][]byte {
 		id = strings.TrimSpace(id)
 		encoded = strings.TrimSpace(encoded)
 		if id == "" || !hasKey || encoded == "" {
-			l.fail("REASONING_SEAL_KEYS", "entries must be id:base64key, got %q", entry)
+			// entry itself is deliberately never interpolated below: an
+			// operator who sets this variable to a bare base64 key with no
+			// "id:" prefix at all (the ordinary shape of exactly this
+			// mistake) has entry equal to the full key, and this branch is
+			// what a malformed value reaches on every single restart of a
+			// crash-looping pod. The 1-based position in the comma-separated
+			// list is enough for an operator to find the offending entry
+			// without this service ever placing key material in a log.
+			l.fail("REASONING_SEAL_KEYS", "entry %d must be id:base64key (an id, a colon, then a base64 key); the entry's own text is never included in this error", i+1)
 			continue
 		}
 		if strings.Contains(id, ".") {
