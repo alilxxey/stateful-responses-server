@@ -54,8 +54,11 @@ type BuildOptions struct {
 //     model call itself; Metadata and Truncation are Responses-object
 //     concepts (arbitrary tags on the stored response, and an
 //     API-managed context-truncation strategy) that chat.completions has
-//     no field for. None of these belong in the request that reaches the
-//     model.
+//     no field for. Include controls what this service attaches to its
+//     OWN output items after the model has already answered (see
+//     ResponseRequest.WantsReasoningEncryptedContent) and has no upstream
+//     counterpart either. None of these belong in the request that
+//     reaches the model.
 //
 // Model and Stream come from opts, copied verbatim: this function does not
 // consult opts.Request for either, so it can never end up silently routing

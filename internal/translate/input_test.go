@@ -3,8 +3,15 @@ package translate
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"testing"
 )
+
+// errUnsealTest stands in for internal/sealed.ErrUnsealable in this
+// package's own tests: this package has no dependency on internal/sealed
+// (open is injected precisely so it never needs one), so its tests supply
+// their own sentinel rather than importing the real one.
+var errUnsealTest = errors.New("translate: test unseal failure")
 
 func TestParseInputAcceptsEveryShape(t *testing.T) {
 	tests := []struct {
@@ -395,6 +402,166 @@ func TestParseInputPreservesUnknownObjectItemByteForByte(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte(object)) {
 		t.Fatalf("round trip mismatch:\n got  %s\n want %s", got, object)
+	}
+}
+
+// --- UnsealReasoning ---
+
+// recordingOpen returns an open func that records every (itemID, token)
+// pair it is called with, in call order, and answers each call from
+// answers, keyed by itemID, so a test can pin exactly which item produced
+// which outcome rather than only how many times open fired in total.
+func recordingOpen(t *testing.T, answers map[string]struct {
+	plaintext []byte
+	err       error
+}) (open func(itemID, token string) ([]byte, error), calls *[]struct{ itemID, token string }) {
+	t.Helper()
+	var seen []struct{ itemID, token string }
+	fn := func(itemID, token string) ([]byte, error) {
+		seen = append(seen, struct{ itemID, token string }{itemID, token})
+		a, ok := answers[itemID]
+		if !ok {
+			t.Fatalf("recordingOpen: no answer configured for item id %q", itemID)
+		}
+		return a.plaintext, a.err
+	}
+	return fn, &seen
+}
+
+func reasoningItemWithToken(id, token string) Item {
+	return Item{Type: ItemTypeReasoning, Reasoning: &ReasoningItem{ID: id, EncryptedContent: &token}}
+}
+
+// TestUnsealReasoningPopulatesContentFromOpenedPlaintext pins the actual
+// VALUE unsealing produces, not merely that Content becomes non-nil: the
+// text open() returns must land verbatim in a single reasoning_text
+// fragment, since that is what reasoningText (render.go) later
+// concatenates back out for the upstream prompt.
+func TestUnsealReasoningPopulatesContentFromOpenedPlaintext(t *testing.T) {
+	items := []Item{reasoningItemWithToken("rs_1", "k1.token-for-rs-1")}
+	open, calls := recordingOpen(t, map[string]struct {
+		plaintext []byte
+		err       error
+	}{
+		"rs_1": {plaintext: []byte("the model was thinking"), err: nil},
+	})
+
+	var failures int
+	UnsealReasoning(items, open, func() { failures++ })
+
+	if failures != 0 {
+		t.Fatalf("failures = %d, want 0", failures)
+	}
+	if len(*calls) != 1 || (*calls)[0].itemID != "rs_1" || (*calls)[0].token != "k1.token-for-rs-1" {
+		t.Fatalf("open calls = %+v, want exactly one call for (rs_1, k1.token-for-rs-1)", *calls)
+	}
+	r := items[0].Reasoning
+	if len(r.Content) != 1 || r.Content[0].Text != "the model was thinking" {
+		t.Fatalf("Content = %+v, want one fragment %q", r.Content, "the model was thinking")
+	}
+	if r.Content[0].Type != PartTypeReasoningText {
+		t.Fatalf("Content[0].Type = %q, want %q", r.Content[0].Type, PartTypeReasoningText)
+	}
+	// The token itself is left in place: unsealing recovers Content, it
+	// does not erase the evidence of how it was recovered.
+	if r.EncryptedContent == nil || *r.EncryptedContent != "k1.token-for-rs-1" {
+		t.Fatalf("EncryptedContent = %v, want unchanged", r.EncryptedContent)
+	}
+}
+
+// TestUnsealReasoningDropsOnlyTheFailingItem drives three reasoning items
+// through one call, two openable and one not, and requires the two
+// successful items to be fully populated, the one failure to leave Content
+// nil rather than any partial bytes, and the failure counter to land on
+// exactly one — proving degrade-one-item-not-the-turn at the granularity
+// that actually matters, a mixed batch, not only the all-succeed or
+// all-fail cases.
+func TestUnsealReasoningDropsOnlyTheFailingItem(t *testing.T) {
+	items := []Item{
+		reasoningItemWithToken("rs_ok_1", "k1.a"),
+		reasoningItemWithToken("rs_bad", "k1.b"),
+		reasoningItemWithToken("rs_ok_2", "k1.c"),
+	}
+	open, calls := recordingOpen(t, map[string]struct {
+		plaintext []byte
+		err       error
+	}{
+		"rs_ok_1": {plaintext: []byte("first"), err: nil},
+		"rs_bad":  {plaintext: nil, err: errUnsealTest},
+		"rs_ok_2": {plaintext: []byte("third"), err: nil},
+	})
+
+	var failures int
+	UnsealReasoning(items, open, func() { failures++ })
+
+	if failures != 1 {
+		t.Fatalf("failures = %d, want 1", failures)
+	}
+	if len(*calls) != 3 {
+		t.Fatalf("open call count = %d, want 3", len(*calls))
+	}
+	if got := items[0].Reasoning.Content; len(got) != 1 || got[0].Text != "first" {
+		t.Fatalf("rs_ok_1 Content = %+v, want one fragment %q", got, "first")
+	}
+	if got := items[1].Reasoning.Content; got != nil {
+		t.Fatalf("rs_bad Content = %+v, want nil: a failed open must not surface partial or wrong bytes", got)
+	}
+	if got := items[2].Reasoning.Content; len(got) != 1 || got[0].Text != "third" {
+		t.Fatalf("rs_ok_2 Content = %+v, want one fragment %q", got, "third")
+	}
+}
+
+// TestUnsealReasoningIgnoresItemsWithoutASeal proves the two ordinary
+// no-op shapes: a non-reasoning item, and a reasoning item nobody sealed
+// (EncryptedContent nil, the case a fresh model turn or a stored-history
+// replay both produce). Neither may reach open at all.
+func TestUnsealReasoningIgnoresItemsWithoutASeal(t *testing.T) {
+	items := []Item{
+		{Type: ItemTypeMessage, Message: &MessageItem{Role: ChatRoleUser, Content: []ContentPart{NewInputText("hi")}}},
+		{Type: ItemTypeReasoning, Reasoning: &ReasoningItem{ID: "rs_plain", Content: []ReasoningText{{Type: PartTypeReasoningText, Text: "already there"}}}},
+	}
+	called := false
+	UnsealReasoning(items, func(string, string) ([]byte, error) {
+		called = true
+		return nil, nil
+	}, func() { t.Fatal("onFailure must not fire when nothing was sealed") })
+
+	if called {
+		t.Fatal("open was called for an item that carried no EncryptedContent")
+	}
+	if got := items[1].Reasoning.Content; len(got) != 1 || got[0].Text != "already there" {
+		t.Fatalf("unrelated reasoning item's own Content was disturbed: %+v", got)
+	}
+}
+
+// TestUnsealReasoningWithNilOpenDegradesEverySealedItem is the "no sealer
+// configured on this deployment" shape: a genuine, well-formed token can
+// never be genuine here, since nothing on this pod holds a key to have
+// minted it honestly, so every sealed item must degrade exactly like a
+// tampered one would, never panic on the nil func.
+func TestUnsealReasoningWithNilOpenDegradesEverySealedItem(t *testing.T) {
+	items := []Item{reasoningItemWithToken("rs_1", "k1.token")}
+	var failures int
+	UnsealReasoning(items, nil, func() { failures++ })
+
+	if failures != 1 {
+		t.Fatalf("failures = %d, want 1", failures)
+	}
+	if items[0].Reasoning.Content != nil {
+		t.Fatalf("Content = %+v, want nil with no sealer configured", items[0].Reasoning.Content)
+	}
+}
+
+// TestUnsealReasoningToleratesNilOnFailure proves the failure counter
+// callback is optional: a caller with nothing to count still gets the same
+// degrade-not-crash behaviour rather than a nil-func panic.
+func TestUnsealReasoningToleratesNilOnFailure(t *testing.T) {
+	items := []Item{reasoningItemWithToken("rs_1", "k1.token")}
+	UnsealReasoning(items, func(string, string) ([]byte, error) {
+		return nil, errUnsealTest
+	}, nil)
+	if items[0].Reasoning.Content != nil {
+		t.Fatalf("Content = %+v, want nil", items[0].Reasoning.Content)
 	}
 }
 

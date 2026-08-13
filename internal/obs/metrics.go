@@ -340,6 +340,19 @@ var (
 		Name:      "unknown_call_id_total",
 		Help:      "function_call_output items dropped because their call id was never open.",
 	})
+
+	// ReasoningUnsealFailedTotal counts an echoed reasoning item whose
+	// encrypted_content token failed to open: a wrong owner, a tampered or
+	// truncated blob, a key this deployment has rotated away from, or no
+	// sealer configured at all for a token that arrived anyway. The turn
+	// still completes; the dropped item's reasoning is simply absent from
+	// the prompt this counter is the only trace of, never a client-visible
+	// error (see internal/translate's UnsealReasoning and internal/sealed).
+	ReasoningUnsealFailedTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "reasoning_unseal_failed_total",
+		Help:      "Echoed reasoning items whose sealed content could not be opened.",
+	})
 )
 
 // BoolLabel renders a boolean as a stable metric label value.

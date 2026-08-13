@@ -119,7 +119,14 @@ func (s *Server) translateCompletion(t *turn, respBody []byte) (*translate.Respo
 	opts.Usage = result.Usage
 	opts.Status = result.Status
 	opts.Incomplete = result.Incomplete
-	return translate.AssembleResponse(opts), result, nil
+	resp := translate.AssembleResponse(opts)
+	// Sealing runs on resp, never on result.Output: result.Output is the
+	// exact slice this function's own caller goes on to persist as this
+	// turn's stored history, and that copy must keep its plaintext
+	// reasoning text regardless of what the wire response carries — see
+	// sealReasoningOutput's own doc comment.
+	resp = s.sealReasoningOutput(resp, t.OwnerID, t.Req.WantsReasoningEncryptedContent)
+	return resp, result, nil
 }
 
 // createSync serves a stream:false POST /v1/responses once decodeCreate and

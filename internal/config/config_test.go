@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
 
@@ -539,5 +540,176 @@ func TestLoadAPIAddrDiffersFromAdminAddrAccepted(t *testing.T) {
 	})
 	if cfg.APIAddr != ":9001" || cfg.AdminAddr != ":9002" {
 		t.Fatalf("APIAddr,AdminAddr = %q,%q, want :9001,:9002", cfg.APIAddr, cfg.AdminAddr)
+	}
+}
+
+// --- Reasoning: sealed reasoning is off by default, fails loudly at
+// startup on any cross-field inconsistency, and never surfaces a raw or
+// base64 key in an error string. ---
+
+// The two 32-byte fixtures below match internal/sealed's own test fixtures
+// byte for byte, base64-encoded the way SRS_REASONING_SEAL_KEYS expects.
+const (
+	reasoningKey1Base64 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+	reasoningKey2Base64 = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
+)
+
+// TestReasoningSealKeyLenMatchesSealedPackage pins the length this loader
+// enforces against internal/sealed's own exported constant directly,
+// rather than trusting the two literals to stay equal by inspection: a
+// config that accepts a key length internal/sealed.NewSealer would go on to
+// reject turns a validation failure this function is supposed to catch at
+// startup into one NewSealer discovers instead, later, at the first sealed
+// turn.
+func TestReasoningSealKeyLenMatchesSealedPackage(t *testing.T) {
+	if reasoningSealKeyLen != sealed.KeyLen {
+		t.Fatalf("reasoningSealKeyLen = %d, sealed.KeyLen = %d, want equal", reasoningSealKeyLen, sealed.KeyLen)
+	}
+}
+
+func TestLoadReasoningDefaultsOff(t *testing.T) {
+	cfg := mustLoad(t, nil)
+	if len(cfg.Reasoning.SealKeys) != 0 {
+		t.Fatalf("Reasoning.SealKeys = %v, want empty", cfg.Reasoning.SealKeys)
+	}
+	if cfg.Reasoning.ActiveSealKey != "" {
+		t.Fatalf("Reasoning.ActiveSealKey = %q, want empty", cfg.Reasoning.ActiveSealKey)
+	}
+	if cfg.Reasoning.Configured() {
+		t.Fatal("Reasoning.Configured() = true, want false with no keys set")
+	}
+}
+
+// TestLoadReasoningParsesKeysAndDecodesTheirValue is the hazard this suite
+// exists to avoid: proving the map carries the key id (presence) is not the
+// same as proving it decoded to the right 32 bytes (value). Both keys are
+// checked against their own exact decoded fixture, not merely for a
+// non-nil entry or a matching length.
+func TestLoadReasoningParsesKeysAndDecodesTheirValue(t *testing.T) {
+	cfg := mustLoad(t, map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       "k1:" + reasoningKey1Base64 + ",k2:" + reasoningKey2Base64,
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k1",
+	})
+	if len(cfg.Reasoning.SealKeys) != 2 {
+		t.Fatalf("len(Reasoning.SealKeys) = %d, want 2: %v", len(cfg.Reasoning.SealKeys), cfg.Reasoning.SealKeys)
+	}
+	wantK1 := []byte("0123456789abcdef0123456789abcdef")
+	wantK2 := []byte("fedcba9876543210fedcba9876543210")
+	if got := cfg.Reasoning.SealKeys["k1"]; string(got) != string(wantK1) {
+		t.Fatalf("Reasoning.SealKeys[k1] = %q, want %q", got, wantK1)
+	}
+	if got := cfg.Reasoning.SealKeys["k2"]; string(got) != string(wantK2) {
+		t.Fatalf("Reasoning.SealKeys[k2] = %q, want %q", got, wantK2)
+	}
+	if cfg.Reasoning.ActiveSealKey != "k1" {
+		t.Fatalf("Reasoning.ActiveSealKey = %q, want %q", cfg.Reasoning.ActiveSealKey, "k1")
+	}
+	if !cfg.Reasoning.Configured() {
+		t.Fatal("Reasoning.Configured() = false, want true with keys set")
+	}
+}
+
+func TestLoadReasoningRejectsActiveKeyMissingWhenKeysSet(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS": "k1:" + reasoningKey1Base64,
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of SRS_REASONING_SEAL_KEYS with no active key named")
+	}
+	const want = "SRS_REASONING_SEAL_ACTIVE_KEY: is required when SRS_REASONING_SEAL_KEYS is set"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadReasoningRejectsActiveKeyNotAmongConfiguredKeys(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       "k1:" + reasoningKey1Base64,
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "does-not-exist",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of an active key absent from SRS_REASONING_SEAL_KEYS")
+	}
+	const want = "SRS_REASONING_SEAL_ACTIVE_KEY: names a key id not present in SRS_REASONING_SEAL_KEYS"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadReasoningRejectsActiveKeySetWithNoKeysConfigured(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k1",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of an active key with SRS_REASONING_SEAL_KEYS unset")
+	}
+	const want = "SRS_REASONING_SEAL_ACTIVE_KEY: is set but SRS_REASONING_SEAL_KEYS is empty"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+// TestLoadReasoningRejectsWrongLengthKeyWithoutLoggingIt proves both halves
+// at once: a 16-byte key is rejected rather than silently loaded under a
+// weaker cipher strength, and the resulting error names the offending key
+// id and its wrong byte length while never containing the key's own base64
+// text.
+func TestLoadReasoningRejectsWrongLengthKeyWithoutLoggingIt(t *testing.T) {
+	const shortKeyBase64 = "MDEyMzQ1Njc4OWFiY2RlZg==" // 16 raw bytes, not 32
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       "k1:" + shortKeyBase64,
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k1",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of a 16-byte reasoning seal key")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "k1") || !strings.Contains(msg, "16 bytes") {
+		t.Fatalf("Load() error = %q, want it to name the key id and its actual byte length", msg)
+	}
+	if strings.Contains(msg, shortKeyBase64) {
+		t.Fatalf("Load() error = %q, contains the key's own base64 text", msg)
+	}
+}
+
+func TestLoadReasoningRejectsMalformedEntry(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       "not-a-key-value-pair",
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k1",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of an entry with no id:base64key shape")
+	}
+	const want = "SRS_REASONING_SEAL_KEYS: entries must be id:base64key"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadReasoningRejectsKeyIDContainingTheTokenSeparator(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       "k.1:" + reasoningKey1Base64,
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k.1",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of a key id containing a dot")
+	}
+	const want = "must not contain"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
+	}
+}
+
+func TestLoadReasoningRejectsDuplicateKeyID(t *testing.T) {
+	_, err := Load(env(map[string]string{
+		"SRS_REASONING_SEAL_KEYS":       "k1:" + reasoningKey1Base64 + ",k1:" + reasoningKey2Base64,
+		"SRS_REASONING_SEAL_ACTIVE_KEY": "k1",
+	}))
+	if err == nil {
+		t.Fatal("Load() = nil error, want rejection of a repeated key id")
+	}
+	const want = "SRS_REASONING_SEAL_KEYS: key id \"k1\" is repeated"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), want)
 	}
 }

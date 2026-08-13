@@ -231,6 +231,76 @@ func TestReasoningSummaryForcedNonNilOnMarshal(t *testing.T) {
 	}
 }
 
+// TestReasoningEncryptedContentOmittedWhenNil pins the ordinary case: a
+// reasoning item nobody sealed must carry no encrypted_content key at all
+// on the wire, not an explicit null a client would have to check for
+// separately from "not present".
+func TestReasoningEncryptedContentOmittedWhenNil(t *testing.T) {
+	item := Item{Type: ItemTypeReasoning, Reasoning: &ReasoningItem{ID: "rs_1"}}
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "encrypted_content") {
+		t.Fatalf("unsealed reasoning item carries encrypted_content: %s", got)
+	}
+}
+
+// TestReasoningEncryptedContentRoundTrips proves the field carries its own
+// exact string value through both directions of JSON, not merely that the
+// key is present: a token round trip that silently mangled even one
+// character would produce a blob internal/sealed.Open correctly refuses,
+// indistinguishable from a genuine tamper.
+func TestReasoningEncryptedContentRoundTrips(t *testing.T) {
+	token := "k1.AbCdEf-_0123"
+	item := Item{Type: ItemTypeReasoning, Reasoning: &ReasoningItem{
+		ID: "rs_1", Summary: []SummaryPart{}, EncryptedContent: &token,
+	}}
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	if !strings.Contains(string(got), `"encrypted_content":"`+token+`"`) {
+		t.Fatalf("marshalled item missing exact encrypted_content value: %s", got)
+	}
+
+	var back Item
+	if err := json.Unmarshal(got, &back); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if back.Reasoning == nil || back.Reasoning.EncryptedContent == nil {
+		t.Fatalf("round trip lost EncryptedContent: %+v", back.Reasoning)
+	}
+	if *back.Reasoning.EncryptedContent != token {
+		t.Fatalf("EncryptedContent = %q, want %q", *back.Reasoning.EncryptedContent, token)
+	}
+}
+
+// TestReasoningEncryptedContentAndContentCoexistOnTheWire proves sealing is
+// additive at the type level: this layer imposes no rule that the two
+// fields are mutually exclusive, since which combination is actually sent
+// (encrypted_content alone once sealed and stripped, content alone when
+// nothing was ever sealed) is a decision made above this package, not
+// something the wire type itself should be able to prevent expressing.
+func TestReasoningEncryptedContentAndContentCoexistOnTheWire(t *testing.T) {
+	token := "k1.token"
+	item := Item{Type: ItemTypeReasoning, Reasoning: &ReasoningItem{
+		ID:               "rs_1",
+		Summary:          []SummaryPart{},
+		Content:          []ReasoningText{{Type: PartTypeReasoningText, Text: "raw thinking"}},
+		EncryptedContent: &token,
+	}}
+	got, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	for _, want := range []string{`"content":[{"type":"reasoning_text","text":"raw thinking"}]`, `"encrypted_content":"k1.token"`} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("marshalled item missing %s: %s", want, got)
+		}
+	}
+}
+
 func TestOutputTextAlwaysCarriesAnnotations(t *testing.T) {
 	part := NewOutputText("hello")
 	got, err := json.Marshal(part)

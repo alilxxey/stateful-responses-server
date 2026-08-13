@@ -81,6 +81,57 @@ func ParseInput(raw json.RawMessage, opts ParseOptions) ([]Item, error) {
 	}
 }
 
+// UnsealReasoning walks items and, for every reasoning item carrying an
+// EncryptedContent token, turns it back into the plaintext Content the
+// stored path would have produced for the identical turn — the replay half
+// of sealed reasoning (see internal/sealed): a client that got no history
+// stored for it has nothing to send back except whatever token this
+// service handed it, and the turn's own prompt needs that token resolved
+// to real text before rendering, the same as a stored reasoning item
+// already is once history is rebuilt from items.
+//
+// open performs the actual decrypt-and-authenticate step and is injected
+// rather than called into internal/sealed directly, for the same reason
+// AccumulatorOptions injects MintID rather than this package calling
+// ids.Mint itself (accumulator.go's own doc comment): a pure, IO-free
+// translator carries no dependency on a cryptographic authority, and here
+// that authority also needs the caller's own authenticated owner id, which
+// this package never sees at all. open == nil is treated exactly like
+// every call failing to open: no deployment has sealing configured, so no
+// echoed token can ever be genuine, and the items carrying one degrade the
+// same way a tampered one would.
+//
+// A token open cannot make sense of — the wrong owner, a tampered or
+// truncated blob, one minted under a key this deployment no longer holds —
+// degrades that ONE item rather than the whole turn: onFailure fires once
+// per drop so a caller can count it, and the item is left exactly as it
+// arrived, with no Content, rather than surfacing partial or wrong bytes.
+// A reasoning item with no EncryptedContent at all — the ordinary case, an
+// item freshly produced this turn, or one whose history came from this
+// service's own storage rather than a client echo — is untouched.
+func UnsealReasoning(items []Item, open func(itemID, token string) ([]byte, error), onFailure func()) {
+	for i := range items {
+		r := items[i].Reasoning
+		if r == nil || r.EncryptedContent == nil {
+			continue
+		}
+		var plaintext []byte
+		var err error
+		if open != nil {
+			plaintext, err = open(r.ID, *r.EncryptedContent)
+		} else {
+			err = fmt.Errorf("translate: unseal reasoning: no sealer configured")
+		}
+		if err != nil {
+			if onFailure != nil {
+				onFailure()
+			}
+			continue
+		}
+		r.Content = []ReasoningText{{Type: PartTypeReasoningText, Text: string(plaintext)}}
+	}
+}
+
 // parseInputItem converts one array entry into an Item, never failing: a
 // client replays its entire history on every turn, so rejecting one item it
 // added since this service's last release would turn a working session into

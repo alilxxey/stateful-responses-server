@@ -4,6 +4,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -74,13 +75,14 @@ type Config struct {
 	MaxConcurrentStreams int
 	DrainTimeout         time.Duration
 
-	Upstream Upstream
-	Auth     Auth
-	Postgres Postgres
-	Redis    Redis
-	Store    Store
-	Jobs     Jobs
-	Tracing  Tracing
+	Upstream  Upstream
+	Auth      Auth
+	Postgres  Postgres
+	Redis     Redis
+	Store     Store
+	Jobs      Jobs
+	Tracing   Tracing
+	Reasoning Reasoning
 }
 
 type Upstream struct {
@@ -165,6 +167,33 @@ type Tracing struct {
 	SampleRatio float64
 }
 
+// Reasoning configures sealed reasoning: an encrypted blob a client that
+// asked for store:false can hold and echo back on its next turn, so a
+// server with nothing persisted for that turn can still recover the
+// reasoning text it produced. See internal/sealed for the encryption
+// itself; this struct only carries what Load resolves from the process
+// environment.
+type Reasoning struct {
+	// SealKeys maps a key id (the prefix a sealed token carries on the
+	// wire) to its raw 32-byte AES-256-GCM key. Empty is how the feature
+	// stays off: a client that asks for reasoning.encrypted_content still
+	// gets a normal response, just with no encrypted_content field on it,
+	// rather than a request this deployment refuses outright for asking
+	// for something optional.
+	SealKeys map[string][]byte
+	// ActiveSealKey names which entry in SealKeys new tokens are sealed
+	// under. Every other entry stays valid for opening a token minted
+	// before a rotation pointed this at a different id, which is the
+	// entire reason a token carries its own key id rather than assuming
+	// one deployment-wide key.
+	ActiveSealKey string
+}
+
+// Configured reports whether sealed reasoning is turned on at all: at least
+// one key loaded, which validate() guarantees also carries a valid
+// ActiveSealKey once Load has returned without error.
+func (r Reasoning) Configured() bool { return len(r.SealKeys) > 0 }
+
 // Lookup mirrors os.LookupEnv so the loader stays testable.
 type Lookup func(key string) (string, bool)
 
@@ -243,6 +272,11 @@ func Load(lookup Lookup) (*Config, error) {
 			Enabled:     l.boolean("TRACING_ENABLED", false),
 			Endpoint:    l.str("TRACING_ENDPOINT", ""),
 			SampleRatio: l.ratio("TRACING_SAMPLE_RATIO", 0.01),
+		},
+
+		Reasoning: Reasoning{
+			SealKeys:      l.reasoningSealKeys(),
+			ActiveSealKey: l.str("REASONING_SEAL_ACTIVE_KEY", ""),
 		},
 	}
 
@@ -409,6 +443,63 @@ func (l *loader) staticTokens() map[string]string {
 	return out
 }
 
+// reasoningSealKeys parses SRS_REASONING_SEAL_KEYS: a comma-separated list
+// of id:base64key entries. Every decoded key must be exactly 32 raw bytes
+// (AES-256-GCM), checked here, at startup, rather than left for
+// internal/sealed.NewSealer to discover on the first request: a wrong
+// length fails loudly with the key id that named it and the length it
+// actually decoded to, never with the key's own bytes, in either raw or
+// base64 form.
+func (l *loader) reasoningSealKeys() map[string][]byte {
+	v, ok := l.raw("REASONING_SEAL_KEYS")
+	if !ok {
+		return nil
+	}
+	out := map[string][]byte{}
+	for _, entry := range strings.Split(v, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		id, encoded, hasKey := strings.Cut(entry, ":")
+		id = strings.TrimSpace(id)
+		encoded = strings.TrimSpace(encoded)
+		if id == "" || !hasKey || encoded == "" {
+			l.fail("REASONING_SEAL_KEYS", "entries must be id:base64key, got %q", entry)
+			continue
+		}
+		if strings.Contains(id, ".") {
+			l.fail("REASONING_SEAL_KEYS", "key id %q must not contain %q, it is the sealed token's own separator", id, ".")
+			continue
+		}
+		if _, dup := out[id]; dup {
+			l.fail("REASONING_SEAL_KEYS", "key id %q is repeated", id)
+			continue
+		}
+		key, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			l.fail("REASONING_SEAL_KEYS", "key %q is not valid base64", id)
+			continue
+		}
+		if len(key) != reasoningSealKeyLen {
+			l.fail("REASONING_SEAL_KEYS", "key %q decodes to %d bytes, want %d (AES-256-GCM)", id, len(key), reasoningSealKeyLen)
+			continue
+		}
+		out[id] = key
+	}
+	return out
+}
+
+// reasoningSealKeyLen mirrors internal/sealed's own key length requirement.
+// It is a copied literal, not an import of internal/sealed, the same
+// no-sibling-dependency shape internal/translate keeps against
+// internal/ids elsewhere in this codebase: this package validates the
+// shape of what an operator configured without depending on the package
+// that later consumes it, and TestReasoningSealKeysLengthMatchesSealedPackage
+// pins the two constants against each other directly rather than trusting
+// them to stay equal by inspection.
+const reasoningSealKeyLen = 32
+
 func (l *loader) validate(cfg *Config) {
 	if cfg.Upstream.BaseURL == "" {
 		l.fail("UPSTREAM_BASE_URL", "is required, for example http://upstream:8000/v1")
@@ -453,6 +544,23 @@ func (l *loader) validate(cfg *Config) {
 
 	if cfg.APIAddr == cfg.AdminAddr {
 		l.fail("ADMIN_ADDR", "must differ from SRS_API_ADDR so metrics and probes stay off the public listener")
+	}
+
+	// Sealed reasoning fails loudly here, at startup, exactly like every
+	// other cross-field rule in this function, rather than at the first
+	// request that happens to need a key: an active id absent from the
+	// configured keys, or set with no keys configured at all, must never
+	// reach a running process only to be discovered the first time a
+	// client asks for reasoning.encrypted_content.
+	switch {
+	case len(cfg.Reasoning.SealKeys) > 0 && cfg.Reasoning.ActiveSealKey == "":
+		l.fail("REASONING_SEAL_ACTIVE_KEY", "is required when SRS_REASONING_SEAL_KEYS is set")
+	case len(cfg.Reasoning.SealKeys) > 0:
+		if _, ok := cfg.Reasoning.SealKeys[cfg.Reasoning.ActiveSealKey]; !ok {
+			l.fail("REASONING_SEAL_ACTIVE_KEY", "names a key id not present in SRS_REASONING_SEAL_KEYS")
+		}
+	case cfg.Reasoning.ActiveSealKey != "":
+		l.fail("REASONING_SEAL_ACTIVE_KEY", "is set but SRS_REASONING_SEAL_KEYS is empty")
 	}
 
 	// A walk that stops short of the nearest snapshot can never take the

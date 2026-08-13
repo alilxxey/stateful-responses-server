@@ -433,3 +433,49 @@ func TestUnixSecondsKnownTime(t *testing.T) {
 		t.Fatalf("unixSeconds(known) = %d, want %d", got, want)
 	}
 }
+
+// --- ResponseRequest.WantsReasoningEncryptedContent ---
+
+func TestWantsReasoningEncryptedContentTrueWhenNamed(t *testing.T) {
+	req := ResponseRequest{Include: []string{"file_search_call.results", IncludeReasoningEncryptedContent}}
+	if !req.WantsReasoningEncryptedContent() {
+		t.Fatal("WantsReasoningEncryptedContent() = false, want true: the include list names it alongside another value")
+	}
+}
+
+func TestWantsReasoningEncryptedContentFalseWhenAbsentOrNil(t *testing.T) {
+	cases := []ResponseRequest{
+		{},
+		{Include: nil},
+		{Include: []string{}},
+		{Include: []string{"file_search_call.results"}},
+	}
+	for i, req := range cases {
+		if req.WantsReasoningEncryptedContent() {
+			t.Fatalf("case %d: WantsReasoningEncryptedContent() = true, want false for Include = %#v", i, req.Include)
+		}
+	}
+}
+
+// TestIncludeRoundTripsAndDoesNotLeakIntoOtherFields proves Include decodes
+// off its own wire key rather than merely happening to compile, and that an
+// absent include on the wire leaves the Go field nil rather than an empty,
+// allocated slice a caller might mistake for an explicit empty list.
+func TestIncludeRoundTripsAndDoesNotLeakIntoOtherFields(t *testing.T) {
+	var req ResponseRequest
+	raw := `{"model":"m","include":["reasoning.encrypted_content"]}`
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if len(req.Include) != 1 || req.Include[0] != IncludeReasoningEncryptedContent {
+		t.Fatalf("Include = %#v, want [%q]", req.Include, IncludeReasoningEncryptedContent)
+	}
+
+	var absent ResponseRequest
+	if err := json.Unmarshal([]byte(`{"model":"m"}`), &absent); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if absent.Include != nil {
+		t.Fatalf("Include = %#v, want nil when the wire body carries no include key", absent.Include)
+	}
+}

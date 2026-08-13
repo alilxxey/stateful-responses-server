@@ -39,6 +39,10 @@ type createRequest struct {
 	// between the two call sites.
 	Store  bool
 	Stream bool
+	// WantsReasoningEncryptedContent duplicates Req.WantsReasoningEncryptedContent()
+	// for the same reason Store and Stream do: a caller sealing output
+	// reads this instead of re-walking Req.Include itself.
+	WantsReasoningEncryptedContent bool
 }
 
 // ownerFor resolves the caller's owner_id from its bearer credential,
@@ -147,11 +151,12 @@ func (s *Server) decodeCreate(r *http.Request) (*createRequest, *apiError) {
 	}
 
 	return &createRequest{
-		Raw:        raw,
-		Req:        &req,
-		InputItems: items,
-		Store:      req.Stateful(),
-		Stream:     req.Stream,
+		Raw:                            raw,
+		Req:                            &req,
+		InputItems:                     items,
+		Store:                          req.Stateful(),
+		Stream:                         req.Stream,
+		WantsReasoningEncryptedContent: req.WantsReasoningEncryptedContent(),
 	}, nil
 }
 

@@ -32,14 +32,21 @@ var disconnectError = &translate.ResponseError{
 // later retrieves this turn, and the next turn's own history render, both
 // see exactly what happened rather than a status this file merely wishes
 // had happened.
-func streamOutcome(t *turn, status string, respErr *translate.ResponseError, output []translate.Item, usage *translate.Usage, incomplete *translate.IncompleteDetails) *translate.Response {
+//
+// Sealing (sealReasoningOutput) runs on the RETURNED Response only, never
+// on output itself: output is the same slice terminate's own caller goes
+// on to persist as this turn's stored history (via persistTurnOutcomeSync
+// or finishTurn), and that copy must keep its plaintext reasoning text
+// regardless of what the wire response carries.
+func (s *Server) streamOutcome(t *turn, status string, respErr *translate.ResponseError, output []translate.Item, usage *translate.Usage, incomplete *translate.IncompleteDetails) *translate.Response {
 	opts := t.Assemble
 	opts.Status = status
 	opts.Error = respErr
 	opts.Output = output
 	opts.Usage = usage
 	opts.Incomplete = incomplete
-	return translate.AssembleResponse(opts)
+	resp := translate.AssembleResponse(opts)
+	return s.sealReasoningOutput(resp, t.OwnerID, t.Req.WantsReasoningEncryptedContent)
 }
 
 // fallbackStreamPayload builds the payload Emitter.FallbackPayload carries
@@ -59,9 +66,9 @@ func streamOutcome(t *turn, status string, respErr *translate.ResponseError, out
 // with the event they arrived under. t.ID, t.Assemble's model and every
 // other echoed field come through streamOutcome exactly as they would on
 // any other terminator this file emits.
-func fallbackStreamPayload(t *turn) translate.ResponseSnapshotPayload {
+func (s *Server) fallbackStreamPayload(t *turn) translate.ResponseSnapshotPayload {
 	return translate.ResponseSnapshotPayload{
-		Response: streamOutcome(t, translate.StatusFailed, &translate.ResponseError{
+		Response: s.streamOutcome(t, translate.StatusFailed, &translate.ResponseError{
 			Code:    translate.CodeServerError,
 			Message: "The server closed the stream before it completed.",
 		}, nil, nil, nil),
@@ -131,7 +138,7 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 
 	skeleton := translate.Skeleton(t.Assemble)
 	skeletonPayload := translate.ResponseSnapshotPayload{Response: skeleton}
-	emitter.FallbackPayload = fallbackStreamPayload(t)
+	emitter.FallbackPayload = s.fallbackStreamPayload(t)
 
 	seq := int64(0)
 	next := func() int64 { seq++; return seq }
@@ -225,14 +232,14 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 	// schedulePersist's context.WithoutCancel means either still runs to
 	// completion even though ctx itself may already be done.
 	terminate := func(status string, respErr *translate.ResponseError, output []translate.Item, usage *translate.Usage, incomplete *translate.IncompleteDetails) {
-		resp := streamOutcome(t, status, respErr, output, usage, incomplete)
+		resp := s.streamOutcome(t, status, respErr, output, usage, incomplete)
 
 		replayable := t.Req.Store && historyReplayable(resp.Status)
 		persisted := false
 		if replayable {
 			if perr := s.persistTurnOutcomeSync(ctx, t, resp, output); perr != nil {
 				s.log.Error("create streaming: persist turn outcome", slog.String("response_id", t.ID), slog.Any("error", perr))
-				resp = streamOutcome(t, translate.StatusFailed, responseErrorFrom(perr), output, usage, nil)
+				resp = s.streamOutcome(t, translate.StatusFailed, responseErrorFrom(perr), output, usage, nil)
 			} else {
 				persisted = true
 			}

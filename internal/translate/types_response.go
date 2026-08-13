@@ -134,6 +134,7 @@ type ResponseRequest struct {
 	Store              *bool            `json:"store,omitempty"`
 	Stream             bool             `json:"stream,omitempty"`
 	Background         bool             `json:"background,omitempty"`
+	Include            []string         `json:"include,omitempty"`
 	MaxOutputTokens    *int             `json:"max_output_tokens,omitempty"`
 	Metadata           json.RawMessage  `json:"metadata,omitempty"`
 	ParallelToolCalls  *bool            `json:"parallel_tool_calls,omitempty"`
@@ -152,6 +153,32 @@ type ResponseRequest struct {
 // true on the wire: only an explicit "store": false opts a turn out.
 func (r *ResponseRequest) Stateful() bool {
 	return r.Store == nil || *r.Store
+}
+
+// IncludeReasoningEncryptedContent is the one member of the Responses API's
+// include enum this service acts on: a client naming it is asking for a
+// sealed token on every reasoning output item that carries real text (see
+// internal/sealed and internal/api's own wiring). Every other include value
+// a real client might send is accepted and simply has no effect, the same
+// as an operator who never configured a seal key at all — refusing the
+// whole request over an optional field this build does not act on would
+// break a client that merely asked for something extra it can live
+// without.
+const IncludeReasoningEncryptedContent = "reasoning.encrypted_content"
+
+// WantsReasoningEncryptedContent reports whether the client's own include
+// list named IncludeReasoningEncryptedContent. It says nothing about
+// whether sealing will actually happen: that also needs a configured
+// sealer, a decision this package has no way to make since it never
+// touches configuration or cryptography (see translate.go's own doc
+// comment) — the caller that does hold both answers combines them.
+func (r *ResponseRequest) WantsReasoningEncryptedContent() bool {
+	for _, v := range r.Include {
+		if v == IncludeReasoningEncryptedContent {
+			return true
+		}
+	}
+	return false
 }
 
 // Response is the OpenAI Responses API response object: what a create,

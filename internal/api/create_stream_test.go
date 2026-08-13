@@ -1082,7 +1082,7 @@ func TestFallbackStreamPayloadCarriesAWrappedFailedSnapshotNotABareError(t *test
 
 	rec := httptest.NewRecorder()
 	emitter := NewEmitter(rec, nil)
-	emitter.FallbackPayload = fallbackStreamPayload(tr)
+	emitter.FallbackPayload = (&Server{}).fallbackStreamPayload(tr)
 
 	// No Emit call at all before Close: this is exactly the "the handler
 	// never reached its own terminal switch" shape on a connection nothing

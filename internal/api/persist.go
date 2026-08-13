@@ -173,6 +173,16 @@ func (s *Server) openTurn(ctx context.Context, ownerID, bearer string, req *crea
 
 	stampItemIDs(req.InputItems)
 
+	// Unsealing runs before InputItems is rendered into messages below, so
+	// an echoed reasoning item's plaintext Content is back in place by the
+	// time AppendMessages walks it — exactly the same shape a stored
+	// reasoning item already has once history is rebuilt from items. An
+	// item whose token does not open degrades on its own (its Content stays
+	// empty, so render.go's RenderMessages contributes nothing for it and
+	// nothing else in this turn is affected); see UnsealReasoning's own doc
+	// comment.
+	translate.UnsealReasoning(req.InputItems, s.unsealOpen(ownerID), obs.ReasoningUnsealFailedTotal.Inc)
+
 	historyItems := make([]translate.HistoryItem, len(req.InputItems))
 	for i, item := range req.InputItems {
 		historyItems[i] = translate.HistoryItem{ResponseID: id, Origin: int16(store.OriginInput), Seq: int32(i), Item: item}

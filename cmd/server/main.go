@@ -20,6 +20,7 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/cache"
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
@@ -130,6 +131,19 @@ func run() error {
 		return fmt.Errorf("auth: %w", err)
 	}
 
+	// A wrong-length or absent-while-referenced key already failed cfg's
+	// own validation before this point (config.go's Load), so the only way
+	// NewSealer itself still fails here is a config/sealed drift this
+	// deployment must not start up silently missing — hence a fatal error
+	// rather than continuing with the feature quietly off.
+	var reasoningSealer *sealed.Sealer
+	if cfg.Reasoning.Configured() {
+		reasoningSealer, err = sealed.NewSealer(cfg.Reasoning.SealKeys, cfg.Reasoning.ActiveSealKey)
+		if err != nil {
+			return fmt.Errorf("reasoning seal keys: %w", err)
+		}
+	}
+
 	streams := api.NewStreamGate(cfg.MaxConcurrentStreams)
 	server := api.New(api.Deps{
 		Logger:           log,
@@ -138,6 +152,7 @@ func run() error {
 		Cache:            hot,
 		Upstream:         upstreamClient,
 		Streams:          streams,
+		Sealer:           reasoningSealer,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		SnapshotInterval: cfg.Store.SnapshotInterval,
 		MaxChainDepth:    cfg.Store.MaxChainDepth,

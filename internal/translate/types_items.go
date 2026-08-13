@@ -203,12 +203,22 @@ type FunctionCallOutputItem struct {
 
 // ReasoningItem carries both event families a reasoning turn produces:
 // Summary for reasoning_summary, Content for reasoning_text.
+//
+// EncryptedContent is the sealed-reasoning mechanism (internal/sealed): an
+// opaque token standing in for Content on a turn a client asked not to have
+// stored, so it still has something to echo back on its next turn instead
+// of either losing its reasoning entirely or being handed the raw text to
+// keep in its own session store. It is populated only when a caller asks
+// for it (see internal/api's own wiring) and carries no meaning to this
+// package itself — this type only transports the string, byte for byte,
+// the same way every other field here does.
 type ReasoningItem struct {
-	Type    string          `json:"type"`
-	ID      string          `json:"id,omitempty"`
-	Summary []SummaryPart   `json:"summary"`
-	Content []ReasoningText `json:"content,omitempty"`
-	Status  string          `json:"status,omitempty"`
+	Type             string          `json:"type"`
+	ID               string          `json:"id,omitempty"`
+	Summary          []SummaryPart   `json:"summary"`
+	Content          []ReasoningText `json:"content,omitempty"`
+	EncryptedContent *string         `json:"encrypted_content,omitempty"`
+	Status           string          `json:"status,omitempty"`
 }
 
 // ItemReference points at a previously stored item by id, used to splice an

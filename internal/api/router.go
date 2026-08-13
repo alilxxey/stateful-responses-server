@@ -12,6 +12,7 @@ import (
 
 	"github.com/stateful-responses/stateful-responses-server/internal/auth"
 	"github.com/stateful-responses/stateful-responses-server/internal/cache"
+	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
 )
@@ -77,6 +78,11 @@ type Deps struct {
 	Cache    *cache.Cache
 	Upstream *upstream.Client
 	Streams  *StreamGate
+	// Sealer is nil when no reasoning seal key is configured, which turns
+	// sealed reasoning off end to end: include: ["reasoning.encrypted_content"]
+	// is still accepted, it simply never produces an encrypted_content
+	// field, and an echoed token never opens (see internal/sealed).
+	Sealer *sealed.Sealer
 
 	MaxRequestBytes int64
 	// SnapshotInterval is the number of turns between full prefix snapshots.
