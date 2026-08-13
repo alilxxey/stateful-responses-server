@@ -601,13 +601,77 @@ func TestDeleteResponseIntegrationDescendantChainRefusedLoudlyNotSilentlyTruncat
 		fakeupstream.ModelText, respB.ID)
 	statusC, rawC := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, bodyC)
 
-	if statusC < 400 {
-		t.Fatalf("create C (previous_response_id = B, whose own ancestor A was just deleted) status = %d, want an error status: "+
+	// A truthful, actionable 400, not the opaque 500 an earlier round of
+	// this fix rendered: the chain is broken because the caller itself
+	// deleted A a moment ago, not because this server failed, and no retry
+	// of the identical request will ever succeed - see errorFromStore's own
+	// doc comment for why that is what decides the status here.
+	if statusC != http.StatusBadRequest {
+		t.Fatalf("create C (previous_response_id = B, whose own ancestor A was just deleted) status = %d, want %d: "+
 			"a turn built on a chain with a deleted ancestor must fail loudly, never answer 200 with a prompt silently missing A's own turn (body=%s)",
-			statusC, rawC)
+			statusC, http.StatusBadRequest, rawC)
+	}
+	var envC ErrorEnvelope
+	if err := json.Unmarshal(rawC, &envC); err != nil {
+		t.Fatalf("decode create C error body: %v (body=%s)", err, rawC)
+	}
+	if envC.Error.Param == nil || *envC.Error.Param != "previous_response_id" {
+		t.Fatalf("create C error.param = %v, want %q", envC.Error.Param, "previous_response_id")
 	}
 	if got := fake.RequestCount(); got != requestsBeforeC {
 		t.Fatalf("fake upstream received %d new request(s) while creating C, want 0: resolveHistory must refuse before ever building a prompt on the broken chain, not merely fail after one was sent", got-requestsBeforeC)
+	}
+}
+
+// TestCreateIntegrationChainDepthExceededAnswersTruthful400NotOpaque500 is
+// errChainBroken's own sibling case: a chain that genuinely reached this
+// deployment's configured MaxChainDepth, not one with a gap in it. Built
+// with MaxChainDepth=1 so the third turn in a real three-turn chain (A, B,
+// C each naming the one before it) is exactly at the bound with a parent
+// still owed - chainDepthExceeded's own documented case, distinct from
+// chainBroken's. Same rule applies: the conversation being longer than this
+// deployment is configured to continue is a fact about the request, not
+// this server's own trouble, so it renders the same truthful 400 naming
+// previous_response_id that errChainBroken does, never the opaque 500 that
+// would tell a caller a retry might help.
+func TestCreateIntegrationChainDepthExceededAnswersTruthful400NotOpaque500(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	authenticator, err := auth.NewStatic(map[string]string{goodBearer: "owner-1"})
+	if err != nil {
+		t.Fatalf("auth.NewStatic: %v", err)
+	}
+	upClient, err := upstream.New(upstream.Options{
+		BaseURL: upURL, APIKeyMode: upstream.APIKeyPassthrough, MaxRetries: 0, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("upstream.New: %v", err)
+	}
+	s := New(Deps{
+		Auth: authenticator, Upstream: upClient, Store: storeHandleFor(db.Store), Streams: NewStreamGate(8),
+		MaxRequestBytes: testMaxRequestBytes, MaxChainDepth: 1, MaxHistoryItems: 1000, PrefixWalkDepth: 50,
+	})
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	respA := createResponseHTTP(t, hs.URL, goodBearer, fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"AAAA"}]}`, fakeupstream.ModelText))
+	respB := createResponseHTTP(t, hs.URL, goodBearer, fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":"BBBB"}]}`,
+		fakeupstream.ModelText, respA.ID))
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":"CCCC"}]}`, fakeupstream.ModelText, respB.ID)
+	status, raw := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, body)
+	if status != http.StatusBadRequest {
+		t.Fatalf("create C (chain depth exceeded, MaxChainDepth=1) status = %d, want %d (body=%s)", status, http.StatusBadRequest, raw)
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("decode error body: %v (body=%s)", err, raw)
+	}
+	if env.Error.Param == nil || *env.Error.Param != "previous_response_id" {
+		t.Fatalf("error.param = %v, want %q", env.Error.Param, "previous_response_id")
+	}
+	if env.Error.Message != "'previous_response_id' refers to a conversation that is too long to continue." {
+		t.Fatalf("error.message = %q, want the literal too-long message", env.Error.Message)
 	}
 }
 

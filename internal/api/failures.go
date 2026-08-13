@@ -127,22 +127,33 @@ func errServiceUnavailable() *apiError {
 }
 
 // errorFromStore renders a store failure for a client. store.ErrNotFound,
-// errStoreUnavailable and errPreviousResponseNotReplayable (history.go) are
-// the only cases with a more specific answer than 500, because they are the
-// only ones this layer's own contract distinguishes from an opaque failure:
-// everything else covers a failure the caller can do nothing about by
-// retrying differently, which is exactly what 500 already means. The three
-// never overlap in practice - a request either never reached a database at
-// all, reached one that answered "not found", or named a real, owned row
-// with the wrong status - but errStoreUnavailable is checked first
-// regardless, so which branch wins is a stated rule rather than an
-// accident of errors.Is's own unwrap order.
+// errStoreUnavailable, errPreviousResponseNotReplayable, errChainBroken and
+// errHistoryBoundExceeded (all history.go) are the only cases with a more
+// specific answer than 500, because they are the only ones this layer's own
+// contract distinguishes from an opaque failure. 500 is a promise this
+// layer only makes when both halves of it are true: the failure is this
+// server's own, and retrying may work. None of the last three sentinels
+// satisfies that promise - each names a fact about the CALLER's own request
+// (a parent that never finished, a chain with a gap in it, a conversation
+// past a configured bound), not this server's own trouble, and no amount of
+// retrying changes any of them, so each renders as a 400 a caller can act
+// on instead. The five never overlap in practice - a request either never
+// reached a database at all, reached one that answered "not found", or
+// named a real, owned parent with a problem of its own - but
+// errStoreUnavailable is checked first regardless, so which branch wins is
+// a stated rule rather than an accident of errors.Is's own unwrap order.
 func errorFromStore(err error) *apiError {
 	if errors.Is(err, errStoreUnavailable) {
 		return errServiceUnavailable()
 	}
 	if errors.Is(err, errPreviousResponseNotReplayable) {
 		return errBadRequest("'previous_response_id' refers to a turn that did not complete successfully and cannot be continued.", "previous_response_id")
+	}
+	if errors.Is(err, errChainBroken) {
+		return errBadRequest("'previous_response_id' refers to a chain that is missing an earlier response and cannot be continued.", "previous_response_id")
+	}
+	if errors.Is(err, errHistoryBoundExceeded) {
+		return errBadRequest("'previous_response_id' refers to a conversation that is too long to continue.", "previous_response_id")
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return errNotFound()

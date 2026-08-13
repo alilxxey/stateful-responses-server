@@ -142,7 +142,12 @@ var errPrefixUnusable = errors.New("api: stored prefix chain is not usable")
 // whichever rebuild mode actually runs — a bound is a fact about the
 // conversation, not about which path happened to serve it, so a chain past
 // either one must fail the same way whether its prefix cache is warm or
-// cold; see rebuildFromPrefix's and rebuildFromItems' own doc comments.
+// cold; see rebuildFromPrefix's and rebuildFromItems' own doc comments. It
+// is a fact about the REQUEST, not about this server: the conversation
+// really is longer than this deployment is configured to continue, and no
+// retry, with no other change, ever succeeds - see errorFromStore
+// (failures.go) for why that is what decides its rendered status, not an
+// opaque 500 that would tell a caller to retry a request no retry can fix.
 var errHistoryBoundExceeded = errors.New("api: history exceeds a configured bound")
 
 // errChainBroken marks a response chain whose own last resolved entry still
@@ -150,10 +155,14 @@ var errHistoryBoundExceeded = errors.New("api: history exceeds a configured boun
 // recursive join could not resolve to a row at all, for a reason
 // chainDepthExceeded's own bound cannot explain (see chainBroken's own doc
 // comment for exactly which reason). Distinct from errHistoryBoundExceeded
-// on purpose even though both render the same way today (see
-// errorFromStore): a bound-exceeded chain might genuinely have more history
-// behind it that a larger bound would reach, while a broken one never will,
-// no matter how the bound is tuned - the parent row itself is gone.
+// on purpose, even though both render as the same 400 status today for the
+// same underlying reason (see errorFromStore): a bound-exceeded chain might
+// genuinely have more history behind it that a larger bound would reach,
+// while a broken one never will, no matter how the bound is tuned - the
+// parent row itself is gone, most often because the caller deleted it
+// (Postgres.DeleteResponse's own doc comment), which is exactly why this is
+// the caller's own fact to be told, not this server's fault to apologise
+// for with a 500 that promises a retry might help.
 var errChainBroken = errors.New("api: response chain references a parent response that no longer exists")
 
 // approxBytesPerToken turns a rendered byte count into a rough token count

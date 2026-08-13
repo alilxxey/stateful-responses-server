@@ -606,6 +606,26 @@ func TestErrorFromStoreMapsEverythingElseTo500(t *testing.T) {
 		"The server had an error while processing your request.", "")
 }
 
+// TestErrorFromStoreMapsChainBrokenAndBoundExceededToTruthful400sNotOpaque500
+// pins the rule errorFromStore's own doc comment states: a 500 is a promise
+// this layer only makes when the failure is genuinely its own and a retry
+// might work. errChainBroken (a parent response the caller itself deleted)
+// and errHistoryBoundExceeded (a conversation past this deployment's own
+// configured limit) are both facts about the CALLER's request that no retry
+// changes, so both render as a 400 naming previous_response_id with a
+// message a caller can act on, never an opaque 500: that status would
+// misreport whose fault this is and invite a retry loop that can never
+// succeed.
+func TestErrorFromStoreMapsChainBrokenAndBoundExceededToTruthful400sNotOpaque500(t *testing.T) {
+	rec := writeAPIError(t, errorFromStore(fmt.Errorf("resolve history: %w", errChainBroken)))
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
+		"'previous_response_id' refers to a chain that is missing an earlier response and cannot be continued.", "previous_response_id")
+
+	rec = writeAPIError(t, errorFromStore(fmt.Errorf("resolve history: %w", errHistoryBoundExceeded)))
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
+		"'previous_response_id' refers to a conversation that is too long to continue.", "previous_response_id")
+}
+
 // TestErrorFromUpstreamRelaysClosedEnum pins that errorFromUpstream reads
 // Code, Type and StatusCode straight off a classified upstream failure
 // rather than re-deriving them, using upstream.Classify - the real
