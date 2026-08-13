@@ -191,11 +191,12 @@ func run() error {
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
 
-	publicListener, err := net.Listen("tcp", public.Addr)
+	var listenConfig net.ListenConfig
+	publicListener, err := listenConfig.Listen(ctx, "tcp", public.Addr)
 	if err != nil {
 		return fmt.Errorf("listen api %s: %w", public.Addr, err)
 	}
-	adminListener, err := net.Listen("tcp", admin.Addr)
+	adminListener, err := listenConfig.Listen(ctx, "tcp", admin.Addr)
 	if err != nil {
 		_ = publicListener.Close()
 		return fmt.Errorf("listen admin %s: %w", admin.Addr, err)

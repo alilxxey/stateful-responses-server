@@ -556,7 +556,7 @@ func unansweredCallIDs(prefix []ChatMessage) []string {
 
 // ConcatMessages joins prefix and messages into a new slice. It never
 // appends into prefix's own backing array: prefix is typically a
-// materialized blob shared across concurrent requests that branch off the
+// materialised blob shared across concurrent requests that branch off the
 // same stored turn, and reusing its backing array would let one branch's
 // append silently corrupt bytes another branch already treats as final.
 func ConcatMessages(prefix, messages []ChatMessage) []ChatMessage {

@@ -154,10 +154,7 @@ func TestRunInvokesEveryKindImmediatelyOnStart(t *testing.T) {
 	stop := startRunner(t, r, ctx, cancel, 2*time.Second)
 
 	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if reaperCalls.Load() >= 1 && partitionCalls.Load() >= 1 && retentionDropCalls.Load() >= 1 && retentionDeleteCalls.Load() >= 1 {
-			break
-		}
+	for reaperCalls.Load() < 1 || partitionCalls.Load() < 1 || retentionDropCalls.Load() < 1 || retentionDeleteCalls.Load() < 1 {
 		if time.Now().After(deadline) {
 			t.Fatalf("not every kind ran immediately: reaper=%d partitions=%d retentionDrop=%d retentionDelete=%d",
 				reaperCalls.Load(), partitionCalls.Load(), retentionDropCalls.Load(), retentionDeleteCalls.Load())

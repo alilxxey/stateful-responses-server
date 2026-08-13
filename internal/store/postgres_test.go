@@ -160,7 +160,7 @@ func TestResponseFromRowDefaultsOnlyMetadata(t *testing.T) {
 	if !got.Background {
 		t.Fatalf("responseFromRow(Background) = false, want true")
 	}
-	// metadata is the only jsonb column normalized: usage, error and
+	// metadata is the only jsonb column normalised: usage, error and
 	// incomplete_details keep their nil-ness because it distinguishes "not yet
 	// set" from an empty object, and only metadata's schema guarantees NOT NULL.
 	if string(got.Metadata) != "{}" {

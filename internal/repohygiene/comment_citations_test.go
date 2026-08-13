@@ -193,7 +193,7 @@ func TestNoProcessCitationsInComments(t *testing.T) {
 		fset := token.NewFileSet()
 		astFile, perr := parser.ParseFile(fset, path, nil, parser.ParseComments)
 		if perr != nil {
-			return nil // a file that fails to parse is a compile error elsewhere, not this test's concern
+			return nil //nolint:nilerr // deliberate: an unparseable file is a compile error elsewhere, not this test's concern
 		}
 
 		for _, cg := range astFile.Comments {

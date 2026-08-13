@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -57,7 +58,7 @@ func TestStaticAuthenticateRejectsEmptyBearer(t *testing.T) {
 	if ownerID != "" {
 		t.Fatalf("Authenticate(\"\") ownerID = %q, want \"\"", ownerID)
 	}
-	if err != ErrUnauthenticated {
+	if !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("Authenticate(\"\") err = %v, want %v", err, ErrUnauthenticated)
 	}
 }
@@ -71,7 +72,7 @@ func TestStaticAuthenticateRejectsUnknownBearer(t *testing.T) {
 	if ownerID != "" {
 		t.Fatalf("Authenticate(unknown) ownerID = %q, want \"\"", ownerID)
 	}
-	if err != ErrUnauthenticated {
+	if !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("Authenticate(unknown) err = %v, want %v", err, ErrUnauthenticated)
 	}
 }
@@ -91,7 +92,7 @@ func TestStaticAuthenticateRejectsPrefixOfARealToken(t *testing.T) {
 	if ownerID != "" {
 		t.Fatalf("Authenticate(prefix) ownerID = %q, want \"\"", ownerID)
 	}
-	if err != ErrUnauthenticated {
+	if !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("Authenticate(prefix) err = %v, want %v", err, ErrUnauthenticated)
 	}
 }

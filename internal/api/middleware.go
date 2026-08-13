@@ -45,7 +45,11 @@ func recoverer(log *slog.Logger) func(http.Handler) http.Handler {
 				if rec == nil {
 					return
 				}
-				if rec == http.ErrAbortHandler {
+				// rec is recover()'s own `any`, not an error: net/http panics
+				// with this exact sentinel value, so a plain comparison is
+				// what actually matches it, and errors.Is is not even
+				// type-applicable to an any.
+				if rec == http.ErrAbortHandler { //nolint:errorlint // any, not error; see comment above
 					panic(rec)
 				}
 

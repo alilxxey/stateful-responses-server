@@ -119,7 +119,7 @@ func (p *Postgres) WalkPrefixChain(ctx context.Context, responseID string, maxDe
 	start := time.Now()
 	rows, err := p.q.WalkPrefixChain(ctx, sqlcgen.WalkPrefixChainParams{
 		ResponseID: responseID,
-		MaxDepth:   clampInt32(maxDepth),
+		MaxDepth:   ClampInt32(maxDepth),
 	})
 	if err := observe("walk_prefix_chain", start, err); err != nil {
 		return nil, err

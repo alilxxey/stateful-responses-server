@@ -260,7 +260,7 @@ func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page Inpu
 			OwnerID:    ownerID,
 			AfterSeq:   page.AfterSeq,
 			AfterID:    page.AfterID,
-			RowLimit:   int32(page.Limit),
+			RowLimit:   ClampInt32(page.Limit),
 		})
 	} else {
 		rows, err = p.q.ListResponseInputItemsDesc(ctx, sqlcgen.ListResponseInputItemsDescParams{
@@ -268,7 +268,7 @@ func (p *Postgres) ListInputItems(ctx context.Context, ownerID string, page Inpu
 			OwnerID:    ownerID,
 			AfterSeq:   page.AfterSeq,
 			AfterID:    page.AfterID,
-			RowLimit:   int32(page.Limit),
+			RowLimit:   ClampInt32(page.Limit),
 		})
 	}
 	if err := observe("list_input_items", start, err); err != nil {
@@ -296,7 +296,7 @@ func (p *Postgres) ListConversationItems(ctx context.Context, ownerID string, pa
 			OwnerID:        ownerID,
 			AfterCreatedAt: afterCreatedAt,
 			AfterID:        afterID,
-			RowLimit:       int32(page.Limit),
+			RowLimit:       ClampInt32(page.Limit),
 		})
 	} else {
 		rows, err = p.q.ListConversationItemsDesc(ctx, sqlcgen.ListConversationItemsDescParams{
@@ -304,7 +304,7 @@ func (p *Postgres) ListConversationItems(ctx context.Context, ownerID string, pa
 			OwnerID:        ownerID,
 			AfterCreatedAt: afterCreatedAt,
 			AfterID:        afterID,
-			RowLimit:       int32(page.Limit),
+			RowLimit:       ClampInt32(page.Limit),
 		})
 	}
 	if err := observe("list_conversation_items", start, err); err != nil {

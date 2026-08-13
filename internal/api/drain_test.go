@@ -136,7 +136,7 @@ func startHeldStream(t testing.TB, srv *Server, model string) (out *syncBuffer, 
 // delta - translated from an upstream chunk that has already crossed the
 // wire, through the accumulator, into this recorder's own body - not
 // merely response.created, which createStreaming writes before it has even
-// dialed the upstream. Both the handler goroutine and the body are checked
+// dialled the upstream. Both the handler goroutine and the body are checked
 // to still be incomplete at the instant BeginShutdown runs, and only then
 // does the upstream's own hold get released - after Drain is already
 // polling - so the ordering is real, not assumed.
@@ -250,7 +250,7 @@ func TestReadinessFlipsBeforeDrainCompletes(t *testing.T) {
 // body a client can act on, not admitted and then left to race the drain
 // deadline. fake.RequestCount and Streams().Active are both checked at zero
 // afterward - not merely that the status code was some 5xx - since a
-// refusal that still dialed the upstream or still held a stream slot before
+// refusal that still dialled the upstream or still held a stream slot before
 // failing would be exactly the accept-then-kill shape this exists to rule
 // out.
 //

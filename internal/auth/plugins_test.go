@@ -14,7 +14,7 @@ func TestPassthroughRejectsEmptyBearer(t *testing.T) {
 	if ownerID != "" {
 		t.Fatalf("Authenticate(\"\") ownerID = %q, want \"\"", ownerID)
 	}
-	if err != ErrUnauthenticated {
+	if !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("Authenticate(\"\") err = %v, want %v", err, ErrUnauthenticated)
 	}
 }

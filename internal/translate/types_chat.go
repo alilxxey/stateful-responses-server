@@ -30,7 +30,7 @@ type ChatToolCall struct {
 // sends upstream and the shape a synchronous completion's choice carries
 // back.
 //
-// Field order here is the byte order of the stored prefix: the materialized
+// Field order here is the byte order of the stored prefix: the materialised
 // prefix blob and PromptHash are both computed from this exact struct's
 // JSON encoding, so reordering these fields moves the cache key of every
 // previously stored prefix, not just new ones.

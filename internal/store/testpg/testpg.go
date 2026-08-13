@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	// database/sql needs a driver registered under the "pgx" name for goose,
 	// which drives migrations through database/sql rather than through pgx's
 	// own pool interface.
@@ -91,15 +92,15 @@ var lockAcquireTimeout = 30 * time.Second
 
 // crossProcessLockKey is an arbitrary, fixed Postgres advisory lock key
 // every process running this package's tests agrees on. lockToken above
-// only ever serializes callers within ONE compiled test binary: `go test
+// only ever serialises callers within ONE compiled test binary: `go test
 // ./...` runs a separate binary per package, each with its own independent
 // copy of that channel, so two packages that both call Open (one storage,
 // one API, say) can truncate the shared tables out from under each other's
 // still-in-flight test even though neither one individually did anything
 // wrong. A session-level advisory lock lives on the server, not in either
-// binary's memory, which is what actually delivers the "Open serializes
+// binary's memory, which is what actually delivers the "Open serialises
 // its callers" promise this file's own doc comment already makes, once
-// there is more than one binary to serialize.
+// there is more than one binary to serialise.
 const crossProcessLockKey = 913621175
 
 // acquireCrossProcessLock blocks, bounded by lockAcquireTimeout, until this
@@ -165,7 +166,7 @@ func releaseCrossProcessLock(t *testing.T, conn *pgxpool.Conn) {
 // defect in the code. It is also not silently passing: t.Skip leaves an
 // unmistakable mark in the test output.
 //
-// Every table is shared, so Open serializes its callers for the whole of
+// Every table is shared, so Open serialises its callers for the whole of
 // their body plus cleanup: a test that calls t.Parallel is safe to write,
 // but it will run its critical section alone rather than alongside
 // siblings. Calling Open twice from the same test panics immediately
@@ -254,7 +255,7 @@ func Open(t *testing.T) *DB {
 // safe against two concurrent first-time migrations of the same database.
 // A container this binary started itself never reaches the locked branch,
 // on purpose - testcontainers hands back a fresh, private database nothing
-// else is migrating concurrently, so there is nothing to serialize against.
+// else is migrating concurrently, so there is nothing to serialise against.
 func bootstrap() (*DB, string, error) {
 	ctx := context.Background()
 

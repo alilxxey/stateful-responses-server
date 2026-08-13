@@ -356,7 +356,6 @@ func TestPropertySnapshotPlusDeltasMatchesFullRender(t *testing.T) {
 	// illegal one asserts the documented divergence instead of merely
 	// "not equal".
 	for k := 0; k <= n; k++ {
-		k := k
 		t.Run(fmt.Sprintf("cut/k=%d", k), func(t *testing.T) {
 			prefix := RenderMessages(items[:k], opts)
 			chunked := AppendMessages(prefix, items[k:], opts)
@@ -458,7 +457,6 @@ func TestPropertySnapshotPlusDeltasMatchesFullRender(t *testing.T) {
 	legalChains, totalChains := 0, 0
 	for k1 := 0; k1 <= n; k1++ {
 		for k2 := k1; k2 <= n; k2++ {
-			k1, k2 := k1, k2
 			totalChains++
 			wantLegal := legalAppendCut(items, k1) && legalAppendCut(items, k2)
 			if wantLegal {
@@ -611,7 +609,6 @@ func TestPropertyConcatMessagesIsAssociative(t *testing.T) {
 	exercisedThreeWay := 0
 	for i := 0; i <= n; i++ {
 		for j := i; j <= n; j++ {
-			i, j := i, j
 			totalSplits++
 			if i > 0 && j > i && j < n {
 				exercisedThreeWay++

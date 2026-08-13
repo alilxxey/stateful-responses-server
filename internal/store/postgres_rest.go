@@ -249,7 +249,7 @@ func runMaintenanceLocked[T any](ctx context.Context, pool *pgxpool.Pool, lockKe
 func (p *Postgres) EnsurePartitions(ctx context.Context, aheadMonths int) ([]string, error) {
 	start := time.Now()
 	names, err := runMaintenanceLocked(ctx, p.pool, lockKeyPartitionMaintenance, func(ctx context.Context, tx pgx.Tx) ([]string, error) {
-		return sqlcgen.New(tx).EnsurePartitions(ctx, clampInt32(aheadMonths))
+		return sqlcgen.New(tx).EnsurePartitions(ctx, ClampInt32(aheadMonths))
 	})
 	if err := observe("ensure_partitions", start, err); err != nil {
 		return nil, err
@@ -289,7 +289,7 @@ func (p *Postgres) DeleteExpiredConversations(ctx context.Context, retention tim
 		q := sqlcgen.New(tx)
 		ids, err := q.SelectExpiredConversationIDs(ctx, sqlcgen.SelectExpiredConversationIDsParams{
 			RetentionSeconds: retention.Seconds(),
-			RowLimit:         clampInt32(batch),
+			RowLimit:         ClampInt32(batch),
 		})
 		if err != nil {
 			return 0, fmt.Errorf("store: delete expired conversations: select candidates: %w", err)

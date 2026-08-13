@@ -378,7 +378,7 @@ func notFoundBody(model string) string {
 // Step can script the first without the second.
 func (s *Server) writeStream(w http.ResponseWriter, r *http.Request, step Step, status int) {
 	if step.Timing != nil {
-		// A Server that has already been told to Close cannot honor a
+		// A Server that has already been told to Close cannot honour a
 		// delay or a hold: nothing would ever unblock either wait again
 		// once s.closed already fired. Refusing loudly here, before any
 		// byte of the response exists to commit to a status code, is what
@@ -386,7 +386,7 @@ func (s *Server) writeStream(w http.ResponseWriter, r *http.Request, step Step, 
 		// empty-bodied success.
 		select {
 		case <-s.closed:
-			writeJSONError(w, http.StatusInternalServerError, `{"error":{"message":"this fake Server has been closed; a Timing-scripted delay or hold can no longer be honored","type":"server_error","code":"fakeupstream_closed"}}`)
+			writeJSONError(w, http.StatusInternalServerError, `{"error":{"message":"this fake Server has been closed; a Timing-scripted delay or hold can no longer be honoured","type":"server_error","code":"fakeupstream_closed"}}`)
 			return
 		default:
 		}
