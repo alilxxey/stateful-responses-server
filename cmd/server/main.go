@@ -130,6 +130,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("auth: %w", err)
 	}
+	registerAuthReadinessCheck(readiness, authenticator)
 
 	// A wrong-length or absent-while-referenced key already failed cfg's
 	// own validation before this point (config.go's Load), so the only way
