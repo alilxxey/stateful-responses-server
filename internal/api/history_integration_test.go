@@ -1748,3 +1748,498 @@ func TestOneBlobPerResponse(t *testing.T) {
 		}
 	}
 }
+
+// --- the items fallback, a snapshot boundary, and reasoning, all forced
+// through the real HTTP handler rather than a direct call ---
+
+// newIntegrationServerWithSnapshotInterval mirrors newIntegrationServer
+// (harness_integration_test.go) exactly, parameterizing only
+// SnapshotInterval: a test that needs to force a real snapshot boundary
+// cannot wait out productionSnapshotInterval's own 8 turns just to reach
+// one and stay a fast, deterministic unit test.
+func newIntegrationServerWithSnapshotInterval(t testing.TB, db *testpg.DB, up *upstream.Client, interval int) *Server {
+	t.Helper()
+	return New(Deps{
+		Logger: testLogger(t), Auth: testAuth(t), Store: storeHandleFor(db.Store), Upstream: up,
+		MaxRequestBytes:  8 << 20,
+		SnapshotInterval: interval,
+		MaxChainDepth:    defaultMaxChainDepth,
+		MaxHistoryItems:  defaultMaxHistoryItems,
+		PrefixWalkDepth:  defaultPrefixWalkDepth,
+	})
+}
+
+// TestResolveHistoryFallsBackOverHTTPWhenBlobIsAbsent forces the items
+// fallback through the one path that matters - a real request via
+// s.Handler(), openTurn/finishTurn/savePrefix included - by deleting the
+// root turn's own real prefix blob row directly, the same state a
+// retention sweep or a write that silently failed would leave behind.
+// Calling resolveHistory or openTurn/finishTurn directly can prove the
+// fallback renders correctly once it has already been chosen, but never
+// exercises the branch in production code that actually CHOOSES it under
+// real request pressure - the one thing only a real request can prove.
+func TestResolveHistoryFallsBackOverHTTPWhenBlobIsAbsent(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	up, fake := recordingUpstream(t)
+	s := newIntegrationServer(t, db, up)
+	h := s.Handler()
+
+	const firstQuestion = "What is the capital of France?"
+	const secondQuestion = "And what is its population?"
+	const scriptedAnswer = "Hello" // fakeupstream's own textScenario fixture, not read off any response.
+
+	firstBody := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelText, firstQuestion)
+	rec1 := doJSON(t, h, http.MethodPost, "/v1/responses", firstBody, testBearer)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first turn status = %d, want 200 (body=%s)", rec1.Code, rec1.Body.String())
+	}
+	var resp1 translate.Response
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		blob, err := db.Store.GetPrefixBlob(ctx, resp1.ID)
+		return err == nil && blob.Kind == store.BlobSnapshot
+	})
+
+	if _, err := db.Pool.Exec(ctx, "delete from prefix_blobs where response_id = $1", resp1.ID); err != nil {
+		t.Fatalf("delete prefix_blobs row for %s: %v", resp1.ID, err)
+	}
+	if _, err := db.Store.GetPrefixBlob(ctx, resp1.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetPrefixBlob after deletion = %v, want store.ErrNotFound: setup did not actually remove the row", err)
+	}
+
+	secondBody := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelText, resp1.ID, secondQuestion)
+	rec2 := doJSON(t, h, http.MethodPost, "/v1/responses", secondBody, testBearer)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second turn status = %d, want 200 (body=%s): a missing blob must fall back to items, never fail the request", rec2.Code, rec2.Body.String())
+	}
+	var resp2 translate.Response
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+
+	requests := fake.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("fake upstream received %d requests, want 2", len(requests))
+	}
+	got := decodeSentMessages(t, requests[1].Body)
+	want := translate.ConcatMessages(
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, firstQuestion)},
+			{Item: fxMsg(translate.ChatRoleAssistant, scriptedAnswer)},
+		}, translate.RenderOptions{}),
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, secondQuestion)},
+		}, translate.RenderOptions{}),
+	)
+	wantBytes, err := translate.MarshalMessages(want)
+	if err != nil {
+		t.Fatalf("MarshalMessages(want): %v", err)
+	}
+	gotBytes, err := translate.MarshalMessages(got)
+	if err != nil {
+		t.Fatalf("MarshalMessages(got): %v", err)
+	}
+	if !bytes.Equal(wantBytes, gotBytes) {
+		t.Fatalf("items fallback over real HTTP, forced by a genuinely absent blob, diverged from a clean render:\ngot  %s\nwant %s", gotBytes, wantBytes)
+	}
+
+	// Ground truth for WHY: resolveHistory must actually have taken the
+	// items path for this follow-up, not merely produced the same bytes by
+	// coincidence.
+	full, err := s.resolveHistory(ctx, testOwner, &resp1.ID)
+	if err != nil {
+		t.Fatalf("resolveHistory: %v", err)
+	}
+	if full.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = true, want false: the first turn's own prefix blob was deleted above")
+	}
+
+	// The fallback turn's own new write must still be a fresh snapshot, not
+	// a delta against a parent it has no real, hash-verified prefix
+	// relationship to: an items-served turn's own PrefixChainLen is always
+	// 0, which trivially satisfies "< SnapshotInterval", so the gate that
+	// stops it writing a delta is FromPrefix alone, not the interval check.
+	waitFor(t, func() bool {
+		_, err := db.Store.GetPrefixBlob(ctx, resp2.ID)
+		return err == nil
+	})
+	blob2, err := db.Store.GetPrefixBlob(ctx, resp2.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(second turn): %v", err)
+	}
+	if blob2.Kind != store.BlobSnapshot {
+		t.Fatalf("second turn's own new prefix blob kind = %v, want %v: an items-fallback turn must always write a fresh snapshot, never a delta", blob2.Kind, store.BlobSnapshot)
+	}
+}
+
+// TestResolveHistoryFallsBackOverHTTPWhenSingleSnapshotHashIsCorrupted
+// covers a chain length no other hash test in this module reaches:
+// TestResolveHistoryFallsBackAndCountsMismatchOnCorruptPromptHash corrupts
+// the head of a THREE-blob chain (standardConversation), never the
+// single-blob case - a root turn replaying off nothing but its own
+// snapshot, the very first follow-up in any conversation. A hash check that
+// special-cased "the chain is exactly one blob" as "trust it without
+// comparing hashes" would still pass every other hash test in this module
+// while silently accepting a corrupted root. This also forces the same
+// items fallback as the test above, this time through the hash-mismatch
+// gate rather than a missing row, over a real HTTP round trip.
+func TestResolveHistoryFallsBackOverHTTPWhenSingleSnapshotHashIsCorrupted(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	up, fake := recordingUpstream(t)
+	s := newIntegrationServer(t, db, up)
+	h := s.Handler()
+
+	const firstQuestion = "What is the capital of France?"
+	const secondQuestion = "And what is its population?"
+	const scriptedAnswer = "Hello" // fakeupstream's own textScenario fixture, not read off any response.
+
+	firstBody := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelText, firstQuestion)
+	rec1 := doJSON(t, h, http.MethodPost, "/v1/responses", firstBody, testBearer)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first turn status = %d, want 200 (body=%s)", rec1.Code, rec1.Body.String())
+	}
+	var resp1 translate.Response
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		blob, err := db.Store.GetPrefixBlob(ctx, resp1.ID)
+		return err == nil && blob.Kind == store.BlobSnapshot
+	})
+
+	head, err := db.Store.GetPrefixBlob(ctx, resp1.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob: %v", err)
+	}
+	corrupted := append([]byte(nil), head.PromptHash...)
+	corrupted[0] ^= 0xFF
+	if err := db.Store.PutPrefixBlob(ctx, store.PrefixBlob{
+		ResponseID: resp1.ID, Kind: head.Kind, ParentID: head.ParentID,
+		Body: head.Body, RawLen: head.RawLen, PromptHash: corrupted,
+	}); err != nil {
+		t.Fatalf("PutPrefixBlob(corrupted hash): %v", err)
+	}
+
+	before := obstest.CounterValue(t, "prompt_hash_mismatch_total", nil)
+
+	secondBody := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelText, resp1.ID, secondQuestion)
+	rec2 := doJSON(t, h, http.MethodPost, "/v1/responses", secondBody, testBearer)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second turn status = %d, want 200 (body=%s): a corrupted single-snapshot chain must fall back to items, never fail the request", rec2.Code, rec2.Body.String())
+	}
+	var resp2 translate.Response
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+
+	requests := fake.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("fake upstream received %d requests, want 2", len(requests))
+	}
+	got := decodeSentMessages(t, requests[1].Body)
+	want := translate.ConcatMessages(
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, firstQuestion)},
+			{Item: fxMsg(translate.ChatRoleAssistant, scriptedAnswer)},
+		}, translate.RenderOptions{}),
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, secondQuestion)},
+		}, translate.RenderOptions{}),
+	)
+	wantBytes, err := translate.MarshalMessages(want)
+	if err != nil {
+		t.Fatalf("MarshalMessages(want): %v", err)
+	}
+	gotBytes, err := translate.MarshalMessages(got)
+	if err != nil {
+		t.Fatalf("MarshalMessages(got): %v", err)
+	}
+	if !bytes.Equal(wantBytes, gotBytes) {
+		t.Fatalf("items fallback over real HTTP, forced by a corrupted single-snapshot hash, diverged from a clean render (a version that trusted the corrupted root would send the tampered bytes instead):\ngot  %s\nwant %s", gotBytes, wantBytes)
+	}
+
+	after := obstest.CounterValue(t, "prompt_hash_mismatch_total", nil)
+	if after != before+1 {
+		t.Fatalf("prompt_hash_mismatch_total = %v, want exactly %v (one mismatch, not zero and not more than one)", after, before+1)
+	}
+
+	full, err := s.resolveHistory(ctx, testOwner, &resp1.ID)
+	if err != nil {
+		t.Fatalf("resolveHistory: %v", err)
+	}
+	if full.FromPrefix {
+		t.Fatal("resolveHistory.FromPrefix = true, want false: the root's own single-blob chain has a corrupted hash")
+	}
+
+	waitFor(t, func() bool {
+		_, err := db.Store.GetPrefixBlob(ctx, resp2.ID)
+		return err == nil
+	})
+	blob2, err := db.Store.GetPrefixBlob(ctx, resp2.ID)
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(second turn): %v", err)
+	}
+	if blob2.Kind != store.BlobSnapshot {
+		t.Fatalf("second turn's own new prefix blob kind = %v, want %v: an items-fallback turn must always write a fresh snapshot, never a delta", blob2.Kind, store.BlobSnapshot)
+	}
+}
+
+// TestConversationCrossesASnapshotBoundaryReplayingByteForByteThroughRealHTTP
+// drives six real turns through s.Handler() with SnapshotInterval=3, so the
+// sequence of prefix blob kinds is snapshot, delta, delta, SNAPSHOT (the
+// boundary), delta, delta - two deltas accumulate before the first
+// boundary, a fresh snapshot is written exactly at it, and two more deltas
+// accumulate riding that SECOND snapshot, including the turn immediately
+// after the boundary (turn 5), which no test anywhere in this package
+// previously opened. Every one of the six turns' own upstream request body
+// is compared byte for byte against an independently rendered expectation,
+// not merely the boundary turn's own blob Kind the way the closest
+// pre-existing test (persist_integration_test.go,
+// TestSavePrefixSnapshotDeltaSnapshotSequenceIsWalkableEndToEnd, driven
+// directly rather than over HTTP) does. The root turn also carries a real
+// Instructions field and every turn is a plain new question, never a tool
+// output: an instructions-bearing, pure-text, multi-turn fast-path
+// conversation actually driven over HTTP, distinct from
+// TestPrefixAndItemRebuildAgree's own tool-output-shaped follow-up and
+// TestSecondTurnReplaysTheFirst's own instructions-free one - each of those
+// two proves its own property only in the absence of the other's hazard,
+// so a dropped Instructions message on an ordinary text follow-up, several
+// turns deep past a snapshot boundary, would have nothing here to catch it
+// without this test.
+func TestConversationCrossesASnapshotBoundaryReplayingByteForByteThroughRealHTTP(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	up, fake := recordingUpstream(t)
+	s := newIntegrationServerWithSnapshotInterval(t, db, up, 3)
+	h := s.Handler()
+
+	const instructions = "Answer every question in exactly one short sentence."
+	const scriptedAnswer = "Hello" // fakeupstream's own textScenario fixture, not read off any response.
+	questions := []string{
+		"What is the capital of France?",
+		"And what is its population?",
+		"Which river runs through it?",
+		"What about its most famous museum?",
+		"Who designed the glass pyramid there?",
+		"When was that pyramid completed?",
+	}
+	wantKinds := []store.BlobKind{
+		store.BlobSnapshot, store.BlobDelta, store.BlobDelta,
+		store.BlobSnapshot, store.BlobDelta, store.BlobDelta,
+	}
+
+	turns := make([]fixtureTurn, len(questions))
+	for i, q := range questions {
+		turns[i] = fixtureTurn{
+			id:     fmt.Sprintf("boundary-turn-%d", i), // ground-truth-render bookkeeping only; never stored, never sent
+			input:  []translate.Item{fxMsg(translate.ChatRoleUser, q)},
+			output: []translate.Item{fxMsg(translate.ChatRoleAssistant, scriptedAnswer)},
+		}
+	}
+	turns[0].instructions = strPtr(instructions)
+
+	var prevID *string
+	realIDs := make([]string, len(questions))
+	for i, q := range questions {
+		var body string
+		if i == 0 {
+			body = fmt.Sprintf(`{"model":%q,"store":true,"instructions":%q,"input":[{"role":"user","content":%q}]}`,
+				fakeupstream.ModelText, instructions, q)
+		} else {
+			body = fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":%q}]}`,
+				fakeupstream.ModelText, *prevID, q)
+		}
+		rec := doJSON(t, h, http.MethodPost, "/v1/responses", body, testBearer)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("turn %d status = %d, want 200 (body=%s)", i+1, rec.Code, rec.Body.String())
+		}
+		var resp translate.Response
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("turn %d: decode response: %v", i+1, err)
+		}
+
+		waitFor(t, func() bool {
+			blob, err := db.Store.GetPrefixBlob(ctx, resp.ID)
+			return err == nil && blob.Kind == wantKinds[i]
+		})
+		blob, err := db.Store.GetPrefixBlob(ctx, resp.ID)
+		if err != nil {
+			t.Fatalf("turn %d: GetPrefixBlob: %v", i+1, err)
+		}
+		if blob.Kind != wantKinds[i] {
+			t.Fatalf("turn %d: prefix blob kind = %v, want %v (snapshot/delta/delta/SNAPSHOT/delta/delta sequence at SnapshotInterval=3)", i+1, blob.Kind, wantKinds[i])
+		}
+
+		priorOpts := chainRenderOptions(turns[:i], translate.RenderOptions{})
+		prior := translate.RenderMessages(chainHistoryItems(turns[:i]), priorOpts)
+		ownOpts := translate.RenderOptions{}
+		if i == 0 {
+			ownOpts.Instructions = turns[0].instructions
+		}
+		ownInput := translate.RenderMessages([]translate.HistoryItem{{Item: turns[i].input[0]}}, ownOpts)
+		want := translate.ConcatMessages(prior, ownInput)
+		wantBytes, err := translate.MarshalMessages(want)
+		if err != nil {
+			t.Fatalf("turn %d: MarshalMessages(want): %v", i+1, err)
+		}
+
+		requests := fake.Requests()
+		if len(requests) != i+1 {
+			t.Fatalf("turn %d: fake upstream received %d requests so far, want %d", i+1, len(requests), i+1)
+		}
+		got := decodeSentMessages(t, requests[i].Body)
+		gotBytes, err := translate.MarshalMessages(got)
+		if err != nil {
+			t.Fatalf("turn %d: MarshalMessages(got): %v", i+1, err)
+		}
+		if !bytes.Equal(wantBytes, gotBytes) {
+			t.Fatalf("turn %d: upstream request body diverged from an independently rendered expectation:\ngot  %s\nwant %s", i+1, gotBytes, wantBytes)
+		}
+
+		realIDs[i] = resp.ID
+		id := resp.ID
+		prevID = &id
+	}
+
+	// Setup check: the sequence above only proves anything about crossing a
+	// boundary and riding a second snapshot if turn 4 really did reset the
+	// chain (a fresh snapshot with no parent) rather than merely happening
+	// to carry the BlobSnapshot kind while still chaining onto turn 3, and
+	// if turn 5 and turn 6's own deltas really do chain onto turn 4's fresh
+	// snapshot rather than reaching further back past it.
+	turn4Blob, err := db.Store.GetPrefixBlob(ctx, realIDs[3])
+	if err != nil {
+		t.Fatalf("GetPrefixBlob(turn 4): %v", err)
+	}
+	if turn4Blob.ParentID != nil {
+		t.Fatalf("turn 4's own prefix blob ParentID = %v, want nil: a fresh snapshot at the boundary must not chain onto the turn before it", *turn4Blob.ParentID)
+	}
+	turn6Chain, err := db.Store.WalkPrefixChain(ctx, realIDs[5], 50)
+	if err != nil {
+		t.Fatalf("WalkPrefixChain(turn 6): %v", err)
+	}
+	if len(turn6Chain) != 3 || turn6Chain[0].ResponseID != realIDs[3] || turn6Chain[1].ResponseID != realIDs[4] || turn6Chain[2].ResponseID != realIDs[5] {
+		got := make([]string, len(turn6Chain))
+		for i, b := range turn6Chain {
+			got[i] = b.ResponseID
+		}
+		t.Fatalf("turn 6's own prefix chain = %v, want exactly [turn4, turn5, turn6] (the second snapshot plus its own two riding deltas, nothing from before the boundary)", got)
+	}
+}
+
+// TestReasoningRoundTripsByteForByteThroughRealHTTP drives reasoning
+// content through the real create endpoint end to end -
+// TranslateCompletion parsing a real chat.completions
+// reasoning_content field, AppendItems persisting the resulting
+// ItemTypeReasoning row, savePrefix rendering it into the stored blob - and
+// then checks the NEXT turn's own real upstream request carries that exact
+// text back in the wire assistant message's own reasoning_content field.
+// Every other test in this package that stores or replays a reasoning item
+// builds a translate.Item{Reasoning: ...} by hand and writes it straight to
+// storage (mustStoreTurn/mustWritePrefixChain); none of them prove the real
+// parsing half of the round trip, only the replay half.
+func TestReasoningRoundTripsByteForByteThroughRealHTTP(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+	up, fake := recordingUpstream(t)
+	s := newIntegrationServer(t, db, up)
+	h := s.Handler()
+
+	const firstQuestion = "Should I refactor this function before the deadline?"
+	const secondQuestion = "What about the tests around it?"
+	const reasoningText = "Considering the request before answering." // fakeupstream's own reasoningScenario fixture.
+	const scriptedAnswer = "Here is the answer."                      // fakeupstream's own reasoningScenario fixture.
+
+	firstBody := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelReasoning, firstQuestion)
+	rec1 := doJSON(t, h, http.MethodPost, "/v1/responses", firstBody, testBearer)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first turn status = %d, want 200 (body=%s)", rec1.Code, rec1.Body.String())
+	}
+	var resp1 translate.Response
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode first response: %v", err)
+	}
+
+	// Setup check: this fixture only proves anything about a real round trip
+	// if the real completion-translation path actually produced a reasoning
+	// item from the real "reasoning_content" field in the fake upstream's
+	// scripted response, not merely one this test fabricated and stored by
+	// hand the way every other reasoning-bearing fixture in this file does.
+	var haveReasoning bool
+	for _, item := range resp1.Output {
+		if item.Type == translate.ItemTypeReasoning && item.Reasoning != nil {
+			haveReasoning = true
+		}
+	}
+	if !haveReasoning {
+		t.Fatalf("first response carried no reasoning item, want one produced by the real completion-translation path: output=%+v", resp1.Output)
+	}
+
+	waitFor(t, func() bool {
+		blob, err := db.Store.GetPrefixBlob(ctx, resp1.ID)
+		return err == nil && blob.Kind == store.BlobSnapshot
+	})
+
+	secondBody := fmt.Sprintf(`{"model":%q,"store":true,"previous_response_id":%q,"input":[{"role":"user","content":%q}]}`,
+		fakeupstream.ModelReasoning, resp1.ID, secondQuestion)
+	rec2 := doJSON(t, h, http.MethodPost, "/v1/responses", secondBody, testBearer)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second turn status = %d, want 200 (body=%s)", rec2.Code, rec2.Body.String())
+	}
+	var resp2 translate.Response
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode second response: %v", err)
+	}
+
+	requests := fake.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("fake upstream received %d requests, want 2", len(requests))
+	}
+	got := decodeSentMessages(t, requests[1].Body)
+	want := translate.ConcatMessages(
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, firstQuestion)},
+			{Item: fxReasoning(reasoningText)},
+			{Item: fxMsg(translate.ChatRoleAssistant, scriptedAnswer)},
+		}, translate.RenderOptions{}),
+		translate.RenderMessages([]translate.HistoryItem{
+			{Item: fxMsg(translate.ChatRoleUser, secondQuestion)},
+		}, translate.RenderOptions{}),
+	)
+	wantBytes, err := translate.MarshalMessages(want)
+	if err != nil {
+		t.Fatalf("MarshalMessages(want): %v", err)
+	}
+	gotBytes, err := translate.MarshalMessages(got)
+	if err != nil {
+		t.Fatalf("MarshalMessages(got): %v", err)
+	}
+	if !bytes.Equal(wantBytes, gotBytes) {
+		t.Fatalf("second turn's own upstream request body diverged from the first turn's own reasoning-bearing conversation plus its new input:\ngot  %s\nwant %s", gotBytes, wantBytes)
+	}
+
+	// The byte comparison above already proves this, but states it plainly,
+	// independent of that comparison: the reasoning text rides the wire in
+	// the dedicated reasoning_content field of the assistant message, not
+	// folded into ordinary content and not dropped.
+	if len(got) != 3 {
+		t.Fatalf("second turn's own upstream request carried %d messages, want 3 (user, reasoning+content assistant, user)", len(got))
+	}
+	if got[1].Role != translate.ChatRoleAssistant {
+		t.Fatalf("second turn's own upstream request messages[1].Role = %q, want %q", got[1].Role, translate.ChatRoleAssistant)
+	}
+	if got[1].ReasoningContent != reasoningText {
+		t.Fatalf("second turn's own upstream request messages[1].ReasoningContent = %q, want %q", got[1].ReasoningContent, reasoningText)
+	}
+}
