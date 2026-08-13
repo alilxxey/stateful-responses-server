@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
 	"github.com/stateful-responses/stateful-responses-server/internal/jobs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
@@ -340,4 +342,122 @@ func TestTwoRunnersConcurrentReplicasDoNotDoubleReap(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("both runners did not stop within 10s")
 	}
+}
+
+// detachmentProbeStore wraps a real *store.Postgres so a tick's own store
+// call does genuine, slow work against a real connection: a raw pg_sleep
+// issued on the tick's own context, immediately followed - still on that
+// same context - by an insert that only a caller whose connection survived
+// the sleep could ever reach. Wrapping the real store rather than faking it
+// is the whole point: internal/jobs' own unit suite already proves
+// detachment against a fake whose ctx.Err() it reads back directly, which
+// cannot rule out a real driver treating a caller-supplied context
+// differently once real network I/O is involved.
+type detachmentProbeStore struct {
+	*store.Postgres
+	pool     *pgxpool.Pool
+	sleep    time.Duration
+	marker   string
+	started  chan struct{}
+	finished chan error
+}
+
+func (s *detachmentProbeStore) DropExpiredPartitions(ctx context.Context, retention time.Duration) ([]string, error) {
+	close(s.started)
+	_, sleepErr := s.pool.Exec(ctx, "select pg_sleep($1)", s.sleep.Seconds())
+	if sleepErr != nil {
+		s.finished <- sleepErr
+		return nil, sleepErr
+	}
+	_, insertErr := s.pool.Exec(ctx, "insert into jobs (response_id, state) values ($1, 'done')", s.marker)
+	s.finished <- insertErr
+	if insertErr != nil {
+		return nil, insertErr
+	}
+	return s.Postgres.DropExpiredPartitions(ctx, retention)
+}
+
+// TestTickDetachmentSurvivesRealCancelledContextAgainstRealPostgres closes
+// the one gap internal/jobs' own fake-backed shutdown tests cannot: this
+// drives an actual pg_sleep and a real insert against a live Postgres
+// connection, cancels the Runner's own outer context mid-sleep (exactly
+// what SIGTERM does to ctx in cmd/server), and confirms both the sleep and
+// the insert that follows it complete anyway - the real backend never sees
+// the outer cancellation, not merely a fake's ctx.Err() reading nil.
+func TestTickDetachmentSurvivesRealCancelledContextAgainstRealPostgres(t *testing.T) {
+	db := testpg.Open(t)
+	ctx := context.Background()
+
+	marker := "resp-detachment-probe-" + time.Now().Format("150405.000000000")
+	probe := &detachmentProbeStore{
+		Postgres: db.Store,
+		pool:     db.Pool,
+		sleep:    1500 * time.Millisecond,
+		marker:   marker,
+		started:  make(chan struct{}),
+		finished: make(chan error, 1),
+	}
+
+	r := jobs.New(storeHandle{s: probe}, discardLog(), jobs.Options{
+		Enabled:       true,
+		PollInterval:  time.Hour,
+		ReaperTimeout: time.Minute,
+		RetentionDays: 30,
+	})
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		r.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancelRun()
+		select {
+		case <-runDone:
+		case <-time.After(10 * time.Second):
+			t.Errorf("Run leaked past test cleanup")
+		}
+	})
+
+	select {
+	case <-probe.started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("DropExpiredPartitions was never reached")
+	}
+
+	// Cancel the OUTER context well before the sleep would finish on its
+	// own - the exact mid-statement moment shutdown's SIGTERM handling
+	// produces - and confirm the sleep is not cut short by it.
+	start := time.Now()
+	time.Sleep(300 * time.Millisecond)
+	cancelRun()
+
+	var probeErr error
+	select {
+	case probeErr = <-probe.finished:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("probe never finished after the outer context was cancelled mid-sleep")
+	}
+	elapsed := time.Since(start)
+
+	if probeErr != nil {
+		t.Fatalf("probe's sleep+insert failed: %v (elapsed %s) - the outer context cancellation reached the real connection", probeErr, elapsed)
+	}
+	if elapsed < probe.sleep {
+		t.Fatalf("probe finished after only %s, want at least the full %s sleep: the outer cancellation appears to have cut it short", elapsed, probe.sleep)
+	}
+
+	if !jobExistsGlobal(t, ctx, db, marker) {
+		t.Fatalf("marker row %s was never inserted: the real connection was aborted before the insert that follows the sleep", marker)
+	}
+}
+
+func jobExistsGlobal(t *testing.T, ctx context.Context, db *testpg.DB, responseID string) bool {
+	t.Helper()
+	var exists bool
+	if err := db.Pool.QueryRow(ctx, "select exists(select 1 from jobs where response_id = $1)", responseID).Scan(&exists); err != nil {
+		t.Fatalf("query jobs row %s: %v", responseID, err)
+	}
+	return exists
 }
