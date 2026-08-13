@@ -468,6 +468,45 @@ func TestOwnerForAcceptsValidCredentialAndMarksOwner(t *testing.T) {
 	}
 }
 
+// stubAuthenticator lets a test choose exactly what Authenticate returns,
+// for exercising ownerFor's own error-classification branch: a plugin
+// failure that is not the credential itself being rejected must render as
+// an opaque 500, distinct from every other test in this file, which only
+// ever supplies an Authenticator that succeeds or answers ErrUnauthenticated.
+type stubAuthenticator struct {
+	err error
+}
+
+func (s stubAuthenticator) Authenticate(context.Context, string) (string, error) {
+	return "", s.err
+}
+
+func (s stubAuthenticator) Mode() string { return "stub" }
+
+// TestOwnerForRendersOpaque500OnPluginFailureNotCredentialRejection pins
+// the branch every other ownerFor test in this file leaves untouched: an
+// Authenticate error that is not auth.ErrUnauthenticated is this server's
+// own trouble, not the caller's, and must render exactly like every other
+// internal failure - the same opaque body writeInternal produces - rather
+// than being mistaken for a rejected credential.
+func TestOwnerForRendersOpaque500OnPluginFailureNotCredentialRejection(t *testing.T) {
+	s := New(Deps{Auth: stubAuthenticator{err: auth.ErrNotConfigured}})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set("Authorization", "Bearer whatever-the-caller-sent")
+	rec := httptest.NewRecorder()
+
+	ownerID, bearer, ok := s.ownerFor(rec, req)
+	if ok {
+		t.Fatal("ownerFor(...) ok = true, want false: the plugin itself failed")
+	}
+	if ownerID != "" || bearer != "" {
+		t.Fatalf("ownerFor(...) = (%q, %q), want (\"\", \"\") on failure", ownerID, bearer)
+	}
+	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+}
+
 // --- createResponse (the wired handler) ---
 
 // TestCreateResponseHandlerRejectsUnauthenticatedBeforeDecoding pins that
