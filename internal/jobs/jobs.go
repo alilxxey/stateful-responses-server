@@ -81,17 +81,38 @@ const (
 )
 
 // tickExecutionTimeout bounds one maintenance tick's own detached context on
-// top of stripping the scheduling loop's cancellation. Every store call a
-// tick makes already carries a 5-minute statement_timeout at the SQL layer
-// (internal/store's maintenanceStatementTimeout, via runMaintenanceLocked);
-// this is set comfortably above that so it can only ever fire on a
-// connection that is stuck before a query even starts (acquiring a
-// connection from an exhausted pool, for instance), never on a statement
-// still legitimately running under its own timeout. A var, not a const, so
-// a test can shrink it and observe the deadline actually firing without
-// waiting out a production-sized interval - the same technique cmd/server's
-// own postgresRetryInterval and internal/api's detachedPersistTimeout use.
-var tickExecutionTimeout = 6 * time.Minute
+// top of stripping the scheduling loop's cancellation.
+//
+// Deliberately shorter than the 5-minute maintenanceStatementTimeout every
+// store call also carries at the SQL layer (internal/store, via
+// runMaintenanceLocked): this is the pod's own shutdown budget, not a
+// generous ceiling meant never to fire. The chart's terminationGracePeriodSeconds
+// is drain.timeoutSeconds (120s) plus drain.gracePeriodBufferSeconds (30s) -
+// 150s total - and cmd/server folds a tick's own Drain into the same
+// drainCtx (120s) the stream and persistence drains already share, so this
+// only needs to stay comfortably under that 120s window, not the full grace
+// period, to guarantee the scheduling loop returns before the drain phase
+// gives up on it.
+//
+// A single store call approaching the full 5-minute statement_timeout under
+// real contention CAN still be interrupted here, shorter than that timeout
+// would otherwise allow - accepted on purpose. Every store call this
+// package makes runs inside runMaintenanceLocked's own transaction, so
+// interrupting it here, via the pod's later SIGTERM grace-period SIGKILL,
+// or via a dropped connection for any other reason, can only ever abort an
+// uncommitted transaction: Postgres rolls it back cleanly (proven directly
+// against a live backend by killing a lock-holding session mid-transaction
+// and confirming the advisory lock releases with it, not merely reasoned
+// about), so an interrupted tick never leaves partial state, only a delay
+// until the next tick - this replica's or another's - retries the same
+// work. A job legitimately outliving this bound costs time, never
+// correctness.
+//
+// A var, not a const, so a test can shrink it and observe the deadline
+// actually firing without waiting out a production-sized interval - the
+// same technique cmd/server's own postgresRetryInterval and internal/api's
+// detachedPersistTimeout use.
+var tickExecutionTimeout = 90 * time.Second
 
 // Options configures a Runner. Declared here rather than taken from
 // internal/config, the same reason store.PostgresOptions is declared in
@@ -261,6 +282,32 @@ func (r *Runner) runTick(ctx context.Context, k kindSpec, due time.Time) {
 // persistence goroutines.
 func (r *Runner) ActiveJobs() int64 {
 	return r.active.Load()
+}
+
+// Drain waits for every in-flight tick to finish or ctx to end, whichever
+// comes first, and returns how many were still running at that point - the
+// same shape internal/api's persistTracker.Drain and StreamGate.Drain
+// already establish, so a caller waiting on all three during shutdown reads
+// one consistent kind of answer from each. Unlike an unconditional wait,
+// this returns as soon as ctx ends even if a tick is still running:
+// cmd/server's own caller is what decides how long that wait may take
+// (folded into the same bounded window the stream and persistence drains
+// share), not this method blocking indefinitely on tickExecutionTimeout's
+// own, separate ceiling.
+func (r *Runner) Drain(ctx context.Context) int64 {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if remaining := r.active.Load(); remaining <= 0 {
+			return 0
+		}
+		select {
+		case <-ctx.Done():
+			return r.active.Load()
+		case <-ticker.C:
+		}
+	}
 }
 
 func runReaper(ctx context.Context, s store.Store, opts Options) (int, error) {

@@ -324,6 +324,20 @@ var (
 		Name:      "jobs_last_success_unix_seconds",
 		Help:      "Unix time a maintenance kind last completed without error, by kind.",
 	}, []string{"kind"})
+
+	// JobsAbandonedTotal mirrors PersistAbandonedTotal/StreamsUnterminatedTotal
+	// for the third thing shutdown drains: a maintenance tick still running
+	// when the drain deadline expired. Unlike the other two, this is not a
+	// lost guarantee by itself - every tick runs inside one atomic
+	// transaction (see tickExecutionTimeout's own doc comment in
+	// internal/jobs), so an abandoned tick is only delayed, not corrupted -
+	// but an operator watching this climb on every rollout still needs to
+	// know a kind is routinely outliving the drain window.
+	JobsAbandonedTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "jobs_abandoned_total",
+		Help:      "Maintenance ticks still running when the shutdown drain deadline expired.",
+	})
 )
 
 // jobKinds lists every JobKind* constant once, for the pre-creation loop

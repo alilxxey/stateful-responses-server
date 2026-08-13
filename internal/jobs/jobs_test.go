@@ -489,3 +489,118 @@ func TestRunRecordsFailureAndDoesNotAdvanceLastSuccess(t *testing.T) {
 type errRunFake string
 
 func (e errRunFake) Error() string { return string(e) }
+
+// TestDrainReturnsZeroOnceTickFinishes proves Drain's happy path: once the
+// in-flight tick it is waiting on completes, Drain notices within its own
+// poll interval and returns 0, well inside the deadline it was given.
+func TestDrainReturnsZeroOnceTickFinishes(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+
+	fs := noopFakeStore()
+	fs.failStale = func(context.Context, time.Duration, json.RawMessage) ([]store.StaleResponse, error) {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		return nil, nil
+	}
+
+	r := New(fixedPick{s: fs}, discardLog(), Options{
+		Enabled: true, PollInterval: time.Hour, ReaperTimeout: time.Minute, RetentionDays: 30,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); r.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Errorf("Run leaked past test cleanup")
+		}
+	})
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reaper tick never started")
+	}
+
+	drainDone := make(chan int64, 1)
+	go func() { drainDone <- r.Drain(context.Background()) }()
+
+	// Give Drain a moment to have started polling before releasing, so this
+	// cannot pass merely because the tick happened to finish before Drain
+	// was even called.
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	cancel()
+
+	select {
+	case got := <-drainDone:
+		if got != 0 {
+			t.Fatalf("Drain() = %d, want 0 once the tick finished", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Drain did not return after the tick finished")
+	}
+}
+
+// TestDrainReturnsRemainingCountWhenItsOwnContextEndsFirst proves the
+// bounded half: Drain must not wait for the tick to finish if its own ctx
+// ends first - it reports how many are still running and returns
+// immediately, which is what lets cmd/server close its HTTP listeners
+// promptly instead of blocking on a wedged tick.
+func TestDrainReturnsRemainingCountWhenItsOwnContextEndsFirst(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+
+	fs := noopFakeStore()
+	fs.failStale = func(context.Context, time.Duration, json.RawMessage) ([]store.StaleResponse, error) {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		return nil, nil
+	}
+
+	r := New(fixedPick{s: fs}, discardLog(), Options{
+		Enabled: true, PollInterval: time.Hour, ReaperTimeout: time.Minute, RetentionDays: 30,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); r.Run(ctx) }()
+	// release is closed exactly once, here: the test body never releases
+	// the blocked tick itself, since the whole point is to observe Drain
+	// returning while it is still blocked.
+	t.Cleanup(func() {
+		close(release)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Errorf("Run leaked past test cleanup")
+		}
+	})
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reaper tick never started")
+	}
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelDrain()
+
+	start := time.Now()
+	got := r.Drain(drainCtx)
+	elapsed := time.Since(start)
+
+	if got != 1 {
+		t.Fatalf("Drain(bounded ctx) = %d while the tick is still blocked, want 1", got)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Drain took %s to return after its own ctx ended at 100ms; it waited on the tick instead of its own bound", elapsed)
+	}
+}

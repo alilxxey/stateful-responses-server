@@ -96,19 +96,17 @@ func run() error {
 	// startup is picked up here too. Run is started unconditionally: a
 	// disabled runner (cfg.Jobs.Enabled=false) returns from Run immediately
 	// on its own, which keeps "is background maintenance on" a single
-	// decision made inside internal/jobs rather than duplicated here.
+	// decision made inside internal/jobs rather than duplicated here. Not
+	// tracked by a WaitGroup here: shutdown bounds its wait through
+	// jobRunner.Drain instead (see below), never by joining on this
+	// goroutine unconditionally.
 	jobRunner := jobs.New(persistence, log, jobs.Options{
 		Enabled:       cfg.Jobs.Enabled,
 		PollInterval:  cfg.Jobs.PollInterval,
 		ReaperTimeout: cfg.Jobs.ReaperTimeout,
 		RetentionDays: cfg.Store.RetentionDays,
 	})
-	var jobsWG sync.WaitGroup
-	jobsWG.Add(1)
-	go func() {
-		defer jobsWG.Done()
-		jobRunner.Run(ctx)
-	}()
+	go jobRunner.Run(ctx)
 
 	var hot *cache.Cache
 	if cfg.Redis.Configured() {
@@ -240,34 +238,28 @@ func run() error {
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 	defer cancelDrain()
 
-	// Streams and detached persistence goroutines are drained concurrently,
-	// each against the full drainCtx budget rather than splitting it: they
-	// bound two different things (an open SSE connection versus a turn's own
-	// store write already running in the background after its handler
-	// returned) and neither should be shortchanged by however long the other
-	// happens to take.
-	var abandonedStreams, abandonedPersist int64
+	// Streams, detached persistence goroutines, and any in-flight
+	// maintenance tick are drained concurrently, each against the full
+	// drainCtx budget rather than splitting it: they bound three different
+	// things (an open SSE connection, a turn's own store write already
+	// running in the background after its handler returned, and a
+	// reaper/partition/retention sweep already in flight) and none should
+	// be shortchanged by however long the others happen to take. Folding
+	// jobRunner.Drain in here - rather than an unconditional wait sitting
+	// ahead of the HTTP listeners closing below - is what keeps a wedged
+	// tick from delaying public.Shutdown/admin.Shutdown past this same
+	// bounded window: the listeners now close promptly once drainCtx
+	// expires (or all three finish early), not after however long an
+	// unbounded job wait happens to take.
+	var abandonedStreams, abandonedPersist, abandonedJobs int64
 	var drainWG sync.WaitGroup
-	drainWG.Add(2)
+	drainWG.Add(3)
 	go func() { defer drainWG.Done(); abandonedStreams = streams.Drain(drainCtx) }()
 	go func() { defer drainWG.Done(); abandonedPersist = server.DrainPersistence(drainCtx) }()
+	go func() { defer drainWG.Done(); abandonedJobs = jobRunner.Drain(drainCtx) }()
 	drainWG.Wait()
 
-	reportAbandonedWork(log, abandonedStreams, abandonedPersist)
-
-	// jobRunner is not folded into drainWG above: a maintenance tick already
-	// in flight (a partition sweep, a retention delete) runs on its own
-	// detached context bounded well past cfg.DrainTimeout (see
-	// internal/jobs' own tickExecutionTimeout), specifically so shutdown
-	// never cuts a destructive statement off mid-way the way a
-	// drainCtx-bounded wait would risk doing. This still returns promptly in
-	// the ordinary case - jobRunner.Run stopped scheduling new ticks the
-	// moment ctx was cancelled above - and the log line below gives an
-	// operator visibility into the rare case where it does not.
-	if n := jobRunner.ActiveJobs(); n > 0 {
-		log.Warn("maintenance jobs still in flight past the drain window", slog.Int64("active_jobs", n))
-	}
-	jobsWG.Wait()
+	reportAbandonedWork(log, abandonedStreams, abandonedPersist, abandonedJobs)
 
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelClose()

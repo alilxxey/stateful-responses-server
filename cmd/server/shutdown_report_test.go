@@ -15,96 +15,137 @@ func shutdownDeadlineLabels() map[string]string {
 	return map[string]string{"reason": obs.TerminationShutdownDeadline}
 }
 
+// abandonedCounters snapshots every counter reportAbandonedWork can touch,
+// so each test below can assert both "moved by the right amount" and "left
+// everything else untouched" from one baseline read.
+type abandonedCounters struct {
+	streams      float64
+	terminations float64
+	persist      float64
+	jobs         float64
+}
+
+func readAbandonedCounters(t *testing.T) abandonedCounters {
+	t.Helper()
+	return abandonedCounters{
+		streams:      obstest.CounterValue(t, "streams_unterminated_total", nil),
+		terminations: obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels()),
+		persist:      obstest.CounterValue(t, "persist_abandoned_total", nil),
+		jobs:         obstest.CounterValue(t, "jobs_abandoned_total", nil),
+	}
+}
+
 // TestReportAbandonedWorkMovesNothingWhenNothingWasAbandoned is the
 // baseline every case below is checked against: a drain that finished
-// clean, both counts at zero, must leave every counter this function can
-// touch exactly where it found them - not merely "did not error."
+// clean, all three counts at zero, must leave every counter this function
+// can touch exactly where it found them - not merely "did not error."
 func TestReportAbandonedWorkMovesNothingWhenNothingWasAbandoned(t *testing.T) {
-	streamsBefore := obstest.CounterValue(t, "streams_unterminated_total", nil)
-	terminationsBefore := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels())
-	persistBefore := obstest.CounterValue(t, "persist_abandoned_total", nil)
+	before := readAbandonedCounters(t)
 
-	reportAbandonedWork(discardLog(), 0, 0)
+	reportAbandonedWork(discardLog(), 0, 0, 0)
 
-	if got := obstest.CounterValue(t, "streams_unterminated_total", nil); got != streamsBefore {
-		t.Fatalf("streams_unterminated_total moved with 0 abandoned streams: %v -> %v", streamsBefore, got)
-	}
-	if got := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels()); got != terminationsBefore {
-		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} moved with 0 abandoned streams: %v -> %v", terminationsBefore, got)
-	}
-	if got := obstest.CounterValue(t, "persist_abandoned_total", nil); got != persistBefore {
-		t.Fatalf("persist_abandoned_total moved with 0 abandoned persistence goroutines: %v -> %v", persistBefore, got)
+	after := readAbandonedCounters(t)
+	if after != before {
+		t.Fatalf("counters moved with all three counts at 0: %+v -> %+v", before, after)
 	}
 }
 
 // TestReportAbandonedWorkCountsAbandonedStreamsExactly proves the streams
 // branch moves both of its own counters by exactly the given count, and
-// leaves persist_abandoned_total - the other branch's own counter -
-// untouched, so a mutant that let the two branches bleed into each other
-// still fails here.
+// leaves the other two branches' own counters untouched, so a mutant that
+// let the branches bleed into each other still fails here.
 func TestReportAbandonedWorkCountsAbandonedStreamsExactly(t *testing.T) {
 	const abandonedStreams = 3
-	streamsBefore := obstest.CounterValue(t, "streams_unterminated_total", nil)
-	terminationsBefore := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels())
-	persistBefore := obstest.CounterValue(t, "persist_abandoned_total", nil)
+	before := readAbandonedCounters(t)
 
-	reportAbandonedWork(discardLog(), abandonedStreams, 0)
+	reportAbandonedWork(discardLog(), abandonedStreams, 0, 0)
 
-	if got := obstest.CounterValue(t, "streams_unterminated_total", nil); got != streamsBefore+abandonedStreams {
-		t.Fatalf("streams_unterminated_total = %v, want %v", got, streamsBefore+abandonedStreams)
+	after := readAbandonedCounters(t)
+	if after.streams != before.streams+abandonedStreams {
+		t.Fatalf("streams_unterminated_total = %v, want %v", after.streams, before.streams+abandonedStreams)
 	}
-	if got := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels()); got != terminationsBefore+abandonedStreams {
-		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} = %v, want %v", got, terminationsBefore+abandonedStreams)
+	if after.terminations != before.terminations+abandonedStreams {
+		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} = %v, want %v", after.terminations, before.terminations+abandonedStreams)
 	}
-	if got := obstest.CounterValue(t, "persist_abandoned_total", nil); got != persistBefore {
-		t.Fatalf("persist_abandoned_total moved on an abandoned-streams-only call: %v -> %v", persistBefore, got)
+	if after.persist != before.persist {
+		t.Fatalf("persist_abandoned_total moved on an abandoned-streams-only call: %v -> %v", before.persist, after.persist)
+	}
+	if after.jobs != before.jobs {
+		t.Fatalf("jobs_abandoned_total moved on an abandoned-streams-only call: %v -> %v", before.jobs, after.jobs)
 	}
 }
 
 // TestReportAbandonedWorkCountsAbandonedPersistenceExactly is the streams
 // test's mirror image: the persistence branch moves persist_abandoned_total
-// by exactly the given count and leaves both stream counters untouched.
+// by exactly the given count and leaves the other two branches untouched.
 func TestReportAbandonedWorkCountsAbandonedPersistenceExactly(t *testing.T) {
 	const abandonedPersist = 2
-	streamsBefore := obstest.CounterValue(t, "streams_unterminated_total", nil)
-	terminationsBefore := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels())
-	persistBefore := obstest.CounterValue(t, "persist_abandoned_total", nil)
+	before := readAbandonedCounters(t)
 
-	reportAbandonedWork(discardLog(), 0, abandonedPersist)
+	reportAbandonedWork(discardLog(), 0, abandonedPersist, 0)
 
-	if got := obstest.CounterValue(t, "persist_abandoned_total", nil); got != persistBefore+abandonedPersist {
-		t.Fatalf("persist_abandoned_total = %v, want %v", got, persistBefore+abandonedPersist)
+	after := readAbandonedCounters(t)
+	if after.persist != before.persist+abandonedPersist {
+		t.Fatalf("persist_abandoned_total = %v, want %v", after.persist, before.persist+abandonedPersist)
 	}
-	if got := obstest.CounterValue(t, "streams_unterminated_total", nil); got != streamsBefore {
-		t.Fatalf("streams_unterminated_total moved on an abandoned-persistence-only call: %v -> %v", streamsBefore, got)
+	if after.streams != before.streams {
+		t.Fatalf("streams_unterminated_total moved on an abandoned-persistence-only call: %v -> %v", before.streams, after.streams)
 	}
-	if got := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels()); got != terminationsBefore {
-		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} moved on an abandoned-persistence-only call: %v -> %v", terminationsBefore, got)
+	if after.terminations != before.terminations {
+		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} moved on an abandoned-persistence-only call: %v -> %v", before.terminations, after.terminations)
+	}
+	if after.jobs != before.jobs {
+		t.Fatalf("jobs_abandoned_total moved on an abandoned-persistence-only call: %v -> %v", before.jobs, after.jobs)
 	}
 }
 
-// TestReportAbandonedWorkCountsBothBranchesIndependently proves the two
-// branches are not exclusive of each other - an if/else in place of two
-// independent ifs would still pass every test above (each calls with only
-// one count nonzero) while under-reporting the moment a real drain
-// abandons both a stream and a persistence goroutine at once, which is the
-// ordinary shape of a rollout that overruns its deadline, not a rare edge
-// case.
-func TestReportAbandonedWorkCountsBothBranchesIndependently(t *testing.T) {
-	const abandonedStreams, abandonedPersist = 4, 5
-	streamsBefore := obstest.CounterValue(t, "streams_unterminated_total", nil)
-	terminationsBefore := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels())
-	persistBefore := obstest.CounterValue(t, "persist_abandoned_total", nil)
+// TestReportAbandonedWorkCountsAbandonedJobsExactly is the third branch's
+// own version of the same proof: jobs_abandoned_total moves by exactly the
+// given count and leaves the stream and persistence counters untouched.
+func TestReportAbandonedWorkCountsAbandonedJobsExactly(t *testing.T) {
+	const abandonedJobs = 7
+	before := readAbandonedCounters(t)
 
-	reportAbandonedWork(discardLog(), abandonedStreams, abandonedPersist)
+	reportAbandonedWork(discardLog(), 0, 0, abandonedJobs)
 
-	if got := obstest.CounterValue(t, "streams_unterminated_total", nil); got != streamsBefore+abandonedStreams {
-		t.Fatalf("streams_unterminated_total = %v, want %v", got, streamsBefore+abandonedStreams)
+	after := readAbandonedCounters(t)
+	if after.jobs != before.jobs+abandonedJobs {
+		t.Fatalf("jobs_abandoned_total = %v, want %v", after.jobs, before.jobs+abandonedJobs)
 	}
-	if got := obstest.CounterValue(t, "stream_terminations_total", shutdownDeadlineLabels()); got != terminationsBefore+abandonedStreams {
-		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} = %v, want %v", got, terminationsBefore+abandonedStreams)
+	if after.streams != before.streams {
+		t.Fatalf("streams_unterminated_total moved on an abandoned-jobs-only call: %v -> %v", before.streams, after.streams)
 	}
-	if got := obstest.CounterValue(t, "persist_abandoned_total", nil); got != persistBefore+abandonedPersist {
-		t.Fatalf("persist_abandoned_total = %v, want %v", got, persistBefore+abandonedPersist)
+	if after.terminations != before.terminations {
+		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} moved on an abandoned-jobs-only call: %v -> %v", before.terminations, after.terminations)
+	}
+	if after.persist != before.persist {
+		t.Fatalf("persist_abandoned_total moved on an abandoned-jobs-only call: %v -> %v", before.persist, after.persist)
+	}
+}
+
+// TestReportAbandonedWorkCountsAllBranchesIndependently proves the three
+// branches are not exclusive of each other - an if/else-if chain in place
+// of three independent ifs would still pass every test above (each calls
+// with only one count nonzero) while under-reporting the moment a real
+// drain abandons more than one kind of work at once, which is the ordinary
+// shape of a rollout that overruns its deadline, not a rare edge case.
+func TestReportAbandonedWorkCountsAllBranchesIndependently(t *testing.T) {
+	const abandonedStreams, abandonedPersist, abandonedJobs = 4, 5, 6
+	before := readAbandonedCounters(t)
+
+	reportAbandonedWork(discardLog(), abandonedStreams, abandonedPersist, abandonedJobs)
+
+	after := readAbandonedCounters(t)
+	if after.streams != before.streams+abandonedStreams {
+		t.Fatalf("streams_unterminated_total = %v, want %v", after.streams, before.streams+abandonedStreams)
+	}
+	if after.terminations != before.terminations+abandonedStreams {
+		t.Fatalf("stream_terminations_total{reason=shutdown_deadline} = %v, want %v", after.terminations, before.terminations+abandonedStreams)
+	}
+	if after.persist != before.persist+abandonedPersist {
+		t.Fatalf("persist_abandoned_total = %v, want %v", after.persist, before.persist+abandonedPersist)
+	}
+	if after.jobs != before.jobs+abandonedJobs {
+		t.Fatalf("jobs_abandoned_total = %v, want %v", after.jobs, before.jobs+abandonedJobs)
 	}
 }

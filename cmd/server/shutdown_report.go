@@ -7,17 +7,17 @@ import (
 )
 
 // reportAbandonedWork records the one signal an operator has for a rollout
-// that quietly lost in-flight work: a stream or a persistence goroutine
-// still running once the drain deadline in run() gives up on it. Kept as
-// its own pure function, taking the two counts rather than reading streams
-// or server directly, so it can be driven and checked against the real
-// Prometheus registry without booting a listener or sending a signal - the
-// two things that make run() itself unable to be exercised as a unit. Each
-// branch is independent of the other on purpose: a rollout can abandon
-// streams without abandoning any persistence goroutine, or the reverse, and
-// this must report exactly what actually happened, not "something was
-// abandoned somewhere."
-func reportAbandonedWork(log *slog.Logger, abandonedStreams, abandonedPersist int64) {
+// that quietly lost in-flight work: a stream, a persistence goroutine, or a
+// maintenance tick still running once the drain deadline in run() gives up
+// on it. Kept as its own pure function, taking the three counts rather than
+// reading streams, server or the job runner directly, so it can be driven
+// and checked against the real Prometheus registry without booting a
+// listener or sending a signal - the two things that make run() itself
+// unable to be exercised as a unit. Each branch is independent of the
+// others on purpose: a rollout can abandon any one of the three without the
+// others, and this must report exactly what actually happened, not
+// "something was abandoned somewhere."
+func reportAbandonedWork(log *slog.Logger, abandonedStreams, abandonedPersist, abandonedJobs int64) {
 	if abandonedStreams > 0 {
 		// Every stream still open at the deadline is one the client never saw
 		// terminated, which is exactly what the alert on non-terminated streams
@@ -35,6 +35,18 @@ func reportAbandonedWork(log *slog.Logger, abandonedStreams, abandonedPersist in
 		obs.PersistAbandonedTotal.Add(float64(abandonedPersist))
 		log.Error("drain deadline expired with persistence writes still in flight",
 			slog.Int64("abandoned_persist_goroutines", abandonedPersist),
+		)
+	}
+	if abandonedJobs > 0 {
+		// Every tick still running at the deadline keeps going on its own
+		// detached, bounded context (internal/jobs' own tickExecutionTimeout)
+		// and is safe to interrupt if it does outlive the pod - see that
+		// var's own doc comment - but an operator watching this climb on
+		// every rollout still needs to know a maintenance kind is routinely
+		// outliving the drain window rather than finishing inside it.
+		obs.JobsAbandonedTotal.Add(float64(abandonedJobs))
+		log.Warn("drain deadline expired with a maintenance tick still in flight",
+			slog.Int64("abandoned_jobs", abandonedJobs),
 		)
 	}
 }
