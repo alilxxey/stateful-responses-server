@@ -315,12 +315,13 @@ func TestPrefixAndItemRebuildAgreeByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildFromItems: %v", err)
 	}
-	wantItemCount := 0
-	for _, ft := range turns {
-		wantItemCount += len(ft.input) + len(ft.output)
-	}
-	if viaItemsCount != wantItemCount {
-		t.Fatalf("rebuildFromItems item count = %d, want %d", viaItemsCount, wantItemCount)
+	// The returned count is always len(viaItemsMessages), the rendered
+	// message count, not the raw stored-row count standardConversation's
+	// own input/output items would sum to: see resolvedHistory.Items' own
+	// doc comment for why the items path reports the same unit the prefix
+	// path does, which has no row count of its own left to report.
+	if viaItemsCount != len(viaItemsMessages) {
+		t.Fatalf("rebuildFromItems item count = %d, want %d (len(viaItemsMessages))", viaItemsCount, len(viaItemsMessages))
 	}
 
 	prefixBytes, err := translate.MarshalMessages(viaPrefix.Messages)
@@ -1130,7 +1131,21 @@ func TestResolveHistoryEnforcesMaxChainDepthBoundOnPrefixPathToo(t *testing.T) {
 
 // --- drift callbacks: this layer owns wiring them, not merely exposing them ---
 
-func TestRebuildFromItemsWiresUnknownRoleAndUnknownItemMetrics(t *testing.T) {
+// TestRebuildFromItemsWiresUnknownRoleButNotUnknownItemType covers two
+// callbacks with opposite expectations on the exact same rebuild, not one:
+// OnUnknownRole must still be wired here, the same as it always was, but
+// OnUnknownItem must NOT be - see history.go's own rebuildFromItems call
+// site for why unknown_item_type_total counts an item's one true arrival
+// (decodeCreate's ParseInput, the moment a live request first introduces
+// it) and must stay unaffected by a later rebuild replaying the same
+// already-counted item with nothing new having arrived. This fixture seeds
+// its rows directly into storage rather than through a live create
+// request, the same way this whole file's other rebuildFromItems tests do,
+// so the mcp_call item here was never counted at arrival either: a real
+// deployment can only ever reach a rebuild with an item that already went
+// through decodeCreate once, which this synthetic setup, by construction,
+// never did.
+func TestRebuildFromItemsWiresUnknownRoleButNotUnknownItemType(t *testing.T) {
 	db := testpg.Open(t)
 	ctx := context.Background()
 	s := New(Deps{Store: storeHandleFor(db.Store), MaxChainDepth: 50, MaxHistoryItems: 1000, PrefixWalkDepth: 50})
@@ -1150,8 +1165,12 @@ func TestRebuildFromItemsWiresUnknownRoleAndUnknownItemMetrics(t *testing.T) {
 	mustStoreChain(t, ctx, db.Store, owner, turns)
 	headID := turns[0].id
 
-	roleLabels := map[string]string{"role": futureRole}
-	itemLabels := map[string]string{"type": "mcp_call"}
+	// Both futureRole and "mcp_call" are outside obs's own bounded
+	// vocabularies (see obs.CountUnknownRole/CountUnknownItemType), so
+	// either counter, if it moves at all, moves under the bounded "other"
+	// label rather than its own raw string.
+	roleLabels := map[string]string{"role": "other"}
+	itemLabels := map[string]string{"type": "other"}
 	roleBefore := obstest.CounterValue(t, "unknown_role_total", roleLabels)
 	itemBefore := obstest.CounterValue(t, "unknown_item_type_total", itemLabels)
 
@@ -1161,19 +1180,18 @@ func TestRebuildFromItemsWiresUnknownRoleAndUnknownItemMetrics(t *testing.T) {
 	}
 	// The user message is the only item this fixture expects rendered;
 	// the unrecognised role and the unmodelled item type must both drop
-	// out of the message array rather than appear on the wire, which is
-	// exactly why they must be counted instead of merely absent.
+	// out of the message array rather than appear on the wire.
 	if len(got.Messages) != 1 || got.Messages[0].Role != translate.ChatRoleUser {
 		t.Fatalf("resolveHistory.Messages = %+v, want exactly one user message", got.Messages)
 	}
 
 	roleAfter := obstest.CounterValue(t, "unknown_role_total", roleLabels)
 	if roleAfter != roleBefore+1 {
-		t.Fatalf("unknown_role_total{role=%s} = %v, want %v: rebuildFromItems must wire OnUnknownRole", futureRole, roleAfter, roleBefore+1)
+		t.Fatalf("unknown_role_total{role=other} = %v, want %v: rebuildFromItems must wire OnUnknownRole", roleAfter, roleBefore+1)
 	}
 	itemAfter := obstest.CounterValue(t, "unknown_item_type_total", itemLabels)
-	if itemAfter != itemBefore+1 {
-		t.Fatalf("unknown_item_type_total{type=mcp_call} = %v, want %v: rebuildFromItems must wire OnUnknownItem", itemAfter, itemBefore+1)
+	if itemAfter != itemBefore {
+		t.Fatalf("unknown_item_type_total{type=other} = %v, want unchanged at %v: rebuildFromItems must not wire OnUnknownItem, or a cold rebuild would recount an item every time it replays with no new arrival", itemAfter, itemBefore)
 	}
 }
 
@@ -1282,7 +1300,15 @@ func TestResolveHistoryMetricValuesReadCorrectlyOnBothPaths(t *testing.T) {
 		t.Fatalf("resolveHistory.ReusedBytes = %d on the items path, want 0: nothing was reused from a stored prefix", viaItems.ReusedBytes)
 	}
 	if viaItems.Items == 0 {
-		t.Fatal("resolveHistory.Items = 0 on the items path, want the real stored row count")
+		t.Fatal("resolveHistory.Items = 0 on the items path, want the rendered message count")
+	}
+	// The items path must report the same unit the prefix path does: the
+	// rendered message count, not standardConversation's own raw stored-row
+	// count (reasoning items collapse into fewer rendered messages than
+	// stored rows for this fixture, so the two numbers genuinely differ -
+	// see TestPrefixAndItemRebuildAgreeByteForByte for the exact counts).
+	if viaItems.Items != len(viaItems.Messages) {
+		t.Fatalf("resolveHistory.Items = %d, want %d (len(Messages)): the items path must report the same unit the prefix path does", viaItems.Items, len(viaItems.Messages))
 	}
 }
 

@@ -271,8 +271,16 @@ func (s *Server) openTurn(ctx context.Context, ownerID, bearer string, req *crea
 	historyEmpty := len(history.Messages) == 0
 
 	opts := translate.RenderOptions{
-		OnUnknownRole:   obs.CountUnknownRole,
-		OnUnknownItem:   obs.CountUnknownItemType,
+		OnUnknownRole: obs.CountUnknownRole,
+		// OnUnknownItem is deliberately left unwired here: decodeCreate's
+		// own ParseInput call (create.go) already counts every unmodelled
+		// item in req.InputItems exactly once, at the moment it parses the
+		// request's own JSON. That is the one true "arrival" this metric
+		// means to track (see UnknownItemTypeTotal's own doc comment on
+		// the rate comparison it exists for); this render walks the same
+		// items again to build the outgoing prompt, and a second increment
+		// here for the identical item on the identical request would only
+		// double the count without a second arrival to justify it.
 		OnUnknownCallID: obs.CountUnknownCallID,
 	}
 	if historyEmpty {
@@ -546,6 +554,24 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 // write lands, so it belongs on the detached, tracked, drained path
 // instead - the caller schedules it separately, after this function has
 // already succeeded.
+//
+// ctx is detached from the caller's own cancellation before any store call
+// runs, the same way schedulePersist detaches finishTurn's own writes, and
+// for the identical reason: by the time this function is called, the
+// upstream has already produced everything it is going to produce. A
+// client that hangs up in exactly this window has not un-happened the
+// generation it was billed for; it has only made itself unable to read the
+// terminal event this function's own caller is about to try to send. Were
+// ctx left as the caller's own r.Context(), that ordinary disconnect would
+// cancel the one write that makes the turn durable, this function would
+// return an error, and its own caller would downgrade a genuinely complete
+// generation to a stored "failed" outcome that is never eligible as a
+// later turn's own parent - silently discarding real, already-billed work
+// for no better reason than the client not sticking around to be told it
+// succeeded. Detaching trades that loss for a bounded wait instead:
+// detachedPersistTimeout, the same ceiling schedulePersist's own detached
+// writes already accept, still bounds how long a genuinely wedged
+// connection can hold this goroutine open.
 func (s *Server) persistTurnOutcomeSync(ctx context.Context, t *turn, resp *translate.Response, outputItems []translate.Item) error {
 	if !t.Req.Store {
 		return nil
@@ -555,6 +581,9 @@ func (s *Server) persistTurnOutcomeSync(ctx context.Context, t *turn, resp *tran
 	if err != nil {
 		return err
 	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedPersistTimeout)
+	defer cancel()
 
 	timer := obs.StartPhase(obs.PhasePersist, t.Req.Stream)
 	defer timer.Stop()
@@ -654,7 +683,20 @@ func (s *Server) savePrefix(ctx context.Context, t *turn, assistantMessages []tr
 		}
 	}
 
-	obs.ObservePrefixReuse(fullLen, t.History.ReusedBytes)
+	// A root turn (t.History.ParentResponseID nil, the same test savePrefix
+	// already uses above to pick snapshot over delta) has no prefix to
+	// reuse by construction: ReusedBytes is 0 not because caching failed
+	// but because there was nothing yet to cache against. Recording it
+	// anyway would land in the histogram's le=0 bucket next to a genuine
+	// cache miss on a follow-up turn, making the two indistinguishable in
+	// a conversation-heavy workload's own share-at-zero reading. Skipping
+	// it here matches ObservePrefixReuse's own zero-denominator skip: it
+	// already treats "nothing measured yet" as a different claim from
+	// "nothing reused", and a root turn is exactly that same case on the
+	// numerator side instead of the denominator.
+	if t.History.ParentResponseID != nil {
+		obs.ObservePrefixReuse(fullLen, t.History.ReusedBytes)
+	}
 
 	return st.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: t.ID,

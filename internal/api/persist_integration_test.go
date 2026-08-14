@@ -25,6 +25,7 @@ import (
 
 	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
@@ -734,5 +735,47 @@ func TestSavePrefixReplayOfTheSameTurnLeavesExactlyOneBlobRow(t *testing.T) {
 	}
 	if got := prefixBlobRowCount(t, db, tr.ID); got != 1 {
 		t.Fatalf("prefix_blobs rows after replayed savePrefix = %d, want still 1: a replay must not duplicate the blob", got)
+	}
+}
+
+// TestSavePrefixSkipsPrefixReuseRatioOnARootTurn proves a root turn's own
+// savePrefix call leaves prefix_reuse_ratio's sample count untouched, and
+// that a genuine follow-up turn still moves it. A root turn's
+// t.History.ParentResponseID is nil (resolveHistory returns the zero
+// resolvedHistory before ever setting it, for a nil previousID), so it has
+// no prefix to reuse by construction, not a prefix it failed to reuse -
+// recording a 0 for it would read identically to a genuine cache miss on
+// the very next histogram bucket a follow-up turn's own miss would land in.
+// mustFinishTurn is what actually calls savePrefix here, the same way a
+// real request does: finishTurn only writes a prefix blob for a replayable
+// outcome, so driving the real completion path is what gives the follow-up
+// turn below a root it may legally build history on.
+func TestSavePrefixSkipsPrefixReuseRatioOnARootTurn(t *testing.T) {
+	db := testpg.Open(t)
+	s := newPersistTestServer(db, 10)
+	const owner = "owner-persist-prefix-reuse-root"
+
+	root := mustOpenTurn(t, s, owner, "b", `{"model":"m","input":"hi"}`)
+	if root.History.ParentResponseID != nil {
+		t.Fatalf("root turn's History.ParentResponseID = %v, want nil", root.History.ParentResponseID)
+	}
+
+	before := obstest.HistogramCount(t, "prefix_reuse_ratio", nil)
+	mustFinishTurn(t, s, root, "hello back")
+	if got := obstest.HistogramCount(t, "prefix_reuse_ratio", nil); got != before {
+		t.Fatalf("prefix_reuse_ratio count changed from %d to %d after a root turn's own savePrefix, want unchanged: a root turn has nothing to reuse by construction, not a cache miss to record", before, got)
+	}
+
+	// A genuine follow-up turn, by contrast, does have a denominator to
+	// measure reuse against, and must still be observed.
+	followUp := mustOpenTurn(t, s, owner, "b", fmt.Sprintf(`{"model":"m","input":"go on","previous_response_id":%q}`, root.ID))
+	if followUp.History.ParentResponseID == nil {
+		t.Fatal("follow-up turn's History.ParentResponseID = nil, want the root turn's own id")
+	}
+
+	followUpBefore := obstest.HistogramCount(t, "prefix_reuse_ratio", nil)
+	mustFinishTurn(t, s, followUp, "still going")
+	if got := obstest.HistogramCount(t, "prefix_reuse_ratio", nil); got != followUpBefore+1 {
+		t.Fatalf("prefix_reuse_ratio count = %d, want %d: a follow-up turn's own savePrefix must still be observed", got, followUpBefore+1)
 	}
 }

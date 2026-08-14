@@ -38,14 +38,17 @@ import (
 type resolvedHistory struct {
 	Messages []translate.ChatMessage
 
-	// Items is a size figure for observability, not a promise about units:
-	// the count of stored rows rebuildFromItems actually walked on the
-	// items path, or len(Messages) on the prefix path, which has no item
-	// rows of its own left to count once they are baked into a blob. The
-	// two are not the same unit, the same way history_depth's own "tokens"
-	// series is only ever approximate — but it is never zero on a healthy
-	// fast path the way a raw row count genuinely would be, which is the
-	// property that actually matters for what this field feeds.
+	// Items is always len(Messages): the rendered message count that
+	// reached (or would have reached) the outgoing prompt, on both rebuild
+	// paths alike. It is never a raw stored-row count, even on the items
+	// path, which does have one on hand - the prefix path has no row count
+	// of its own left to report once everything is baked into a blob, and
+	// reporting the two paths' own different countable things under the
+	// one wire label history_depth{unit="items"} shares would make that
+	// label mean two different units depending on which path happened to
+	// serve a given request. It is never zero on a healthy fast path the
+	// way a raw row count genuinely could be, which is the property that
+	// actually matters for what this field feeds.
 	Items int
 
 	// FromPrefix reports which rebuild mode actually produced Messages,
@@ -514,7 +517,7 @@ func (s *Server) rebuildFromPrefix(ctx context.Context, chain []store.ChainEntry
 	head := blobs[len(blobs)-1]
 	if got := translate.PromptHash(messages); !bytes.Equal(got, head.PromptHash) {
 		obs.PromptHashMismatchTotal.Inc()
-		s.log.Warn("prefix hash mismatch against a fresh rebuild, falling back to items",
+		s.log.Warn("prefix chain hash disagrees with its own head blob, falling back to items",
 			slog.String("response_id", id))
 		return resolvedHistory{}, errPrefixUnusable
 	}
@@ -610,12 +613,26 @@ func (s *Server) rebuildFromItems(ctx context.Context, ownerID string, chain []s
 	}
 
 	messages := translate.RenderMessages(history, translate.RenderOptions{
-		Instructions:    chain[len(chain)-1].Instructions,
-		OnUnknownRole:   obs.CountUnknownRole,
-		OnUnknownItem:   obs.CountUnknownItemType,
+		Instructions:  chain[len(chain)-1].Instructions,
+		OnUnknownRole: obs.CountUnknownRole,
+		// OnUnknownItem is deliberately left unwired here, unlike
+		// OnUnknownRole and OnUnknownCallID beside it: every item this
+		// walk can find was already written to storage once, which means
+		// it already passed through decodeCreate's own ParseInput at the
+		// turn that first introduced it - the one place UnknownItemTypeTotal
+		// counts a genuine arrival (see persist.go's openTurn, which wires
+		// the same callback the same way for the identical reason). A cold
+		// rebuild replays old, already-counted items; it introduces no new
+		// arrival for this metric to report, however many times a prefix
+		// cache miss makes it run.
 		OnUnknownCallID: obs.CountUnknownCallID,
 	})
-	return messages, len(ordered), nil
+	// items is always len(messages), not the raw row count ordered holds:
+	// see resolvedHistory.Items' own doc comment for why the prefix path
+	// has no row count of its own to report, and why this path reports the
+	// same rendered-message unit instead of the two disagreeing under one
+	// wire label.
+	return messages, len(messages), nil
 }
 
 // sortItemGroup orders one response's own rows deterministically by
