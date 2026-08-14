@@ -126,6 +126,43 @@ var skipDirNames = map[string]bool{
 	".git":    true,
 	"sqlcgen": true,
 	"vendor":  true,
+	// A build cache placed inside the working tree holds third-party
+	// dependency source, which this repository neither ships nor controls.
+	// A CI runner that sets GOMODCACHE under the checkout puts tens of
+	// thousands of foreign .go files in this walk's path: every comment in
+	// every dependency then gets judged by rules written for this
+	// repository's own prose, and the walk itself takes long enough to
+	// exhaust a test timeout.
+	".cache": true,
+}
+
+// beFormBeforeUsedTo matches a form of "to be" immediately preceding
+// "used to", which is what separates the two senses of the phrase. A
+// changelog states what a subject no longer does - "the walk used to
+// descend into the cache" - while ordinary technical prose states what a
+// thing serves for: "the handle IS used to check X", "a key that CAN BE
+// used to match Y". Only the first is a claim a reader cannot verify
+// without a prior revision, so only the first is a violation. Go's
+// regexp has no lookbehind, so the distinction is drawn here instead of
+// inside the pattern that found the match.
+var beFormBeforeUsedTo = regexp.MustCompile(`(?i)\b(?:is|are|was|were|be|been|being|s)\s+$`)
+
+// isPurposeSenseUsedTo reports whether the match starting at off is the
+// "serves for" sense rather than changelog framing. It looks only at the
+// text immediately before the match, so a wrapped comment is judged the
+// same as a single-line one.
+func isPurposeSenseUsedTo(full string, off int) bool {
+	if off < 0 || off > len(full) {
+		return false
+	}
+	if !strings.HasPrefix(strings.ToLower(full[off:]), "used to") {
+		return false
+	}
+	start := off - 24
+	if start < 0 {
+		start = 0
+	}
+	return beFormBeforeUsedTo.MatchString(full[start:off])
 }
 
 // positionAtOffset approximates the source position of offset within full,
@@ -220,6 +257,9 @@ func scanTree(root, skipDir string) ([]violation, error) {
 			full := cg.Text()
 			for _, pat := range citationPatterns {
 				for _, loc := range pat.re.FindAllStringIndex(full, -1) {
+					if isPurposeSenseUsedTo(full, loc[0]) {
+						continue
+					}
 					violations = append(violations, violation{
 						pos:     positionAtOffset(fset, cg, full, loc[0]),
 						pattern: pat,
