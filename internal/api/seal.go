@@ -95,33 +95,27 @@ func (s *Server) sealReasoningItem(r *translate.ReasoningItem, ownerID string) (
 	return &clone, true
 }
 
-// sealReasoningOutput returns resp unchanged whenever there is nothing to
-// seal: no sealer configured, the client never asked for
-// reasoning.encrypted_content, or this turn simply produced no reasoning —
-// the ordinary case, and the one that must cost nothing beyond the two
-// checks above.
+// sealReasoningItems seals every reasoning item in items that carries real
+// text, into a FRESH slice with fresh *translate.ReasoningItem values (via
+// sealReasoningItem) swapped in — never items itself, and never the same
+// pointers items already holds. That independence is load-bearing, not
+// style: every caller of this function shares its own slice with a stored
+// or about-to-be-stored copy of the same items (resp.Output with the slice
+// persist.go is about to write as this turn's own history on the create
+// path; the rows outputItemsFromStored/listInputItems just decoded straight
+// out of storage on a retrieve path), and the stored copy must keep its own
+// plaintext Content and Summary — a store:true replay, and this same
+// conversation's own next-turn prefix cache, both still need them. Mutating
+// a reasoning item's fields in place to strip them for the wire response
+// would strip them from the stored row too, since they are, until this
+// function runs, the exact same struct.
 //
-// Otherwise it returns a Response whose Output is a FRESH slice, and whose
-// sealed reasoning items are FRESH *translate.ReasoningItem values (via
-// sealReasoningItem), never the same slice or the same pointers resp.Output
-// already holds. That independence is load-bearing, not style: resp.Output
-// is built from the exact same items a caller is about to persist as this
-// turn's own stored history (create_sync.go's translateCompletion and
-// create_stream.go's streamOutcome both pass that slice to
-// persistTurnOutcomeSync/finishTurn separately from resp itself), and the
-// stored copy must keep its own plaintext Content and Summary — a
-// store:true replay, and this same conversation's own next-turn prefix
-// cache, both still need them. Mutating a reasoning item's fields in place
-// to strip them for the wire response would strip them from the stored row
-// too, since they are, until this function runs, the exact same struct.
-func (s *Server) sealReasoningOutput(resp *translate.Response, ownerID string, wantsSeal bool) *translate.Response {
-	if !wantsSeal || s.deps.Sealer == nil || len(resp.Output) == 0 {
-		return resp
-	}
-
-	var sealedAny bool
-	out := make([]translate.Item, len(resp.Output))
-	for i, item := range resp.Output {
+// changed reports whether anything was actually swapped, so a caller that
+// would otherwise copy a slice it is about to discard (sealReasoningOutput's
+// own Response wrapper below) can return its input unchanged instead.
+func (s *Server) sealReasoningItems(items []translate.Item, ownerID string) (out []translate.Item, changed bool) {
+	out = make([]translate.Item, len(items))
+	for i, item := range items {
 		out[i] = item
 		if item.Reasoning == nil {
 			continue
@@ -131,9 +125,45 @@ func (s *Server) sealReasoningOutput(resp *translate.Response, ownerID string, w
 			continue
 		}
 		out[i] = translate.Item{Type: item.Type, Reasoning: sealedItem}
-		sealedAny = true
+		changed = true
 	}
-	if !sealedAny {
+	return out, changed
+}
+
+// sealReasoningInItems is sealReasoningItems gated the identical way every
+// other sealing entry point is: nothing to do when there is no sealer
+// configured, the turn this items slice belongs to never asked for
+// reasoning.encrypted_content, or items itself carries nothing to seal.
+// Shared by every reader of a response's own item rows — getResponse's
+// rebuilt output, and listInputItems' own input rows, since a client can
+// echo a reasoning item back as INPUT too — so retrieval can never apply the
+// confidentiality rule on one of those paths and forget it on the other.
+func (s *Server) sealReasoningInItems(items []translate.Item, ownerID string, wantsSeal bool) []translate.Item {
+	if !wantsSeal || s.deps.Sealer == nil || len(items) == 0 {
+		return items
+	}
+	out, changed := s.sealReasoningItems(items, ownerID)
+	if !changed {
+		return items
+	}
+	return out
+}
+
+// sealReasoningOutput returns resp unchanged whenever there is nothing to
+// seal: no sealer configured, the client never asked for
+// reasoning.encrypted_content, or this turn simply produced no reasoning —
+// the ordinary case, and the one that must cost nothing beyond the two
+// checks above. Otherwise it returns a Response whose Output is the fresh,
+// independent slice sealReasoningItems built — see that function's own doc
+// comment for why the independence from resp.Output's own backing array
+// matters.
+func (s *Server) sealReasoningOutput(resp *translate.Response, ownerID string, wantsSeal bool) *translate.Response {
+	if !wantsSeal || s.deps.Sealer == nil || len(resp.Output) == 0 {
+		return resp
+	}
+
+	out, changed := s.sealReasoningItems(resp.Output, ownerID)
+	if !changed {
 		return resp
 	}
 

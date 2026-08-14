@@ -107,6 +107,16 @@ func outputItemsFromStored(rows []store.Item) ([]translate.Item, error) {
 // than a second implementation that could render the two differently for
 // the same underlying data.
 //
+// The returned bool answers WantsReasoningEncryptedContent for the SAME
+// decoded request this function already needed for AssembleOptions: the
+// row's OWN create call's own include list, since sealing an output item is
+// a decision made once, at create time, for the turn that produced it —
+// never anything the RETRIEVING request itself carries, as this endpoint
+// takes no include parameter of its own. The caller must reseal output
+// before this turn's own stored (always plaintext — see
+// sealReasoningItems' own doc comment) reasoning text ever reaches the
+// wire, exactly as create already does for a freshly produced turn.
+//
 // InstructionsApplied is recomputed here rather than read off a stored flag,
 // because none is kept: responses.instructions holds whatever the client's
 // own request set for this specific turn regardless of whether that turn's
@@ -120,25 +130,25 @@ func outputItemsFromStored(rows []store.Item) ([]translate.Item, error) {
 // this row, so reapplying it here reproduces the same client-visible
 // instructions field the original create call reported, not a new answer to
 // a question retrieval only pretends to re-derive.
-func assembleStoredResponse(resp store.Response, output []translate.Item) (*translate.Response, error) {
+func assembleStoredResponse(resp store.Response, output []translate.Item) (*translate.Response, bool, error) {
 	req, err := decodeOptional[translate.ResponseRequest](resp.RequestRaw)
 	if err != nil {
-		return nil, fmt.Errorf("decode stored request: %w", err)
+		return nil, false, fmt.Errorf("decode stored request: %w", err)
 	}
 	if req == nil {
 		req = &translate.ResponseRequest{}
 	}
 	usage, err := decodeOptional[translate.Usage](resp.Usage)
 	if err != nil {
-		return nil, fmt.Errorf("decode stored usage: %w", err)
+		return nil, false, fmt.Errorf("decode stored usage: %w", err)
 	}
 	respErr, err := decodeOptional[translate.ResponseError](resp.Error)
 	if err != nil {
-		return nil, fmt.Errorf("decode stored error: %w", err)
+		return nil, false, fmt.Errorf("decode stored error: %w", err)
 	}
 	incomplete, err := decodeOptional[translate.IncompleteDetails](resp.IncompleteDetails)
 	if err != nil {
-		return nil, fmt.Errorf("decode stored incomplete details: %w", err)
+		return nil, false, fmt.Errorf("decode stored incomplete details: %w", err)
 	}
 
 	var conversationID string
@@ -169,7 +179,7 @@ func assembleStoredResponse(resp store.Response, output []translate.Item) (*tran
 		Error:              respErr,
 		Incomplete:         incomplete,
 	}
-	return translate.AssembleResponse(opts), nil
+	return translate.AssembleResponse(opts), req.WantsReasoningEncryptedContent(), nil
 }
 
 // getResponse serves GET /v1/responses/{response_id}: resolve the caller and
@@ -179,6 +189,13 @@ func assembleStoredResponse(resp store.Response, output []translate.Item) (*tran
 // translate.FromStored; ListResponseItems' input rows are read only to reach
 // them, since a client already holds the input it sent and response.output
 // never echoes it.
+//
+// Sealing runs here exactly as it runs on create: a stored row's own output
+// items are always plaintext (see sealReasoningItems' own doc comment on
+// why the stored copy must stay that way), so a turn created with
+// reasoning.encrypted_content requested must be resealed on every retrieve,
+// not only on the create call that produced it, or this endpoint hands back
+// the exact chain-of-thought text the token exists to keep off the wire.
 func (s *Server) getResponse(w http.ResponseWriter, r *http.Request) {
 	ownerID, id, ok := s.resolveResponseID(w, r)
 	if !ok {
@@ -210,12 +227,13 @@ func (s *Server) getResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	obj, err := assembleStoredResponse(resp, output)
+	obj, wantsSeal, err := assembleStoredResponse(resp, output)
 	if err != nil {
 		s.log.Error("get response: assemble response", slog.String("response_id", id), slog.Any("error", err))
 		errInternal().write(w)
 		return
 	}
+	obj = s.sealReasoningOutput(obj, ownerID, wantsSeal)
 	writeJSON(w, http.StatusOK, obj)
 }
 
@@ -317,6 +335,28 @@ func parseListParams(r *http.Request) (listParams, *apiError) {
 // answered from the fetch itself rather than a second query: a full extra
 // row means there is a next page, and it is trimmed back off before the
 // items are ever rendered.
+//
+// A stored input row is always plaintext, the same as a stored output row
+// (see sealReasoningItems' own doc comment): a client can echo a sealed
+// reasoning item back as its own INPUT, and openTurn's own translate.
+// UnsealReasoning call decrypts it UNCONDITIONALLY, regardless of whether
+// this turn's own request asked for reasoning.encrypted_content at all — a
+// store:true turn with no include field can still receive and persist an
+// echoed token from a wholly unrelated earlier turn. So unlike getResponse,
+// which reseals an OUTPUT item under THIS turn's own include decision (the
+// only decision that produced it), an INPUT row's own originating include
+// preference is not recoverable from the stored row at all: UnsealReasoning
+// clears EncryptedContent the instant it opens one, and this endpoint has
+// no way to tell "this text arrived as a fresh plaintext echo" from "this
+// text arrived sealed and was just decrypted for rendering." Every
+// reasoning item this endpoint can ever surface is therefore resealed
+// whenever this deployment has a sealer configured at all — sealReasoningInItems'
+// own s.deps.Sealer == nil check is what turns this into a true no-op on a
+// deployment with no sealing feature enabled. Left unsealed, this endpoint
+// is a general decryption oracle for any token its owner holds: echo the
+// token into a store:true turn's own input, then list that turn's own
+// input_items, and three ordinary requests turn ciphertext back into the
+// exact chain-of-thought text it exists to keep off the wire.
 func (s *Server) listInputItems(w http.ResponseWriter, r *http.Request) {
 	ownerID, id, ok := s.resolveResponseID(w, r)
 	if !ok {
@@ -394,5 +434,9 @@ func (s *Server) listInputItems(w http.ResponseWriter, r *http.Request) {
 		rowIDs = append(rowIDs, row.ID)
 	}
 
+	// wantsSeal is unconditionally true: see this function's own doc comment
+	// for why an input row carries no recoverable per-item include decision
+	// to gate on, unlike getResponse's own output items.
+	items = s.sealReasoningInItems(items, ownerID, true)
 	writeJSON(w, http.StatusOK, newListEnvelope(items, rowIDs, hasMore))
 }

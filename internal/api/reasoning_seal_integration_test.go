@@ -697,3 +697,146 @@ func TestSealedReplayProducesSameConversationAsStoredPath(t *testing.T) {
 			sealedMessages, storedMessages)
 	}
 }
+
+// --- retrieve paths: the same confidentiality property create already
+// proves must also hold on GET /v1/responses/{id} and on
+// GET /v1/responses/{id}/input_items, since a stored row's own reasoning
+// text is always plaintext (see sealReasoningItems' own doc comment) and
+// neither retrieve endpoint may hand that plaintext back once the turn it
+// belongs to asked for it sealed. ---
+
+// TestGetResponseReSealsStoredReasoning covers a store:true turn created
+// with include:[reasoning.encrypted_content]: it seals its own wire
+// response, but the row this service persists for itself keeps the real
+// text — GET must reapply the identical rule create already did, not serve
+// the stored plaintext straight back. The plaintext-absence check
+// scans the WHOLE response body, not one named field: a check that only
+// looked at "content" would miss the identical string reappearing under
+// "summary" or anywhere else a future change might put it.
+func TestGetResponseReSealsStoredReasoning(t *testing.T) {
+	db := testpg.Open(t)
+	h := newSealedIntegrationServer(t, db.Store, newFakeUpstream(t, fakeReasoningHandler), testSealer(t)).Handler()
+
+	create := doJSON(t, h, http.MethodPost, "/v1/responses",
+		fmt.Sprintf(`{"model":%q,"input":"hi","store":true,"include":[%q]}`,
+			fakeupstream.ModelReasoning, translate.IncludeReasoningEncryptedContent),
+		testBearer)
+	if create.Code != http.StatusOK {
+		t.Fatalf("create: status = %d: %s", create.Code, create.Body.String())
+	}
+	var created translate.Response
+	if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+
+	const plaintext = "Considering the request before answering."
+	if strings.Contains(create.Body.String(), plaintext) {
+		t.Fatalf("setup: create response already leaks plaintext, test proves nothing: %s", create.Body.String())
+	}
+
+	get := doJSON(t, h, http.MethodGet, "/v1/responses/"+created.ID, "", testBearer)
+	if get.Code != http.StatusOK {
+		t.Fatalf("get: status = %d: %s", get.Code, get.Body.String())
+	}
+	if strings.Contains(get.Body.String(), plaintext) {
+		t.Fatalf("GET /v1/responses/%s returns the stored plaintext reasoning text in the clear: %s", created.ID, get.Body.String())
+	}
+
+	for _, item := range reasoningItems(t, get.Body.Bytes()) {
+		tok, _ := item["encrypted_content"].(string)
+		if tok == "" {
+			t.Fatalf("GET response reasoning item carries no encrypted_content, want a resealed token: %v", item)
+		}
+		if !strings.HasPrefix(tok, "k1.") {
+			t.Fatalf("token %q must carry the active key id prefix: %v", tok, item)
+		}
+		if content, ok := item["content"]; ok {
+			t.Fatalf("GET response reasoning item still carries raw content: %v", content)
+		}
+		if summary, ok := item["summary"]; !ok {
+			t.Fatalf("GET response reasoning item carries no summary key at all, want an explicit empty array: %v", item)
+		} else if arr, _ := summary.([]any); len(arr) != 0 {
+			t.Fatalf("GET response reasoning item's summary is not empty: %v", summary)
+		}
+	}
+}
+
+// TestListInputItemsIsNotADecryptionOracle covers the more serious half of
+// the same property: echoing a token the owner already holds into a
+// store:true turn's own input, then reading that turn's own input_items,
+// must not turn the token back into plaintext. Without resealing on this
+// path, an owner
+// holding ANY sealed token — including one minted on an unrelated store:false
+// turn with no server-side relationship to this one at all, see
+// unsealOpen's own doc comment on why that portability is otherwise
+// accepted — could decrypt it at will through three ordinary requests.
+func TestListInputItemsIsNotADecryptionOracle(t *testing.T) {
+	db := testpg.Open(t)
+	h := newSealedIntegrationServer(t, db.Store, newFakeUpstream(t, fakeReasoningHandler), testSealer(t)).Handler()
+
+	// Turn 1: store:false, so nothing about this turn ever reaches storage;
+	// the client's only artefact is the sealed token itself.
+	rec1 := doJSON(t, h, http.MethodPost, "/v1/responses",
+		fmt.Sprintf(`{"model":%q,"input":"hi","store":false,"include":[%q]}`,
+			fakeupstream.ModelReasoning, translate.IncludeReasoningEncryptedContent),
+		testBearer)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1: status = %d: %s", rec1.Code, rec1.Body.String())
+	}
+	item := reasoningItems(t, rec1.Body.Bytes())[0]
+	tok, _ := item["encrypted_content"].(string)
+	itemID, _ := item["id"].(string)
+	if tok == "" || itemID == "" {
+		t.Fatalf("setup: expected a real token and item id, got %v", item)
+	}
+
+	// Turn 2: store:true, echoing that exact token back as this turn's own
+	// input — the oracle move: convince the server to persist a token the
+	// client already holds, in the clear, then read it back.
+	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[`, fakeupstream.ModelReasoning) +
+		`{"type":"reasoning","id":"` + itemID + `","summary":[],"encrypted_content":"` + tok + `"},` +
+		`{"type":"message","role":"user","content":"and now?"}]}`
+	rec2 := doJSON(t, h, http.MethodPost, "/v1/responses", body, testBearer)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2: status = %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var turn2 translate.Response
+	if err := json.Unmarshal(rec2.Body.Bytes(), &turn2); err != nil {
+		t.Fatalf("decode turn 2: %v", err)
+	}
+
+	const plaintext = "Considering the request before answering."
+	list := doJSON(t, h, http.MethodGet, "/v1/responses/"+turn2.ID+"/input_items", "", testBearer)
+	if list.Code != http.StatusOK {
+		t.Fatalf("list input items: status = %d: %s", list.Code, list.Body.String())
+	}
+	if strings.Contains(list.Body.String(), plaintext) {
+		t.Fatalf("GET /v1/responses/%s/input_items decrypts an echoed token back to plaintext: %s", turn2.ID, list.Body.String())
+	}
+
+	var env struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode input_items envelope: %v", err)
+	}
+	var sawReasoning bool
+	for _, it := range env.Data {
+		if it["type"] != "reasoning" {
+			continue
+		}
+		sawReasoning = true
+		if content, ok := it["content"]; ok {
+			t.Fatalf("input_items reasoning entry still carries raw content: %v", content)
+		}
+		if summary, ok := it["summary"].([]any); ok && len(summary) != 0 {
+			t.Fatalf("input_items reasoning entry's summary is not empty: %v", it["summary"])
+		}
+		if got, _ := it["encrypted_content"].(string); got == "" {
+			t.Fatalf("input_items reasoning entry carries no encrypted_content, want a resealed token: %v", it)
+		}
+	}
+	if !sawReasoning {
+		t.Fatal("setup: input_items carries no reasoning entry at all, test proves nothing")
+	}
+}
