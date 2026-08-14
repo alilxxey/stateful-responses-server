@@ -158,7 +158,7 @@
       "id": 4,
       "type": "stat",
       "title": "Overhead p99",
-      "description": "Wall clock minus upstream time. This is the only latency the service itself owns.",
+      "description": "Own-phase wall clock (excludes phase=emit, which on the streaming path includes upstream generation time). This is the latency the service itself owns.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -218,7 +218,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(stateful_responses_overhead_seconds_bucket{namespace=~\"$namespace\",job=~\"$job\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(stateful_responses_overhead_seconds_bucket{namespace=~\"$namespace\",job=~\"$job\",phase!=\"emit\"}[$__rate_interval])))",
           "legendFormat": "p99",
           "range": true,
           "refId": "A"
@@ -366,7 +366,7 @@
       "id": 7,
       "type": "timeseries",
       "title": "Overhead quantiles",
-      "description": "",
+      "description": "All phases pooled, including phase=emit's upstream-inclusive time on the streaming path. See 'Overhead p95 by phase' to isolate a phase, or 'Overhead p99' for the own-phase-only figure.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -462,7 +462,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "Overhead p95 by phase",
-      "description": "auth, history read, prefix assembly, streaming, write.",
+      "description": "auth, validate, history, translate, persist are own-phase cost; emit on the streaming path includes upstream generation time. prefix is a declared phase with no observation yet and will not appear here.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1476,7 +1476,7 @@
       "id": 22,
       "type": "stat",
       "title": "Prompt hash mismatches (1h)",
-      "description": "Strictly zero in a healthy system: anything else means history rebuild is non-deterministic.",
+      "description": "Strictly zero in a healthy system: a reconstructed prefix chain disagreeing with its own head blob's recorded hash - a lost or corrupted delta, or a wrong parent, not a determinism problem.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

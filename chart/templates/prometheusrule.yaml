@@ -28,7 +28,7 @@ spec:
         - alert: StatefulResponsesOverheadP99High
           expr: >-
             histogram_quantile(0.99,
-              sum by (le) (rate(stateful_responses_overhead_seconds_bucket{ {{- $sel }} }[5m]))
+              sum by (le) (rate(stateful_responses_overhead_seconds_bucket{ {{- $sel }}, phase!="emit" }[5m]))
             ) > {{ $rules.overheadP99.thresholdSeconds }}
           for: {{ $rules.overheadP99.for }}
           labels:
@@ -37,7 +37,10 @@ spec:
           annotations:
             summary: Own overhead p99 above {{ $rules.overheadP99.thresholdSeconds }}s
             description: >-
-              Time spent outside the upstream call is {{ `{{ $value | humanizeDuration }}` }} at p99.
+              Time spent in this service's own phases (excluding phase="emit", which on the
+              streaming path necessarily includes the wait for each upstream frame - see
+              chunk_cpu_seconds for that path's own server-only cost) is
+              {{ `{{ $value | humanizeDuration }}` }} at p99.
               Latency is being added by history rebuild, prefix assembly or storage, not by the model.
         {{- end }}
         {{- if $rules.promptHashMismatch.enabled }}
@@ -50,11 +53,13 @@ spec:
             severity: {{ $rules.promptHashMismatch.severity }}
             service: {{ include "stateful-responses-server.name" . }}
           annotations:
-            summary: Rebuilt prompt does not match the stored prefix
+            summary: Reconstructed prefix chain disagrees with its own head blob
             description: >-
               {{ `{{ $value | printf "%.0f" }}` }} mismatches in {{ $rules.promptHashMismatch.window }}.
-              History reconstruction is non-deterministic, so upstream prefix cache hits are being lost
-              and replayed turns may differ byte for byte from what was sent originally.
+              A reconstructed prefix chain's own bytes disagreed with the hash its head blob
+              recorded at write time - a lost or corrupted delta, or a wrong parent in the
+              chain, not a claim that history reconstruction is non-deterministic. Falls back
+              to the items path automatically; the prefix cache is degraded until investigated.
         {{- end }}
         {{- /*
         stateful_responses_jobs_queue_depth no longer measures a queue: each
