@@ -443,7 +443,7 @@ func TestServeHTTPUnavailableModelFailsEveryCall(t *testing.T) {
 		if body != wantBody {
 			t.Fatalf("call %d body = %q, want %q", i, body, wantBody)
 		}
-		cerr := upstream.Classify(status, []byte(body))
+		cerr := upstream.Classify(status, []byte(body), upstream.APIKeyPassthrough)
 		if !upstream.IsRetryable(cerr) {
 			t.Fatalf("call %d IsRetryable = false, want true: a 503 is retryable by classification", i)
 		}
@@ -595,7 +595,7 @@ func TestServeHTTPUnregisteredModelIs404(t *testing.T) {
 		t.Fatalf("body does not name the unrecognised model; body = %q", body)
 	}
 
-	cerr := upstream.Classify(status, []byte(body))
+	cerr := upstream.Classify(status, []byte(body), upstream.APIKeyPassthrough)
 	if cerr.Code != "not_found" {
 		t.Fatalf("Classify(...).Code = %q, want %q", cerr.Code, "not_found")
 	}

@@ -46,7 +46,7 @@ func TestClassifyStatusTable(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(fmt.Sprintf("status_%d", c.status), func(t *testing.T) {
-			got := Classify(c.status, nil)
+			got := Classify(c.status, nil, APIKeyPassthrough)
 
 			if got.StatusCode != c.status {
 				t.Errorf("StatusCode = %d, want %d", got.StatusCode, c.status)
@@ -89,7 +89,7 @@ func TestClassifyNeverLeaksBodyIntoMessage(t *testing.T) {
 
 	t.Run("json_envelope", func(t *testing.T) {
 		body := []byte(`{"error":{"message":"` + marker + `","type":"invalid_request_error"}}`)
-		got := Classify(400, body)
+		got := Classify(400, body, APIKeyPassthrough)
 
 		if got.Message != wantMessage {
 			t.Fatalf("Message = %q, want %q", got.Message, wantMessage)
@@ -101,7 +101,7 @@ func TestClassifyNeverLeaksBodyIntoMessage(t *testing.T) {
 
 	t.Run("raw_non_json_body", func(t *testing.T) {
 		body := []byte("<html><body>gateway rejected: " + marker + "</body></html>")
-		got := Classify(400, body)
+		got := Classify(400, body, APIKeyPassthrough)
 
 		if got.Message != wantMessage {
 			t.Fatalf("Message = %q, want %q", got.Message, wantMessage)
@@ -114,7 +114,7 @@ func TestClassifyNeverLeaksBodyIntoMessage(t *testing.T) {
 	t.Run("json_message_over_truncation_limit", func(t *testing.T) {
 		long := strings.Repeat("a", 600) + marker
 		body := []byte(`{"error":{"message":"` + long + `"}}`)
-		got := Classify(400, body)
+		got := Classify(400, body, APIKeyPassthrough)
 
 		if got.Message != wantMessage {
 			t.Fatalf("Message = %q, want %q", got.Message, wantMessage)
@@ -123,6 +123,49 @@ func TestClassifyNeverLeaksBodyIntoMessage(t *testing.T) {
 			t.Fatalf("Err = %v, want the untruncated JSON message preserved, including %q", got.Err, marker)
 		}
 	})
+}
+
+// TestClassifyAuthFailureBlamesTheServiceUnderNonPassthroughKeyModes pins
+// I6's own fix: under APIKeyStatic or APIKeyNone, this service itself holds
+// the credential the upstream rejected, so the caller — whose own bearer
+// never reached the upstream at all under either mode — must not be told
+// its own API key is wrong. classifyAuthFailure's remap must not fire under
+// APIKeyPassthrough, where the caller's own bearer genuinely did reach the
+// upstream unchanged and a 401/403 there really is about that credential.
+func TestClassifyAuthFailureBlamesTheServiceUnderNonPassthroughKeyModes(t *testing.T) {
+	body := []byte(`{"error":{"message":"invalid api key","type":"authentication_error"}}`)
+
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		for _, mode := range []APIKeyMode{APIKeyStatic, APIKeyNone} {
+			t.Run(fmt.Sprintf("status_%d_mode_%s", status, mode), func(t *testing.T) {
+				got := Classify(status, body, mode)
+
+				if got.StatusCode != http.StatusBadGateway {
+					t.Errorf("StatusCode = %d, want %d: a credential this service itself owns is this service's own fault, not the caller's", got.StatusCode, http.StatusBadGateway)
+				}
+				if got.Code != codeServerError {
+					t.Errorf("Code = %q, want %q", got.Code, codeServerError)
+				}
+				if got.Type != typeServer {
+					t.Errorf("Type = %q, want %q", got.Type, typeServer)
+				}
+				if got.Message == msgAuthentication {
+					t.Errorf("Message = %q, must not tell the caller its own API key is wrong under a key mode where the caller's bearer never reached the upstream", got.Message)
+				}
+			})
+		}
+
+		t.Run(fmt.Sprintf("status_%d_mode_passthrough_unaffected", status), func(t *testing.T) {
+			got := Classify(status, body, APIKeyPassthrough)
+
+			if got.StatusCode != status {
+				t.Errorf("StatusCode = %d, want %d: passthrough must keep the real status, the caller's own bearer genuinely reached the upstream", got.StatusCode, status)
+			}
+			if got.Code != codeInvalidAPIKey {
+				t.Errorf("Code = %q, want %q: passthrough must still blame the caller's own credential", got.Code, codeInvalidAPIKey)
+			}
+		})
+	}
 }
 
 // TestUpstreamDetail exercises upstreamDetail directly against fixtures
@@ -340,13 +383,13 @@ func TestIsRetryable(t *testing.T) {
 		{"raw_context_deadline_exceeded", context.DeadlineExceeded, false},
 		{"raw_err_truncated", ErrTruncated, false},
 		{"raw_unrelated_error_defaults_retryable", errors.New("read tcp: connection reset by peer"), true},
-		{"classified_400_not_retryable", Classify(400, nil), false},
-		{"classified_401_not_retryable", Classify(401, nil), false},
-		{"classified_404_not_retryable", Classify(404, nil), false},
-		{"classified_408_retryable", Classify(408, nil), true},
-		{"classified_429_retryable", Classify(429, nil), true},
-		{"classified_500_retryable", Classify(500, nil), true},
-		{"classified_error_wrapped_again", fmt.Errorf("request failed: %w", Classify(503, nil)), true},
+		{"classified_400_not_retryable", Classify(400, nil, APIKeyPassthrough), false},
+		{"classified_401_not_retryable", Classify(401, nil, APIKeyPassthrough), false},
+		{"classified_404_not_retryable", Classify(404, nil, APIKeyPassthrough), false},
+		{"classified_408_retryable", Classify(408, nil, APIKeyPassthrough), true},
+		{"classified_429_retryable", Classify(429, nil, APIKeyPassthrough), true},
+		{"classified_500_retryable", Classify(500, nil, APIKeyPassthrough), true},
+		{"classified_error_wrapped_again", fmt.Errorf("request failed: %w", Classify(503, nil, APIKeyPassthrough)), true},
 	}
 
 	for _, c := range cases {
@@ -416,7 +459,7 @@ func TestRetryableFrameTooLargeIsFalseRegardlessOfStatusCode(t *testing.T) {
 // Err from the formatted string, or swapped Type for Code, produces a
 // non-empty string too.
 func TestErrorMessageFormat(t *testing.T) {
-	httpErr := Classify(429, nil)
+	httpErr := Classify(429, nil, APIKeyPassthrough)
 	wantHTTP := "upstream: rate_limit_error: upstream: status 429"
 	if got := httpErr.Error(); got != wantHTTP {
 		t.Errorf("Error() = %q, want %q", got, wantHTTP)

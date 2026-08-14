@@ -212,7 +212,7 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) ([]byte, error)
 			return body, nil
 		}
 
-		cerr := Classify(resp.StatusCode, body)
+		cerr := Classify(resp.StatusCode, body, c.opts.APIKeyMode)
 		countUpstreamError(c.opts, cerr)
 		if attempt >= c.opts.MaxRetries || !IsRetryable(cerr) {
 			return nil, cerr

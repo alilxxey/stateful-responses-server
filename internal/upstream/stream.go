@@ -157,7 +157,7 @@ func (c *Client) Stream(ctx context.Context, opts ChatOptions) (*Stream, error) 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			cerr := Classify(resp.StatusCode, body)
+			cerr := Classify(resp.StatusCode, body, c.opts.APIKeyMode)
 			countUpstreamError(c.opts, cerr)
 			if attempt >= c.opts.MaxRetries || !IsRetryable(cerr) {
 				return nil, cerr

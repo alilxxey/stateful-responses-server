@@ -806,7 +806,7 @@ func TestCompleteUnknownTransportErrorIsReported(t *testing.T) {
 // wires nothing gets by default, and it must never panic through the one
 // function every failed attempt runs through.
 func TestCountUpstreamErrorToleratesNilCallbacks(t *testing.T) {
-	countUpstreamError(Options{}, Classify(500, nil))
+	countUpstreamError(Options{}, Classify(500, nil, APIKeyPassthrough))
 	countUpstreamError(Options{}, ClassifyTransport(errors.New("boom")))
 }
 

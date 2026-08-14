@@ -855,7 +855,7 @@ func TestErrorFromStoreMapsChainBrokenAndBoundExceededToTruthful400sNotOpaque500
 // production classifier - to build the input rather than a hand-built
 // *upstream.Error.
 func TestErrorFromUpstreamRelaysClosedEnum(t *testing.T) {
-	uerr := upstream.Classify(http.StatusUnauthorized, nil)
+	uerr := upstream.Classify(http.StatusUnauthorized, nil, upstream.APIKeyPassthrough)
 	rec := writeAPIError(t, errorFromUpstream(uerr))
 	assertErrorEnvelope(t, rec, http.StatusUnauthorized, ErrorTypeAuthentication, CodeInvalidAPIKey,
 		"Incorrect API key provided.", "")

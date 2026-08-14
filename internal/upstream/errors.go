@@ -186,13 +186,54 @@ func IsRetryable(err error) bool {
 // enum. body is the raw response body exactly as received; it is never
 // assumed to be OpenAI-shaped JSON (see upstreamDetail), so classification
 // itself does not touch it beyond logging.
-func Classify(status int, body []byte) *Error {
+//
+// apiKeyMode decides whose fault a 401/403 actually is. Under
+// APIKeyPassthrough (Client.Authorization's own default, including the zero
+// value APIKeyMode("") - see that method's own switch) the caller's own
+// bearer is what reached the upstream unchanged, so an upstream 401/403
+// genuinely means the caller's own credential was rejected. Under
+// APIKeyStatic or APIKeyNone this service itself holds (or withholds) the
+// credential presented upstream — the caller's own bearer was already
+// accepted by this server's own auth layer before this call was ever
+// attempted — so a 401/403 here is this deployment's own misconfiguration,
+// never the caller's. Telling the caller its own API key is wrong in that
+// case is not merely imprecise, it points them at the one thing they cannot
+// fix; see classifyAuthFailure's own doc comment for the resulting shape.
+// The condition below is therefore an explicit allowlist of the two modes
+// that actually withhold the caller's own bearer, not "anything but
+// APIKeyPassthrough" - the zero value must fall through to the ordinary,
+// passthrough classification exactly like Authorization's own default case
+// does, not be treated as some third, unrecognised mode.
+func Classify(status int, body []byte, apiKeyMode APIKeyMode) *Error {
+	nonPassthrough := apiKeyMode == APIKeyStatic || apiKeyMode == APIKeyNone
+	if (status == http.StatusUnauthorized || status == http.StatusForbidden) && nonPassthrough {
+		return classifyAuthFailure(status, body)
+	}
 	code, typ, message := classifyStatus(status)
 	return &Error{
 		StatusCode: status,
 		Code:       code,
 		Type:       typ,
 		Message:    message,
+		Err:        detailError(status, body),
+	}
+}
+
+// classifyAuthFailure renders a 401/403 this service's own credential
+// caused, under a key mode where the caller's bearer never reached the
+// upstream at all, as an opaque server-side failure rather than the
+// caller's own authentication_error: StatusCode is remapped to 502, the
+// same gateway-failure status ClassifyTransport already uses for "this
+// service reached out on the caller's behalf and got nothing usable back",
+// since that is exactly what happened here too — this deployment's own
+// integration with its upstream is broken, not the request that triggered
+// it.
+func classifyAuthFailure(status int, body []byte) *Error {
+	return &Error{
+		StatusCode: http.StatusBadGateway,
+		Code:       codeServerError,
+		Type:       typeServer,
+		Message:    msgServerError,
 		Err:        detailError(status, body),
 	}
 }
