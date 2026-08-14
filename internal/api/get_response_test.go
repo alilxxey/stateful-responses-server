@@ -714,3 +714,49 @@ func TestListInputItemsStampsTheRowIDOntoAnItemReferenceThatArrivedWithoutOne(t 
 		t.Fatalf("first_id = %v, want %q", env.FirstID, "ref_row_id")
 	}
 }
+
+// TestListInputItemsNeverOverwritesAnItemsOwnNonEmptyIDWithTheRowID is the
+// negative control the test above deliberately has none of: an item that
+// already carries its own displayed id must keep that EXACT value, even
+// though the row it came from now always carries a completely independent,
+// internally-minted id (rowID's own doc comment - the two are deliberately
+// never the same value once an item has any id of its own at all). A
+// mutant that stamped row.ID onto every item unconditionally, dropping the
+// `item.ID() == ""` guard, would silently replace a client's own message
+// id with an unrelated internal storage key in every list response; this
+// is the one test that fails if that guard is ever removed.
+func TestListInputItemsNeverOverwritesAnItemsOwnNonEmptyIDWithTheRowID(t *testing.T) {
+	respID := "resp_no_overwrite"
+	msg := translate.Item{Type: translate.ItemTypeMessage, Message: &translate.MessageItem{
+		ID: "msg_client_visible", Role: translate.ChatRoleUser, Content: []translate.ContentPart{translate.NewInputText("hi")},
+	}}
+	row := mustStoredItem(t, "row_internal_unrelated", respID, store.OriginInput, 0, msg)
+	fake := &retrievalFakeStore{
+		response:    store.Response{ID: respID, OwnerID: "owner-1", Model: "m"},
+		listInputFn: func(store.InputItemPage) ([]store.Item, error) { return []store.Item{row}, nil },
+	}
+	s := newRetrievalTestServer(t, fake)
+
+	rec := serveGet(s, "/v1/responses/"+respID+"/input_items", goodBearer)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Data    []translate.Item `json:"data"`
+		FirstID *string          `json:"first_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, rec.Body.String())
+	}
+	if len(env.Data) != 1 || env.Data[0].Message == nil {
+		t.Fatalf("Data = %+v, want one message", env.Data)
+	}
+	if env.Data[0].Message.ID != "msg_client_visible" {
+		t.Fatalf("Data[0].Message.ID = %q, want unchanged %q: the row's own internal id must never overwrite an item's own displayed id", env.Data[0].Message.ID, "msg_client_visible")
+	}
+	// The cursor, by contrast, must carry the row id - the two fields answer
+	// different questions and must never be conflated in either direction.
+	if env.FirstID == nil || *env.FirstID != "row_internal_unrelated" {
+		t.Fatalf("first_id = %v, want the row id %q, not the item's own displayed id", env.FirstID, "row_internal_unrelated")
+	}
+}
