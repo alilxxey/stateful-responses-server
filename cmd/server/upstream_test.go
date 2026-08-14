@@ -8,11 +8,11 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/config"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 )
 
 // TestNewUpstreamOptionsWiresErrorCallbackToMetric proves, rather than
@@ -28,9 +28,9 @@ func TestNewUpstreamOptionsWiresErrorCallbackToMetric(t *testing.T) {
 	}
 
 	const reason = "429"
-	before := testutil.ToFloat64(obs.UpstreamErrorsTotal.WithLabelValues(reason))
+	before := obstest.CounterValue(t, "upstream_errors_total", map[string]string{"reason": reason})
 	opts.OnUpstreamError(reason)
-	after := testutil.ToFloat64(obs.UpstreamErrorsTotal.WithLabelValues(reason))
+	after := obstest.CounterValue(t, "upstream_errors_total", map[string]string{"reason": reason})
 
 	if after != before+1 {
 		t.Fatalf("upstream_errors_total{reason=%q} = %v after one call, want %v", reason, after, before+1)

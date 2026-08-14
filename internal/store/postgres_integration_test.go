@@ -17,10 +17,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/ids"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
@@ -344,8 +343,8 @@ func TestAppendItemsIsIdempotentOnReplay(t *testing.T) {
 	}
 
 	metric := func() float64 {
-		return testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues("message")) +
-			testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues("function_call"))
+		return obstest.CounterValue(t, "items_written_total", map[string]string{"type": "message"}) +
+			obstest.CounterValue(t, "items_written_total", map[string]string{"type": "function_call"})
 	}
 	before := metric()
 

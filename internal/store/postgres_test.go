@@ -11,9 +11,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
 )
 
@@ -390,10 +389,10 @@ func TestPublishPoolStatsUpdatesGauges(t *testing.T) {
 
 	p.PublishPoolStats()
 
-	if got := testutil.ToFloat64(obs.DBPoolMaxConnections); got != 7 {
+	if got := obstest.GaugeValue(t, "db_pool_max_connections", nil); got != 7 {
 		t.Fatalf("DBPoolMaxConnections = %v, want 7", got)
 	}
-	if got := testutil.ToFloat64(obs.DBPoolConnections.WithLabelValues("total")); got != 0 {
+	if got := obstest.GaugeValue(t, "db_pool_connections", map[string]string{"state": "total"}); got != 0 {
 		t.Fatalf("DBPoolConnections{total} = %v, want 0 on a pool that never connected", got)
 	}
 }

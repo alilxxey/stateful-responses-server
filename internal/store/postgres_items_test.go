@@ -11,9 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
 )
 
@@ -389,7 +388,7 @@ func TestAppendItemsSendsEveryRowAndCountsOnlyReturnedRows(t *testing.T) {
 	// the shared "other" series shared with every other bounded test in
 	// this run.
 	itemType := "message"
-	before := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+	before := obstest.CounterValue(t, "items_written_total", map[string]string{"type": itemType})
 
 	// Simulates ON CONFLICT DO NOTHING skipping one of the two rows: the
 	// RETURNING set carries only the row that was actually written, even
@@ -406,7 +405,7 @@ func TestAppendItemsSendsEveryRowAndCountsOnlyReturnedRows(t *testing.T) {
 		t.Fatalf("AppendItems() = %v, want nil", err)
 	}
 
-	after := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+	after := obstest.CounterValue(t, "items_written_total", map[string]string{"type": itemType})
 	if after != before+1 {
 		t.Fatalf("ItemsWrittenTotal{type=%s} = %v, want %v (only the row InsertItems actually returned)", itemType, after, before+1)
 	}
@@ -428,14 +427,14 @@ func TestAppendItemsDoesNotCountMetricsOnFailure(t *testing.T) {
 	db := &fakeDBTX{queryErr: errors.New("insert failed")}
 	p := newFakePostgres(db)
 	itemType := "test_metric_type_failure"
-	before := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+	before := obstest.CounterValue(t, "items_written_total", map[string]string{"type": itemType})
 
 	items := []Item{{ID: "msg_1", ResponseID: "resp_1", OwnerID: "owner_1", Type: itemType, Payload: json.RawMessage(`{}`)}}
 	if err := p.AppendItems(context.Background(), items); err == nil {
 		t.Fatal("AppendItems() = nil error, want the InsertItems failure propagated")
 	}
 
-	after := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
+	after := obstest.CounterValue(t, "items_written_total", map[string]string{"type": itemType})
 	if after != before {
 		t.Fatalf("ItemsWrittenTotal{type=%s} = %v, want unchanged at %v: the write did not succeed", itemType, after, before)
 	}
