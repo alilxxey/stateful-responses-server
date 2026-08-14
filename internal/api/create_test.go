@@ -366,7 +366,11 @@ func TestDecodeCreateRejectsNonTextContentPart(t *testing.T) {
 // number can never be a future item type this build will one day model, so
 // all three are a 400 the client can act on, before anything is written to
 // storage - never a 500 both official SDKs would retry to exhaustion
-// against a permanently malformed request.
+// against a permanently malformed request. Every case below places the bad
+// entry at index 1, and the assertions check that exact index appears in
+// both param and message, not merely that SOME 400 came back: a client
+// replaying hundreds of items needs to know which one this rejection is
+// about, not just that the array as a whole was rejected.
 func TestDecodeCreateRejectsMalformedInputArrayEntry(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -389,8 +393,11 @@ func TestDecodeCreateRejectsMalformedInputArrayEntry(t *testing.T) {
 			if apiErr.status != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d: a client's own malformed request must never be a 500", apiErr.status, http.StatusBadRequest)
 			}
-			if apiErr.param != "input" {
-				t.Fatalf("param = %q, want %q", apiErr.param, "input")
+			if apiErr.param != "input[1]" {
+				t.Fatalf("param = %q, want %q: the offending index must be named, not just the field", apiErr.param, "input[1]")
+			}
+			if !strings.Contains(apiErr.message, "input[1]") {
+				t.Fatalf("message = %q, want it to name the offending index %q", apiErr.message, "input[1]")
 			}
 		})
 	}

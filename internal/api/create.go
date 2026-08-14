@@ -167,6 +167,17 @@ func (s *Server) decodeCreate(r *http.Request) (*createRequest, *apiError) {
 				fmt.Sprintf("Content part type %q is not supported by this build. Only text content is accepted.", unsupported.PartType),
 				"input")
 		}
+		// A malformed array entry (null, a bare string, a number, ...) names
+		// its own index the same way: naming both the field and the exact
+		// entry that failed is what lets a client fix its own request
+		// instead of guessing which of possibly hundreds of replayed items
+		// this rejection is even about.
+		var malformed *translate.MalformedInputEntryError
+		if errors.As(err, &malformed) {
+			return nil, errBadRequest(
+				fmt.Sprintf("Invalid parameter: 'input[%d]'. Array entry must be an object.", malformed.Index),
+				fmt.Sprintf("input[%d]", malformed.Index))
+		}
 		return nil, errBadRequest("Invalid parameter: 'input'.", "input")
 	}
 

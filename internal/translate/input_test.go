@@ -352,6 +352,16 @@ func TestParseInputRejectsNonObjectArrayEntries(t *testing.T) {
 			if err == nil {
 				t.Fatalf("ParseInput(%s): expected an error, got items=%+v", tc.entry, items)
 			}
+			var malformed *MalformedInputEntryError
+			if !errors.As(err, &malformed) {
+				t.Fatalf("ParseInput(%s): err = %v, want a *MalformedInputEntryError a caller can name the field and index from", tc.entry, err)
+			}
+			if malformed.Index != 1 {
+				t.Fatalf("ParseInput(%s): Index = %d, want 1 (the bad entry's own position)", tc.entry, malformed.Index)
+			}
+			if !errors.Is(err, ErrMalformedInputEntry) {
+				t.Fatalf("ParseInput(%s): errors.Is(err, ErrMalformedInputEntry) = false", tc.entry)
+			}
 		})
 	}
 }

@@ -356,7 +356,7 @@ func TestCreateSyncMalformedInputArrayEntryLeavesNoOrphanedRow(t *testing.T) {
 	body := `{"model":"m","store":true,"input":[{"role":"user","content":"hello"}, null]}`
 	rec := serveCreateResponse(s, body)
 	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
-		"Invalid parameter: 'input'.", "input")
+		"Invalid parameter: 'input[1]'. Array entry must be an object.", "input[1]")
 
 	rows, err := db.Pool.Query(context.Background(), "select id from responses where owner_id = $1", "owner-1")
 	if err != nil {

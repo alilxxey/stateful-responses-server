@@ -15,6 +15,32 @@ type ParseOptions struct {
 	OnUnknownType func(itemType string)
 }
 
+// ErrMalformedInputEntry marks an input array entry that is not a JSON
+// object at all — null, a bare string, a number, a bool, a nested array —
+// none of which any future item type this service ever defines could be,
+// since every item this API has ever modelled, and every one it ever will,
+// is a JSON object. Unlike an object this layer merely does not recognise
+// (which degrades silently — see parseInputItem's own doc comment), there
+// is nothing here to degrade INTO: coercing one into a stored row produces
+// SQL NULL against a payload column declared NOT NULL, several layers
+// downstream of where a client could ever see or fix it.
+var ErrMalformedInputEntry = errors.New("translate: input array entry is not a JSON object")
+
+// MalformedInputEntryError names the array INDEX ErrMalformedInputEntry was
+// raised for, so a caller building a client-facing message can name exactly
+// which entry was rejected without re-parsing the request or the error
+// string — the same pattern UnsupportedContentPartError already uses for
+// the content-part rejection this array-entry rejection sits alongside.
+type MalformedInputEntryError struct {
+	Index int
+}
+
+func (e *MalformedInputEntryError) Error() string {
+	return fmt.Sprintf("translate: input[%d] is not a JSON object", e.Index)
+}
+
+func (e *MalformedInputEntryError) Unwrap() error { return ErrMalformedInputEntry }
+
 // ParseInput decodes a Responses request's input field. Real clients send it
 // in whichever of three shapes suits their SDK: a bare string standing for
 // one user turn, an array of items (the common case, since it is how a
@@ -60,6 +86,14 @@ func ParseInput(raw json.RawMessage, opts ParseOptions) ([]Item, error) {
 		for idx, entry := range entries {
 			item, err := parseInputItem(entry, opts)
 			if err != nil {
+				// ErrMalformedInputEntry carries no index of its own -
+				// parseInputItem has no way to know its position in entries -
+				// so this loop, the one place that does, attaches it here
+				// rather than leaving the caller to re-derive it from an
+				// error string.
+				if errors.Is(err, ErrMalformedInputEntry) {
+					return nil, &MalformedInputEntryError{Index: idx}
+				}
 				return nil, fmt.Errorf("translate: input[%d]: %w", idx, err)
 			}
 			items = append(items, item)
@@ -170,7 +204,7 @@ func UnsealReasoning(items []Item, open func(itemID, token string) ([]byte, erro
 func parseInputItem(raw json.RawMessage, opts ParseOptions) (Item, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return Item{}, fmt.Errorf("array entry is not a JSON object")
+		return Item{}, ErrMalformedInputEntry
 	}
 
 	var item Item
