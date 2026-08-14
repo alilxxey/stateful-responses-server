@@ -51,9 +51,9 @@ type createRequest struct {
 func (s *Server) ownerFor(w http.ResponseWriter, r *http.Request) (ownerID, bearer string, ok bool) {
 	// Authentication runs before the body is read at all, so nothing about
 	// this request's own shape is known yet, including whether it streams;
-	// false is the only answer this phase has, not a guess about one it
-	// has not reached.
-	timer := obs.StartPhase(obs.PhaseAuth, false)
+	// StartPhaseUnset is what this phase actually has, not a guess dressed
+	// up as false.
+	timer := obs.StartPhaseUnset(obs.PhaseAuth)
 	defer timer.Stop()
 
 	bearer = auth.BearerFromHeader(r.Header.Get("Authorization"))
@@ -90,9 +90,14 @@ func (s *Server) ownerFor(w http.ResponseWriter, r *http.Request) (ownerID, bear
 func (s *Server) decodeCreate(r *http.Request) (*createRequest, *apiError) {
 	// The request's own stream field, the thing that would let this phase
 	// report itself accurately, is exactly what decoding the body below is
-	// about to determine; false is this phase's only available answer
-	// until that happens, not a guess about the outcome.
-	timer := obs.StartPhase(obs.PhaseValidate, false)
+	// about to determine; StartPhaseUnset is this phase's only honest
+	// starting answer, not a guess dressed up as false. markStreaming runs
+	// partway through this function once the body is decoded, but the
+	// Timer's own label is fixed at StartPhaseUnset time, before that
+	// happens - matching PhaseAuth's identical reasoning rather than
+	// trying to backfill a truer answer only some exits from this
+	// function would actually have.
+	timer := obs.StartPhaseUnset(obs.PhaseValidate)
 	defer timer.Stop()
 
 	limited := http.MaxBytesReader(nil, r.Body, s.deps.MaxRequestBytes)
