@@ -3,6 +3,7 @@ package obs
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -41,7 +42,7 @@ func SetupTracing(ctx context.Context, opts TracingOptions) (ShutdownFunc, error
 
 	exporterOpts := []otlptracehttp.Option{}
 	if opts.Endpoint != "" {
-		exporterOpts = append(exporterOpts, otlptracehttp.WithEndpointURL(opts.Endpoint))
+		exporterOpts = append(exporterOpts, otlptracehttp.WithEndpointURL(NormalizeOTLPEndpoint(opts.Endpoint)))
 	}
 
 	exporter, err := otlptracehttp.New(ctx, exporterOpts...)
@@ -68,6 +69,35 @@ func SetupTracing(ctx context.Context, opts TracingOptions) (ShutdownFunc, error
 		defer cancel()
 		return provider.Shutdown(ctx)
 	}, nil
+}
+
+// otlpTracesPath is where an OTLP/HTTP collector listens for spans.
+const otlpTracesPath = "/v1/traces"
+
+// NormalizeOTLPEndpoint fills in the signal path when the configured
+// endpoint carries only a host.
+//
+// WithEndpointURL takes the URL apart and uses its path verbatim; a URL
+// written the way a collector's address is usually written - scheme, host
+// and port, no path - therefore leaves the path empty and the exporter
+// POSTs spans to "/". A collector answers 404 there, and the SDK reports
+// that failure through the global error handler rather than the service's
+// own logger, so the whole pipeline goes quiet: configuration looks right,
+// the collector is reachable, nothing is logged, and no span ever arrives.
+// Appending the default path here makes the natural way to write the
+// endpoint the working one, and leaves an endpoint that already names a
+// path alone for collectors mounted somewhere else.
+func NormalizeOTLPEndpoint(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		// Not this function's error to report: the exporter parses the same
+		// string moments later and fails there, with its own message.
+		return endpoint
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = otlpTracesPath
+	}
+	return u.String()
 }
 
 // Tracer returns the process tracer.

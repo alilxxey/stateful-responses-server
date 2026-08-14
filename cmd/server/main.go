@@ -198,6 +198,11 @@ func run() error {
 		slog.Bool("redis_connected", hot.Enabled()),
 		slog.Bool("jobs", cfg.Jobs.Enabled),
 		slog.Int("max_concurrent_streams", cfg.MaxConcurrentStreams),
+		// Where spans are actually posted, not what was configured: the two
+		// differ whenever the configured endpoint names no path, and a
+		// pipeline that delivers nowhere is otherwise indistinguishable from
+		// one nobody has sent a span through yet.
+		slog.String("tracing", tracingTarget(cfg.Tracing)),
 		slog.String("revision", revision),
 	)
 
@@ -285,4 +290,17 @@ func serve(srv *http.Server, listener net.Listener) error {
 		return fmt.Errorf("serve %s: %w", srv.Addr, err)
 	}
 	return nil
+}
+
+// tracingTarget renders the tracing pipeline's destination for the startup
+// log: "off" when disabled, otherwise the endpoint spans are really posted
+// to, after the same normalisation the exporter is built with.
+func tracingTarget(cfg config.Tracing) string {
+	if !cfg.Enabled {
+		return "off"
+	}
+	if cfg.Endpoint == "" {
+		return "enabled (exporter default endpoint)"
+	}
+	return obs.NormalizeOTLPEndpoint(cfg.Endpoint)
 }
