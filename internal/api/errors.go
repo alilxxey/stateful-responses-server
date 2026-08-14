@@ -72,10 +72,20 @@ func WriteParamError(w http.ResponseWriter, status int, message, errType, code, 
 	writeError(w, status, newError(message, errType, code, &param))
 }
 
+// writeNotImplemented answers a route this build recognises but does not
+// yet act on. 400, not 501: the official SDKs' own retry predicate retries
+// any >=500 status without distinguishing "Not Implemented" from a genuine
+// server fault, so a client probing one of these routes burns its whole
+// retry budget on a request no retry could ever fix. invalid_request_error
+// is the honest classification either way - the caller asked this server to
+// do something it is not wired to do, not something this server itself got
+// wrong - and a 400 also keeps this answer distinguishable from errNotFound's
+// 404, which means a genuinely unknown URL rather than a known one this
+// build has not implemented yet.
 func writeNotImplemented(w http.ResponseWriter, feature string) {
-	WriteError(w, http.StatusNotImplemented,
+	WriteError(w, http.StatusBadRequest,
 		feature+" is not implemented by this build",
-		ErrorTypeServer, CodeServerError)
+		ErrorTypeInvalidRequest, CodeInvalidRequest)
 }
 
 func writeNotFound(w http.ResponseWriter) {
