@@ -35,10 +35,13 @@ const (
 	IncompleteReasonContentFilter   = "content_filter"
 )
 
-// Error codes reported on ResponseError.Code. The set is closed by the
-// upstream API; internal/api references these same constants for the HTTP
-// error envelope so the vocabulary is defined once, here, rather than kept
-// in step across two packages by convention.
+// Code* is the HTTP error-envelope vocabulary: the value internal/api's own
+// error responses (a 400, a 401, a 404, ...) carry on ErrorBody.Code. It is
+// a DIFFERENT, wider vocabulary than ResponseError.Code below - the real
+// Responses API validates the two fields against separate enums, and only
+// CodeServerError and CodeRateLimitExceeded are members of both. Referenced
+// from internal/api rather than redeclared there, so the envelope
+// vocabulary is defined once, here.
 const (
 	CodeInvalidRequest    = "invalid_request_error"
 	CodeInvalidAPIKey     = "invalid_api_key"
@@ -48,11 +51,48 @@ const (
 )
 
 // ResponseError is the terminal error object on a failed response. Code
-// must only ever be one of the Code* constants above; this type never
-// invents a code of its own, only carries one through.
+// must only ever be one of the two values NewResponseError can produce -
+// this type never invents a code of its own, only carries one through - not
+// the wider Code* set above, which shares a name with two of these values
+// but is a genuinely different, more permissive enum meant for a different
+// field (see NewResponseError's own doc comment).
 type ResponseError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// NewResponseError is the ONE place a *ResponseError is built from a raw,
+// caller-classified code (an upstream failure's own Code, or one of this
+// package's own HTTP envelope Code* constants): every caller must go
+// through here rather than writing &ResponseError{Code: rawCode, ...}
+// directly, so the narrowing rule lives in one function instead of being
+// repeated, and possibly forgotten, at each call site.
+//
+// The real Responses API validates Response.error.code as its own closed
+// Literal - server_error, rate_limit_exceeded, invalid_prompt, and roughly
+// twenty more, every other one naming an image- or vector-store-specific
+// failure mode this text-only service can never produce. The HTTP
+// error-envelope vocabulary this package's own Code* constants model
+// (invalid_request_error, invalid_api_key, not_found, ...) is a WIDER,
+// separate enum for a different field, and three of its five members are
+// not legal here at all: stamping one of them onto ResponseError.Code puts
+// an upstream 400/401/403/404 on the wire as a value the SDK's own strict
+// model rejects outright, which is off-enum specifically because it was
+// carried over from the wrong vocabulary, not because this layer invented
+// anything.
+//
+// rawCode passes through unchanged only when it already names
+// CodeRateLimitExceeded, a real member of both enums; every other rawCode -
+// including every envelope-only code above - collapses to CodeServerError,
+// the one member that always fits "something kept this turn from
+// completing" without asserting a classification the narrower enum has no
+// room to express.
+func NewResponseError(rawCode, message string) *ResponseError {
+	code := CodeServerError
+	if rawCode == CodeRateLimitExceeded {
+		code = CodeRateLimitExceeded
+	}
+	return &ResponseError{Code: code, Message: message}
 }
 
 // IncompleteDetails explains why a response stopped short of completion.

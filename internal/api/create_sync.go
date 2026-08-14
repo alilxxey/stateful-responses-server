@@ -48,11 +48,14 @@ func assistantMessagesFor(output []translate.Item) []translate.ChatMessage {
 // fields every other response carries (via t.Assemble), status failed, and
 // an error object naming apiErr's own code and message, so a client that
 // later retrieves this turn learns why it did not complete instead of
-// AssembleResponse's own opaque default.
+// AssembleResponse's own opaque default. NewResponseError, not a raw struct
+// literal: apiErr.code was classified against the wider HTTP envelope
+// vocabulary, and ResponseError.Code has its own, narrower closed set - see
+// that function's own doc comment for why the two must never be conflated.
 func failResponse(t *turn, apiErr *apiError) *translate.Response {
 	opts := t.Assemble
 	opts.Status = translate.StatusFailed
-	opts.Error = &translate.ResponseError{Code: apiErr.code, Message: apiErr.message}
+	opts.Error = translate.NewResponseError(apiErr.code, apiErr.message)
 	return translate.AssembleResponse(opts)
 }
 

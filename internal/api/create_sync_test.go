@@ -680,6 +680,42 @@ func TestCreateSyncNonJSONCompletionBodyGetsTheSameContractAsEmptyChoices(t *tes
 	}
 }
 
+// TestFailResponseNarrowsUpstream404ErrorCodeToClosedEnum covers a
+// store:true turn whose upstream call itself returns 404: the immediate
+// HTTP failure the client sees legitimately carries the wider envelope
+// vocabulary's own not_found code (assertErrorEnvelope below), the same as
+// any other request-shaped error this service answers directly. What must
+// NOT carry that code is the row failResponse builds for storage: a later
+// GET of this turn would echo Response.error.code back on the wire, and
+// not_found is not a member of that field's own, narrower closed enum - see
+// translate.NewResponseError's own doc comment.
+func TestFailResponseNarrowsUpstream404ErrorCodeToClosedEnum(t *testing.T) {
+	upURL := newSingleStepFakeUpstream(t, "missing-model", fakeupstream.Step{
+		Status:     http.StatusNotFound,
+		StatusBody: `{"error":{"message":"no such model","type":"invalid_request_error","code":"model_not_found"}}`,
+	})
+	st := newSyncStore()
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	rec := serveCreateResponse(s, `{"model":"missing-model","store":true,"input":[{"role":"user","content":"hi"}]}`)
+	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound,
+		"The requested resource was not found.", "")
+
+	st.waitForFinishTurn(t)
+	got := st.lastStatus()
+	if got.Status != store.StatusFailed {
+		t.Fatalf("stored Status = %q, want %q", got.Status, store.StatusFailed)
+	}
+	var errObj translate.ResponseError
+	if err := json.Unmarshal(got.Error, &errObj); err != nil {
+		t.Fatalf("decode stored error: %v (raw=%s)", err, got.Error)
+	}
+	if errObj.Code != translate.CodeServerError {
+		t.Fatalf("stored Error.Code = %q, want %q: %q is not a member of Response.error.code's own closed enum",
+			errObj.Code, translate.CodeServerError, translate.CodeNotFound)
+	}
+}
+
 // TestFailCreateNonUpstreamErrorStillAnswers500AndMarksTurnFailed drives
 // failCreate directly against a plain error - never an *upstream.Error - the
 // exact shape TranslateCompletion's own internal failure (an accumulator

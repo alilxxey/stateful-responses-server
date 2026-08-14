@@ -83,10 +83,12 @@ func (s *Server) fallbackStreamPayload(t *turn) translate.ResponseSnapshotPayloa
 // this too, and fall back to the same opaque server_error the non-streaming
 // path already gives that class of failure (see errorFromUpstream's own
 // doc comment on why that fallback is relied on, not merely guarded
-// against).
+// against). translate.NewResponseError narrows apiErr's own HTTP-envelope
+// code down to ResponseError's own closed set - see that function's own doc
+// comment for why the two vocabularies must never be conflated.
 func responseErrorFrom(err error) *translate.ResponseError {
 	apiErr := errorFromUpstream(err)
-	return &translate.ResponseError{Code: apiErr.code, Message: apiErr.message}
+	return translate.NewResponseError(apiErr.code, apiErr.message)
 }
 
 // createStreaming serves a stream:true POST /v1/responses once decodeCreate,

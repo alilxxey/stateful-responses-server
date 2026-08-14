@@ -329,6 +329,40 @@ func TestResponseErrorCodePassesThroughVerbatim(t *testing.T) {
 	}
 }
 
+// TestNewResponseErrorNarrowsEnvelopeCodeToClosedEnum covers every value the
+// HTTP error envelope's own wider Code* vocabulary can carry: three of its
+// five members (CodeInvalidRequest, CodeInvalidAPIKey, CodeNotFound) are not
+// legal members of Response.error.code at all, and must collapse to
+// CodeServerError rather than being carried through verbatim - the mistake
+// TestResponseErrorCodePassesThroughVerbatim's own doc comment describes as
+// correct for a code that already IS a member, and wrong for one that
+// is not. Only CodeRateLimitExceeded, real in both vocabularies, survives
+// unchanged.
+func TestNewResponseErrorNarrowsEnvelopeCodeToClosedEnum(t *testing.T) {
+	cases := []struct {
+		rawCode  string
+		wantCode string
+	}{
+		{CodeInvalidRequest, CodeServerError},
+		{CodeInvalidAPIKey, CodeServerError},
+		{CodeNotFound, CodeServerError},
+		{CodeRateLimitExceeded, CodeRateLimitExceeded},
+		{CodeServerError, CodeServerError},
+		{"an_off_enum_value_nobody_declared", CodeServerError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.rawCode, func(t *testing.T) {
+			got := NewResponseError(tc.rawCode, "boom")
+			if got.Code != tc.wantCode {
+				t.Fatalf("NewResponseError(%q, ...).Code = %q, want %q", tc.rawCode, got.Code, tc.wantCode)
+			}
+			if got.Message != "boom" {
+				t.Fatalf("NewResponseError(...).Message = %q, want %q", got.Message, "boom")
+			}
+		})
+	}
+}
+
 // store defaults to true in the wire API; only an explicit false opts a
 // turn out of persistence. Getting this backwards would silently persist
 // every turn a client asked NOT to store, or the reverse.
