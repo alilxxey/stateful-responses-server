@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net/http"
 	"time"
 )
@@ -49,12 +50,28 @@ func backoffDuration(attempt int) time.Duration {
 	return d
 }
 
-// sleepBackoff waits out backoffDuration(attempt) or returns ctx's error
-// early if ctx ends first, so a caller shutting down or hitting its own
-// deadline mid-backoff is not held past either.
+// jitter widens d into a random value in [d/2, d]: never the exact d two
+// callers retrying against the same upstream on the same nominal schedule
+// would otherwise both land on at the same instant, and never less than
+// half of it either, so the schedule backoffDuration documents still bounds
+// what a caller actually waits. This is the fleet-lockstep condition a
+// retrying-in-unison client population turns into a thundering herd against
+// whatever it is all still failing to reach.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	half := d / 2
+	spread := d - half
+	return half + time.Duration(mathrand.Int64N(int64(spread)+1))
+}
+
+// sleepBackoff waits out a jittered backoffDuration(attempt) or returns
+// ctx's error early if ctx ends first, so a caller shutting down or hitting
+// its own deadline mid-backoff is not held past either.
 func sleepBackoff(ctx context.Context, attempt int) error {
 	select {
-	case <-timeAfter(backoffDuration(attempt)):
+	case <-timeAfter(jitter(backoffDuration(attempt))):
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

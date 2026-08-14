@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"sync"
 	"time"
 
@@ -13,10 +14,65 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/store"
 )
 
-// postgresRetryInterval paces the background reconnect loop. It is a var
-// rather than a const so a test can shorten it and observe a real recovery
-// without waiting out a production-sized interval.
+// postgresRetryInterval is the base wait before retryStoreConnection's
+// first reconnect attempt, and the unit each further failed attempt
+// doubles from, up to postgresRetryCeiling. It is a var rather than a const
+// so a test can shrink it and observe a real recovery without waiting out a
+// production-sized interval.
 var postgresRetryInterval = 5 * time.Second
+
+// postgresRetryCeilingFactor bounds how far retryStoreConnection's own
+// doubling grows, expressed as a multiple of postgresRetryInterval rather
+// than a fixed duration: an outage lasting minutes must not widen the gap
+// between attempts without bound, and keeping the multiple fixed rather
+// than the absolute ceiling means a test that shrinks the interval gets a
+// correspondingly shorter ceiling, instead of one it can never reach within
+// its own deadline.
+const postgresRetryCeilingFactor = 8
+
+// postgresRetrySleep is retryStoreConnection's only source of real time,
+// indirected through a package variable the same way internal/upstream's
+// timeAfter is, so a test can replace it with a stand-in that fires
+// immediately and records the durations it was asked to wait, instead of
+// spending real wall time on a schedule measured in seconds.
+var postgresRetrySleep = time.After
+
+// postgresRetryBackoffBase is the unjittered wait before
+// retryStoreConnection's given zero-based attempt: postgresRetryInterval,
+// doubling on every further attempt, capped at postgresRetryCeilingFactor
+// times it. Kept separate from jitter so a test can pin the exact schedule
+// this produces without the randomised range jitter widens it into.
+func postgresRetryBackoffBase(attempt int) time.Duration {
+	ceiling := postgresRetryInterval * postgresRetryCeilingFactor
+	d := postgresRetryInterval
+	for i := 0; i < attempt; i++ {
+		if d >= ceiling {
+			return ceiling
+		}
+		d *= 2
+	}
+	if d > ceiling {
+		d = ceiling
+	}
+	return d
+}
+
+// jitter widens d into a random value in [d/2, d]: never the exact d two
+// pods retrying the same outage on the same nominal schedule would
+// otherwise both land on at the same instant, and never less than half of
+// it either, so the retry cadence still means something to an operator
+// watching it. This is the fleet-lockstep condition that keeps a database
+// already refusing connections at max_connections pinned there - every pod
+// re-dialling in unison adds load at exactly the moments it can least
+// afford to.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	half := d / 2
+	spread := d - half
+	return half + time.Duration(mathrand.Int64N(int64(spread)+1))
+}
 
 // errPostgresNotConnected is what the readiness check reports while a
 // configured database has not been reached yet, whether that is the first
@@ -123,14 +179,11 @@ func attachStore(ctx context.Context, log *slog.Logger, readiness *obs.Readiness
 // copy, so this Set call and every handler's own Store.Get() agree the
 // instant this line runs.
 func retryStoreConnection(ctx context.Context, log *slog.Logger, cfg config.Postgres, handle *api.StoreHandle) {
-	ticker := time.NewTicker(postgresRetryInterval)
-	defer ticker.Stop()
-
-	for {
+	for attempt := 0; ; attempt++ {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-postgresRetrySleep(jitter(postgresRetryBackoffBase(attempt))):
 		}
 
 		s, err := openStore(ctx, cfg)
