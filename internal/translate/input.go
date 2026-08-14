@@ -3,6 +3,7 @@ package translate
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -22,11 +23,14 @@ type ParseOptions struct {
 // not an error.
 //
 // Nothing here ever fails a request over an item shape it merely does not
-// recognise: only JSON that does not parse, or a bare top-level object with
-// no evidence at all of being an item, is rejected as a client error. An
-// array entry gets the lenient treatment even when it individually would
-// have failed to parse, because it is one piece of replayed history rather
-// than the whole of the client's turn; see parseInputItem.
+// recognise: only JSON that does not parse, an array entry that is not even
+// a JSON object (see parseInputItem), a non-text content part
+// (ErrUnsupportedContentPart, a deliberate M1 scope decision rather than an
+// unrecognised shape), or a bare top-level object with no evidence at all
+// of being an item, is rejected as a client error. A malformed-but-still-an-
+// object array entry gets the lenient treatment even when it individually
+// would have failed to parse, because it is one piece of replayed history
+// rather than the whole of the client's turn; see parseInputItem.
 func ParseInput(raw json.RawMessage, opts ParseOptions) ([]Item, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -53,8 +57,12 @@ func ParseInput(raw json.RawMessage, opts ParseOptions) ([]Item, error) {
 			return nil, fmt.Errorf("translate: input: %w", err)
 		}
 		items := make([]Item, 0, len(entries))
-		for _, entry := range entries {
-			items = append(items, parseInputItem(entry, opts))
+		for idx, entry := range entries {
+			item, err := parseInputItem(entry, opts)
+			if err != nil {
+				return nil, fmt.Errorf("translate: input[%d]: %w", idx, err)
+			}
+			items = append(items, item)
 		}
 		return items, nil
 
@@ -146,22 +154,34 @@ func UnsealReasoning(items []Item, open func(itemID, token string) ([]byte, erro
 	}
 }
 
-// parseInputItem converts one array entry into an Item, never failing: a
-// client replays its entire history on every turn, so rejecting one item it
-// added since this service's last release would turn a working session into
-// a permanently broken one. Whatever this layer cannot make sense of, be it
-// a wholly unmodelled type or an entry that will not even unmarshal,
-// degrades to Item{Type: unknownTypeLabel, Unknown: raw} instead of failing
-// the request; Item's own UnmarshalJSON already does the same for a type it
-// merely does not model, so only the unmarshal failure path needs handling
-// here.
-func parseInputItem(raw json.RawMessage, opts ParseOptions) Item {
+// parseInputItem converts one array entry into an Item. It fails only for
+// two reasons, both deliberately narrow: the entry is not a JSON object at
+// all (null, a bare string, a number, a bool, a nested array — none of
+// which any future item type could ever be, so there is nothing to degrade
+// into), or it names a content part this build recognises and refuses on
+// purpose (ErrUnsupportedContentPart). Every other failure to make sense of
+// an object entry — a wholly unmodelled type, or a known type whose own
+// field contradicts its shape — degrades to Item{Type: unknownTypeLabel,
+// Unknown: raw} instead of failing the request: a client replays its entire
+// history on every turn, so rejecting one item it added since this
+// service's last release would turn a working session into a permanently
+// broken one. Item's own UnmarshalJSON already does the same for a type it
+// merely does not model.
+func parseInputItem(raw json.RawMessage, opts ParseOptions) (Item, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return Item{}, fmt.Errorf("array entry is not a JSON object")
+	}
+
 	var item Item
 	if err := json.Unmarshal(raw, &item); err != nil {
-		item = Item{Type: unknownTypeLabel, Unknown: append(json.RawMessage(nil), bytes.TrimSpace(raw)...)}
+		if errors.Is(err, ErrUnsupportedContentPart) {
+			return Item{}, err
+		}
+		item = Item{Type: unknownTypeLabel, Unknown: append(json.RawMessage(nil), trimmed...)}
 	}
 	if len(item.Unknown) > 0 && opts.OnUnknownType != nil {
 		opts.OnUnknownType(item.Type)
 	}
-	return item
+	return item, nil
 }

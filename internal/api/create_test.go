@@ -334,6 +334,68 @@ func TestDecodeCreateWiresUnknownItemTypeMetric(t *testing.T) {
 	}
 }
 
+// TestDecodeCreateRejectsNonTextContentPart covers a client sending a
+// non-text content part (an image, here): multimodal input is a deliberate
+// scope decision this build has not implemented, not an oversight, so this
+// must be a loud 400 naming the unsupported type - never a silent 200 that
+// dropped the image and answered anyway, and never a row written to
+// storage.
+func TestDecodeCreateRejectsNonTextContentPart(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	body := `{"model":"m","input":[{"role":"user","content":[` +
+		`{"type":"input_image","image_url":"https://example.com/cat.png","detail":"high"}]}]}`
+	req, _ := decodeCreateRequest(body)
+
+	got, apiErr := s.decodeCreate(req)
+	if apiErr == nil {
+		t.Fatalf("decodeCreate(...) = %+v, apiErr = nil: a non-text content part must be rejected, not silently accepted", got)
+	}
+	if apiErr.status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", apiErr.status, http.StatusBadRequest)
+	}
+	if apiErr.param != "input" {
+		t.Fatalf("param = %q, want %q", apiErr.param, "input")
+	}
+	if !strings.Contains(apiErr.message, "input_image") {
+		t.Fatalf("message = %q, want it to name the unsupported type %q", apiErr.message, "input_image")
+	}
+}
+
+// TestDecodeCreateRejectsMalformedInputArrayEntry covers an input array
+// entry that is not a JSON object at all: null, a bare string and a bare
+// number can never be a future item type this build will one day model, so
+// all three are a 400 the client can act on, before anything is written to
+// storage - never a 500 both official SDKs would retry to exhaustion
+// against a permanently malformed request.
+func TestDecodeCreateRejectsMalformedInputArrayEntry(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry string
+	}{
+		{"null", `null`},
+		{"bare string", `"oops"`},
+		{"bare number", `7`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(Deps{MaxRequestBytes: 1 << 20})
+			body := fmt.Sprintf(`{"model":"m","input":[{"role":"user","content":"hello"}, %s]}`, tc.entry)
+			req, _ := decodeCreateRequest(body)
+
+			got, apiErr := s.decodeCreate(req)
+			if apiErr == nil {
+				t.Fatalf("decodeCreate(...) = %+v, apiErr = nil: a malformed array entry must be rejected", got)
+			}
+			if apiErr.status != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d: a client's own malformed request must never be a 500", apiErr.status, http.StatusBadRequest)
+			}
+			if apiErr.param != "input" {
+				t.Fatalf("param = %q, want %q", apiErr.param, "input")
+			}
+		})
+	}
+}
+
 // TestDecodeCreateDuplicateKeysRawPreservesBothDecodeResolvesLast pins two
 // facts about a body that repeats one top-level key, and they disagree on
 // purpose: StripInput's token walk has no dedup logic at all, so Raw carries

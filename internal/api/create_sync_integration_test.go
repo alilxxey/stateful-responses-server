@@ -338,3 +338,39 @@ func TestCreateSyncUpstreamFailureLeavesRealPostgresRowFailedNotCompleted(t *tes
 		t.Fatalf("found %d rows for owner-1, want exactly 1", found)
 	}
 }
+
+// TestCreateSyncMalformedInputArrayEntryLeavesNoOrphanedRow proves the worst
+// consequence of a malformed input array entry is actually closed against a
+// real Postgres, not merely that decodeCreate returns an error in
+// isolation: a null entry in the input array is now rejected before
+// openTurn ever runs, so - unlike the upstream-failure case above, which
+// still leaves a real (correctly failed) row - this owner's responses table
+// stays completely empty. The upstream base URL deliberately points nowhere
+// reachable, so a regression that let this request reach the upstream call
+// would fail loudly with a connection error rather than silently
+// succeeding.
+func TestCreateSyncMalformedInputArrayEntryLeavesNoOrphanedRow(t *testing.T) {
+	db := testpg.Open(t)
+	s := newCreateSyncTestServer(t, "http://127.0.0.1:1/unreachable", 0, db.Store)
+
+	body := `{"model":"m","store":true,"input":[{"role":"user","content":"hello"}, null]}`
+	rec := serveCreateResponse(s, body)
+	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
+		"Invalid parameter: 'input'.", "input")
+
+	rows, err := db.Pool.Query(context.Background(), "select id from responses where owner_id = $1", "owner-1")
+	if err != nil {
+		t.Fatalf("query responses: %v", err)
+	}
+	defer rows.Close()
+	var found int
+	for rows.Next() {
+		found++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate rows: %v", err)
+	}
+	if found != 0 {
+		t.Fatalf("found %d rows for owner-1, want 0: a malformed array entry must be rejected before any row is written", found)
+	}
+}

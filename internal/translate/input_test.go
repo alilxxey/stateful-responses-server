@@ -296,13 +296,16 @@ func TestParseInputPreservesEveryAcceptedButUnemittedType(t *testing.T) {
 	}
 }
 
-func TestParseInputDegradesMalformedArrayEntryInsteadOfFailingWholeRequest(t *testing.T) {
-	// One garbage entry (a bare number) and one entry whose declared type is
-	// known but whose own field contradicts its shape (call_id must be a
-	// string) sit alongside a perfectly good message. Neither may cost the
-	// two good entries: a client replaying history can't have one bad item
-	// break every turn since.
-	raw := `[{"role":"user","content":"hi"}, 42, {"type":"function_call_output","call_id":123}]`
+func TestParseInputDegradesMalformedObjectEntryInsteadOfFailingWholeRequest(t *testing.T) {
+	// A malformed-but-still-an-OBJECT entry (its declared type is known but
+	// its own field contradicts its shape - call_id must be a string) sits
+	// alongside a perfectly good message. It may not cost the good entry: a
+	// client replaying history can't have one bad item break every turn
+	// since. This is deliberately narrower than the array used to test here
+	// once did: a non-object entry is a client error now, see
+	// TestParseInputRejectsNonObjectArrayEntries below - only a malformed
+	// OBJECT still degrades.
+	raw := `[{"role":"user","content":"hi"}, {"type":"function_call_output","call_id":123}]`
 	var fired []string
 	opts := ParseOptions{OnUnknownType: func(itemType string) { fired = append(fired, itemType) }}
 
@@ -310,8 +313,8 @@ func TestParseInputDegradesMalformedArrayEntryInsteadOfFailingWholeRequest(t *te
 	if err != nil {
 		t.Fatalf("ParseInput: unexpected error: %v", err)
 	}
-	if len(items) != 3 {
-		t.Fatalf("len(items) = %d, want 3", len(items))
+	if len(items) != 2 {
+		t.Fatalf("len(items) = %d, want 2", len(items))
 	}
 	if items[0].Message == nil || items[0].Message.Role != ChatRoleUser {
 		t.Fatalf("items[0] did not route to a user message: %+v", items[0])
@@ -319,14 +322,37 @@ func TestParseInputDegradesMalformedArrayEntryInsteadOfFailingWholeRequest(t *te
 	if items[1].Type != unknownTypeLabel {
 		t.Errorf("items[1].Type = %q, want %q", items[1].Type, unknownTypeLabel)
 	}
-	if string(items[1].Unknown) != "42" {
-		t.Errorf("items[1].Unknown = %q, want %q", items[1].Unknown, "42")
+	if len(fired) != 1 || fired[0] != unknownTypeLabel {
+		t.Fatalf("OnUnknownType fired = %v, want [%s]", fired, unknownTypeLabel)
 	}
-	if items[2].Type != unknownTypeLabel {
-		t.Errorf("items[2].Type = %q, want %q", items[2].Type, unknownTypeLabel)
+}
+
+// TestParseInputRejectsNonObjectArrayEntries covers a JSON null, a bare
+// string or a bare number inside the input array: none of these can ever be
+// a future item type (every item type this API defines is a JSON object),
+// so unlike a malformed OBJECT entry (see the test above), each is a client
+// error ParseInput must surface rather than silently coerce into a stored
+// row - coercing "null" specifically produces SQL NULL against a payload
+// column declared NOT NULL several layers downstream.
+func TestParseInputRejectsNonObjectArrayEntries(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry string
+	}{
+		{"null", `null`},
+		{"bare string", `"plain string entry"`},
+		{"bare number", `42`},
+		{"bare bool", `true`},
+		{"nested array", `[1,2]`},
 	}
-	if len(fired) != 2 {
-		t.Fatalf("OnUnknownType fired %d times, want 2: %v", len(fired), fired)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `[{"role":"user","content":"hi"}, ` + tc.entry + `]`
+			items, err := ParseInput(json.RawMessage(raw), ParseOptions{})
+			if err == nil {
+				t.Fatalf("ParseInput(%s): expected an error, got items=%+v", tc.entry, items)
+			}
+		})
 	}
 }
 

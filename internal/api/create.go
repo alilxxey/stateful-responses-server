@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -152,6 +153,20 @@ func (s *Server) decodeCreate(r *http.Request) (*createRequest, *apiError) {
 
 	items, err := translate.ParseInput(req.Input, translate.ParseOptions{OnUnknownType: obs.CountUnknownItemType})
 	if err != nil {
+		// A non-text content part (an image, a file, ...) is a real,
+		// well-formed shape this milestone has chosen not to support, not a
+		// shape ParseInput merely failed to make sense of - see
+		// translate.ErrUnsupportedContentPart's own doc comment. It gets its
+		// own message naming the offending type, rather than the generic
+		// "Invalid parameter: 'input'." every other rejection here shares,
+		// so a client sending an image learns what is unsupported instead
+		// of guessing.
+		var unsupported *translate.UnsupportedContentPartError
+		if errors.As(err, &unsupported) {
+			return nil, errBadRequest(
+				fmt.Sprintf("Content part type %q is not supported by this build. Only text content is accepted.", unsupported.PartType),
+				"input")
+		}
 		return nil, errBadRequest("Invalid parameter: 'input'.", "input")
 	}
 

@@ -3,6 +3,7 @@ package translate
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -51,16 +52,86 @@ const (
 	ChatRoleTool      = "tool"
 )
 
+// ErrUnsupportedContentPart marks a content part whose type names a real,
+// well-formed shape this milestone has deliberately chosen not to support —
+// multimodal input (images, files, audio), never a shape this layer merely
+// fails to parse. That distinction is why this is a sentinel a caller can
+// detect with errors.Is rather than an ordinary decode failure: everywhere
+// else in this package, an item or a part this layer does not recognise
+// degrades silently (see parseInputItem's own doc comment) because a client
+// replaying its history cannot be made to pay for a future item type it had
+// no way to know this build lacks. A non-text content part is different in
+// kind, not merely in degree — accepting it and silently dropping the image
+// itself produces a confident answer that never saw what the client sent,
+// which is worse than any error this layer could return, so this one case
+// must never be swallowed by that same leniency and must reach the client
+// as a loud, named rejection instead.
+var ErrUnsupportedContentPart = errors.New("translate: unsupported content part type")
+
+// UnsupportedContentPartError names the specific part type
+// ErrUnsupportedContentPart was raised for, so a caller building a
+// client-facing message can name it without re-parsing the request.
+type UnsupportedContentPartError struct {
+	PartType string
+}
+
+func (e *UnsupportedContentPartError) Error() string {
+	return fmt.Sprintf("translate: content part type %q is not supported by this build", e.PartType)
+}
+
+func (e *UnsupportedContentPartError) Unwrap() error { return ErrUnsupportedContentPart }
+
+// supportedContentPartTypes is the CLOSED set of content part types this
+// milestone accepts, on input or output: input_text and output_text for the
+// two directions this service actually renders and reads back, refusal for
+// the one other field a client dereferences unconditionally. Multimodal
+// input (input_image, input_file, input_audio, ...) is a deliberate M1
+// scope decision, not an oversight — see ErrUnsupportedContentPart's own
+// doc comment — so every type outside this set is rejected, never silently
+// stripped down to {type, text}.
+var supportedContentPartTypes = map[string]bool{
+	PartTypeInputText:  true,
+	PartTypeOutputText: true,
+	PartTypeRefusal:    true,
+}
+
 // ContentPart is one piece of a message's content array. Only the shapes
 // this service renders and reads back get typed fields: input_text and
 // output_text for the tiers it both accepts and emits, refusal for the one
-// other field a client dereferences unconditionally. Any other part type
-// (images, files, ...) keeps only its type and text.
+// other field a client dereferences unconditionally. Every other part type
+// is rejected outright by UnmarshalJSON below, never silently reduced to
+// {type, text}.
 type ContentPart struct {
 	Type        string
 	Text        string
 	Annotations []json.RawMessage
 	Refusal     string
+}
+
+// UnmarshalJSON decodes a content part and rejects any type outside
+// supportedContentPartTypes with ErrUnsupportedContentPart, naming the
+// offending type. This is the one place a non-text content part (an image,
+// a file, ...) is recognised for what it is, so it is also the only place
+// that can refuse it loudly instead of letting it silently lose every field
+// this struct has no room for — see ContentPart's own doc comment.
+func (p *ContentPart) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Type        string            `json:"type"`
+		Text        string            `json:"text"`
+		Annotations []json.RawMessage `json:"annotations"`
+		Refusal     string            `json:"refusal"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("translate: content part: %w", err)
+	}
+	if !supportedContentPartTypes[raw.Type] {
+		return &UnsupportedContentPartError{PartType: raw.Type}
+	}
+	p.Type = raw.Type
+	p.Text = raw.Text
+	p.Annotations = raw.Annotations
+	p.Refusal = raw.Refusal
+	return nil
 }
 
 // MarshalJSON emits exactly the keys each part type's consumers dereference

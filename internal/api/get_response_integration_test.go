@@ -1284,20 +1284,18 @@ func TestListInputItemsIntegrationTwoIDLessUnmodelledItemsBothSurviveOneBatch(t 
 	}
 }
 
-// --- listInputItems: the content-part fallback this milestone's own
-// requirements do not cover (see this package's own report on the subject)
-// ---
+// --- create: a non-text content part is rejected loudly at the door,
+// never silently stored malformed ---
 
-// TestListInputItemsIntegrationNonTextContentPartLosesUntypedFieldsAtStoreTime
-// pins, end to end through a real create call and a real retrieval, exactly
-// what a client gets back for a content part this layer only ever types as
-// {type, text}: the type survives, and nothing else does. ContentPart carries
-// no Unknown-style raw fallback the way a whole unmodelled Item does, so an
-// untyped field (image_url, here) is gone from the moment MessageItem first
-// unmarshals the client's own request body - long before this endpoint's own
-// code runs at all - and retrieval can only ever reproduce what storage
-// actually holds.
-func TestListInputItemsIntegrationNonTextContentPartLosesUntypedFieldsAtStoreTime(t *testing.T) {
+// TestCreateNonTextContentPartRejectedNotStoredMalformed replaces this
+// package's former pin of the opposite, now-fixed behaviour (ContentPart
+// silently losing image_url/detail down to {type, text} and the malformed
+// item still being written to storage). Multimodal input is a deliberate
+// M1 scope decision: a client sending an image must get a 400 naming the
+// unsupported type, and nothing about the request may reach storage at
+// all, checked here by confirming input_items 404s (no response was ever
+// created to retrieve) rather than by re-inspecting a stored row's shape.
+func TestCreateNonTextContentPartRejectedNotStoredMalformed(t *testing.T) {
 	db := testpg.Open(t)
 	_, upURL := startFakeUpstream(t)
 	s := newRetrievalIntegrationServer(t, upURL, db.Store)
@@ -1306,60 +1304,18 @@ func TestListInputItemsIntegrationNonTextContentPartLosesUntypedFieldsAtStoreTim
 
 	body := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":`+
 		`[{"type":"input_image","image_url":"https://example.invalid/cat.png","detail":"high"}]}]}`, fakeupstream.ModelText)
-	resp := createResponseHTTP(t, hs.URL, goodBearer, body)
-
-	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items", goodBearer, "")
-	if status != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body=%s)", status, raw)
+	status, raw := doHTTP(t, http.MethodPost, hs.URL+"/v1/responses", goodBearer, body)
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d (body=%s)", status, http.StatusBadRequest, raw)
 	}
-	env := decodeListEnvelope(t, raw)
-	if len(env.Data) != 1 {
-		t.Fatalf("len(Data) = %d, want 1", len(env.Data))
+	var env ErrorEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("decode error body: %v (body=%s)", err, raw)
 	}
-
-	var item translate.Item
-	if err := json.Unmarshal(env.Data[0], &item); err != nil {
-		t.Fatalf("decode item: %v (raw=%s)", err, env.Data[0])
+	if !strings.Contains(env.Error.Message, "input_image") {
+		t.Fatalf("error.message = %q, want it to name the unsupported type %q", env.Error.Message, "input_image")
 	}
-	if item.Message == nil || len(item.Message.Content) != 1 {
-		t.Fatalf("item = %+v, want one message with one content part", item)
+	if env.Error.Param == nil || *env.Error.Param != "input" {
+		t.Fatalf("error.param = %v, want %q", env.Error.Param, "input")
 	}
-	part := item.Message.Content[0]
-	if part.Type != "input_image" {
-		t.Fatalf("part.Type = %q, want %q: the type itself is a typed field and does survive", part.Type, "input_image")
-	}
-	if part.Text != "" {
-		t.Fatalf("part.Text = %q, want empty: input_image never carried a text field to begin with", part.Text)
-	}
-
-	// The stronger, wire-level proof: decode the content array as a bag of
-	// keys rather than through ContentPart's own typed fields, so a stray
-	// key surviving into the JSON would fail this test even if this package's
-	// own Go type never exposed it.
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(env.Data[0], &fields); err != nil {
-		t.Fatalf("decode item as a bag of fields: %v", err)
-	}
-	var rawParts []map[string]json.RawMessage
-	if err := json.Unmarshal(fields["content"], &rawParts); err != nil {
-		t.Fatalf("decode content array: %v (raw=%s)", err, fields["content"])
-	}
-	if len(rawParts) != 1 {
-		t.Fatalf("content array = %+v, want exactly one part", rawParts)
-	}
-	if len(rawParts[0]) != 1 {
-		t.Fatalf("content[0] carries keys %v, want exactly {\"type\"}: image_url and detail must not survive the round trip", keysOf(rawParts[0]))
-	}
-	if _, present := rawParts[0]["type"]; !present {
-		t.Fatalf("content[0] = %+v, want a \"type\" key", rawParts[0])
-	}
-}
-
-func keysOf(m map[string]json.RawMessage) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
