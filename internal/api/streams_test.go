@@ -48,39 +48,50 @@ func TestStreamGateMiddlewareRecordsRejectedOverLimit(t *testing.T) {
 }
 
 // TestStreamGateActiveStreamsGaugeSettlesAtZeroUnderConcurrentReleases is
-// M13/M21's own reproduction: obs.ActiveStreams is the documented HPA
-// scaling signal, "the same object the HPA scales on" per StreamGate's own
-// doc comment, so a value that settles above the truth once a burst ends
-// blocks a scale-down for as long as nothing else happens to correct it -
-// on a pod that has just gone quiet, potentially forever. Before TryAcquire
-// and Release published via Set(g.active.Add(...)), the Add was atomic but
-// the Set that published it was a separate, unordered step: two concurrent
-// Releases could compute 1 and 0 and then publish them in the wrong order,
-// leaving the gauge stuck at 1 with zero streams actually open. This drives
-// many rounds of unrelated goroutines racing TryAcquire against Release -
-// the same pair createResponse and createStreaming actually call - and
-// requires the gauge to read exactly 0 at the one unambiguous moment every
-// round: once every goroutine has fully returned and the internal counter
-// itself, g.active, already reads 0. -race does not catch this on its own
-// (neither Add nor Set is individually racy; only their composition is
-// wrong), which is why the assertion is a value check, not a race-detector
-// run alone.
+// M13/M21's own reproduction, reproduced the same shape the finding itself
+// measured: workers concurrent acquires, then workers concurrent releases,
+// released together off one barrier rather than each goroutine acquiring
+// and releasing its own slot independently - interleaving unrelated
+// acquire/release pairs rarely lands two Releases on top of each other,
+// while every goroutine hitting Release at once reliably does. obs.
+// ActiveStreams is the documented HPA scaling signal, "the same object the
+// HPA scales on" per StreamGate's own doc comment, so a value that settles
+// above the truth once a burst ends blocks a scale-down for as long as
+// nothing else happens to correct it - on a pod that has just gone quiet,
+// potentially forever. Before TryAcquire and Release published via
+// Set(g.active.Add(...)), the Add was atomic but the Set that published it
+// was a separate, unordered step: two concurrent Releases could compute 1
+// and 0 and then publish them in the wrong order, leaving the gauge stuck
+// at 1 with zero streams actually open. This requires the gauge to read
+// exactly 0 at the one unambiguous moment every round: once every release
+// goroutine has fully returned and the internal counter itself, g.active,
+// already reads 0. -race does not catch this on its own (neither Add nor
+// Set is individually racy; only their composition is wrong), which is why
+// the assertion is a value check, not a race-detector run alone.
 func TestStreamGateActiveStreamsGaugeSettlesAtZeroUnderConcurrentReleases(t *testing.T) {
-	const rounds = 500
-	const workers = 8
+	const rounds = 3000
+	const workers = 64
 
 	gate := NewStreamGate(0) // unbounded: this is about the gauge publish race, not the semaphore
 
 	for round := 0; round < rounds; round++ {
+		for i := 0; i < workers; i++ {
+			if !gate.TryAcquire() {
+				t.Fatalf("round %d: TryAcquire refused on an unbounded gate", round)
+			}
+		}
+
+		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for i := 0; i < workers; i++ {
 			go func() {
 				defer wg.Done()
-				gate.TryAcquire()
+				<-start
 				gate.Release()
 			}()
 		}
+		close(start)
 		wg.Wait()
 
 		if active := gate.Active(); active != 0 {
