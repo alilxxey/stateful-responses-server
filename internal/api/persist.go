@@ -546,6 +546,24 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 // write lands, so it belongs on the detached, tracked, drained path
 // instead - the caller schedules it separately, after this function has
 // already succeeded.
+//
+// ctx is detached from the caller's own cancellation before any store call
+// runs, the same way schedulePersist detaches finishTurn's own writes, and
+// for the identical reason: by the time this function is called, the
+// upstream has already produced everything it is going to produce. A
+// client that hangs up in exactly this window has not un-happened the
+// generation it was billed for; it has only made itself unable to read the
+// terminal event this function's own caller is about to try to send. Were
+// ctx left as the caller's own r.Context(), that ordinary disconnect would
+// cancel the one write that makes the turn durable, this function would
+// return an error, and its own caller would downgrade a genuinely complete
+// generation to a stored "failed" outcome that is never eligible as a
+// later turn's own parent - silently discarding real, already-billed work
+// for no better reason than the client not sticking around to be told it
+// succeeded. Detaching trades that loss for a bounded wait instead:
+// detachedPersistTimeout, the same ceiling schedulePersist's own detached
+// writes already accept, still bounds how long a genuinely wedged
+// connection can hold this goroutine open.
 func (s *Server) persistTurnOutcomeSync(ctx context.Context, t *turn, resp *translate.Response, outputItems []translate.Item) error {
 	if !t.Req.Store {
 		return nil
@@ -555,6 +573,9 @@ func (s *Server) persistTurnOutcomeSync(ctx context.Context, t *turn, resp *tran
 	if err != nil {
 		return err
 	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedPersistTimeout)
+	defer cancel()
 
 	timer := obs.StartPhase(obs.PhasePersist, t.Req.Stream)
 	defer timer.Stop()

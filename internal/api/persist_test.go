@@ -922,6 +922,122 @@ func TestFinishTurnDetachedSealedContextMirrorImage(t *testing.T) {
 	}
 }
 
+// --- persistTurnOutcomeSync ---
+
+// ctxCapturingStore records whether each call happened and what ctx.Err()
+// read AT THE MOMENT it was called, rather than the context value itself:
+// persistTurnOutcomeSync's own detached context is deliberately cancelled
+// by its own deferred cancel() once the function returns (the correct,
+// required way to release a context.WithTimeout), so a context captured by
+// reference and inspected only after the call returns would read as
+// cancelled regardless of whether the call itself ever observed that - not
+// a defect this store double exists to catch, just Go's own context
+// contract. Capturing ctx.Err() synchronously, inside the call, is what
+// actually answers "did the write see this context as already gone".
+type ctxCapturingStore struct {
+	testpg.PanicStore
+	appendItemsCalled, setUsageCalled, setStatusCalled bool
+	appendItemsErr, setUsageErr, setStatusErr          error
+}
+
+func (c *ctxCapturingStore) AppendItems(ctx context.Context, _ []store.Item) error {
+	c.appendItemsCalled = true
+	c.appendItemsErr = ctx.Err()
+	return nil
+}
+
+func (c *ctxCapturingStore) SetResponseUsage(ctx context.Context, _, _ string, _ json.RawMessage) error {
+	c.setUsageCalled = true
+	c.setUsageErr = ctx.Err()
+	return nil
+}
+
+func (c *ctxCapturingStore) SetResponseStatus(ctx context.Context, _, _ string, _ store.StatusUpdate) error {
+	c.setStatusCalled = true
+	c.setStatusErr = ctx.Err()
+	return nil
+}
+
+// TestPersistTurnOutcomeSyncDetachesFromCallerCancellation proves the
+// durable write persistTurnOutcomeSync makes does not depend on its own
+// caller's context staying alive. Passed an already-cancelled context - the
+// state a request's own r.Context() is in the instant a client disconnects,
+// the worst case rather than a mid-flight race - AppendItems,
+// SetResponseUsage and SetResponseStatus must all still run, and none of
+// them may observe that cancellation on the context they are actually
+// called with. Without this, a client that goes away in the narrow window
+// between a genuinely complete generation and this write landing turns a
+// completed, already-billed turn into one recorded failed and never
+// eligible as a later turn's own parent - the caller's own disconnect
+// erasing work the caller had nothing left to do with anyway.
+func TestPersistTurnOutcomeSyncDetachesFromCallerCancellation(t *testing.T) {
+	cs := &ctxCapturingStore{}
+	s := New(Deps{Store: storeHandleFor(cs)})
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tr := &turn{
+		ID: "resp_disconnect_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req: &createRequest{Store: true},
+	}
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+	output := []translate.Item{pxMsg(translate.ChatRoleAssistant, "the whole reply")}
+
+	if err := s.persistTurnOutcomeSync(callerCtx, tr, resp, output); err != nil {
+		t.Fatalf("persistTurnOutcomeSync err = %v, want nil: an already-cancelled caller context must not fail the one write that makes a completed turn durable", err)
+	}
+
+	for name, call := range map[string]struct {
+		called bool
+		err    error
+	}{
+		"AppendItems":       {cs.appendItemsCalled, cs.appendItemsErr},
+		"SetResponseUsage":  {cs.setUsageCalled, cs.setUsageErr},
+		"SetResponseStatus": {cs.setStatusCalled, cs.setStatusErr},
+	} {
+		if !call.called {
+			t.Fatalf("%s was never called", name)
+		}
+		if call.err != nil {
+			t.Fatalf("%s observed ctx.Err() = %v at call time, want nil: the write must run detached from the caller's own cancellation", name, call.err)
+		}
+	}
+}
+
+// TestPersistTurnOutcomeSyncStillDetachesWhenThereAreNoOutputItems mirrors
+// the test above for a turn whose output is empty (len(outputItems) == 0
+// skips the AppendItems call entirely - see persistTurnOutcomeSync's own
+// branch): SetResponseUsage and SetResponseStatus must still run detached,
+// so an empty-output outcome (an upstream reply the model answered with no
+// content at all) gets the identical guarantee.
+func TestPersistTurnOutcomeSyncStillDetachesWhenThereAreNoOutputItems(t *testing.T) {
+	cs := &ctxCapturingStore{}
+	s := New(Deps{Store: storeHandleFor(cs)})
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tr := &turn{
+		ID: "resp_disconnect_2", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req: &createRequest{Store: true},
+	}
+	resp := &translate.Response{Status: translate.StatusCompleted, Usage: translate.UsageFromChat(nil)}
+
+	if err := s.persistTurnOutcomeSync(callerCtx, tr, resp, nil); err != nil {
+		t.Fatalf("persistTurnOutcomeSync err = %v, want nil", err)
+	}
+	if cs.appendItemsCalled {
+		t.Fatal("AppendItems was called for a turn with no output items")
+	}
+	if !cs.setUsageCalled || cs.setUsageErr != nil {
+		t.Fatalf("SetResponseUsage called=%v err=%v, want called with a non-cancelled context", cs.setUsageCalled, cs.setUsageErr)
+	}
+	if !cs.setStatusCalled || cs.setStatusErr != nil {
+		t.Fatalf("SetResponseStatus called=%v err=%v, want called with a non-cancelled context", cs.setStatusCalled, cs.setStatusErr)
+	}
+}
+
 // --- savePrefix ---
 
 // recordingPrefixStore captures the single PutPrefixBlob call savePrefix
