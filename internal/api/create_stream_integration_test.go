@@ -418,30 +418,24 @@ func TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnTruncatedUpstream(t
 // and never opens a stream at all: internal/upstream.Client.Stream's own
 // retry loop is configured at MaxRetries:0 (newFakeUpstream's own
 // construction), so the classified failure returns before createStreaming
-// ever calls stream.Next a single time. This is the one streaming failure
-// shape distinct from both other streaming tests above: no client
-// disconnect, no upstream connection that opened and then broke - the
-// upstream connection never opens at all, so the exact event sequence,
-// checked below, must carry no real content frame whatsoever, only the two
-// skeleton events every stream opens with, the terminator and the sentinel.
+// ever attempts to open the SSE response at all. M26's own fix moved the
+// upstream call ahead of every write to the client: a fault discovered here
+// now answers with a real HTTP status matching the identical fault on the
+// non-streaming path, never an in-band response.failed inside a stream this
+// handler already committed to - so, unlike a truncated or disconnected
+// stream (both already open by the time they fail), this case must carry NO
+// SSE frames at all.
 func TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnUpstreamFailureBeforeFirstFrame(t *testing.T) {
 	s := newStoreFalsePanicServer(t)
 	h := s.Handler()
 
 	body := fmt.Sprintf(`{"model":%q,"store":false,"stream":true,"input":[{"role":"user","content":"go on"}]}`, fakeupstream.ModelUnavailable)
 	rec := doJSON(t, h, http.MethodPost, "/v1/responses", body, testBearer)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
-	}
-	frames := parseSSE(t, rec.Body.String())
-	wantTypes := []string{translate.EventResponseCreated, translate.EventResponseInProgress, translate.EventResponseFailed, "[DONE]"}
-	if got := eventTypes(frames); !stringSlicesEqual(got, wantTypes) {
-		t.Fatalf("event type sequence = %v, want %v: the upstream failure must land before any real content frame, not merely end the stream in failure somehow", got, wantTypes)
-	}
-	terminator := frames[len(frames)-2]
-	resp := decodeResponse(t, terminator)
-	if resp.Error == nil || resp.Error.Code != translate.CodeServerError {
-		t.Fatalf("terminal response.error = %+v, want a server_error object", resp.Error)
+
+	assertErrorEnvelope(t, rec, http.StatusServiceUnavailable, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+	if ct := rec.Header().Get("Content-Type"); ct == "text/event-stream; charset=utf-8" {
+		t.Fatalf("Content-Type = %q: the stream must never have been opened at all for a fault discovered before the first write", ct)
 	}
 
 	if got := s.ScheduledPersistence(); got != 0 {

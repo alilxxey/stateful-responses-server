@@ -132,6 +132,47 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 		return
 	}
 
+	// The upstream call is attempted BEFORE this handler writes a single
+	// byte of the SSE response: nothing below this point has committed to
+	// HTTP 200 yet, so a request-build failure or an upstream fault
+	// discovered here answers with a real HTTP status, exactly like the
+	// identical fault on the non-streaming path does - never an in-band
+	// response.failed inside a stream this handler already promised was
+	// starting. openai-python's own stream reader requires response.created
+	// to be the first EVENT it ever sees, not the first thing this handler
+	// does; attempting the call first satisfies that without ever emitting
+	// anything at all for a request this server already knows cannot
+	// proceed.
+	chatReq, err := translate.BuildChatRequest(translate.BuildOptions{
+		Request: req.Req, Messages: t.Messages, ToolsRaw: req.Req.ToolsRaw, Model: req.Req.Model, Stream: true,
+	})
+	if err != nil {
+		s.log.Error("create streaming: build chat request", slog.String("response_id", t.ID), slog.Any("error", err))
+		errInternal().write(w)
+		return
+	}
+	body, err := translate.MarshalChatRequest(chatReq)
+	if err != nil {
+		s.log.Error("create streaming: marshal chat request", slog.String("response_id", t.ID), slog.Any("error", err))
+		errInternal().write(w)
+		return
+	}
+
+	stream, upErr := s.deps.Upstream.Stream(ctx, upstream.ChatOptions{Bearer: t.Bearer, Body: body})
+	if upErr != nil {
+		// The stream was never opened, so this is failCreate's job, shared
+		// verbatim with createSync's own identical upstream-failure branch:
+		// classify, schedule the failed outcome for a stored turn, and
+		// answer with a real HTTP status - never a 200 this handler has not
+		// actually earned yet.
+		s.failCreate(ctx, w, t, upErr)
+		return
+	}
+	// Mandatory even once Next has already returned false on its own - see
+	// Stream's own doc comment for the goroutine and the connection this
+	// releases.
+	defer stream.Close()
+
 	// 0, not a configured value: NewEmitterFor leaves WriteTimeout at the
 	// emitter's own 30s default whenever writeTimeout is not positive, and
 	// nothing in Deps names a per-stream write timeout of its own yet for
@@ -293,46 +334,16 @@ func (s *Server) createStreaming(w http.ResponseWriter, r *http.Request, ownerID
 
 	// A Python SDK's own stream reader raises RuntimeError the instant its
 	// first event is anything but response.created, so this is always the
-	// very first frame written, before this function has even tried to
-	// build the upstream request.
+	// very first frame written - now genuinely true of this handler's own
+	// first WRITE, not merely the first event among ones it happens to
+	// emit: the upstream call above already succeeded before either of
+	// these two goes out.
 	if !emit(translate.EventResponseCreated, skeletonPayload) {
 		return
 	}
 	if !emit(translate.EventResponseInProgress, skeletonPayload) {
 		return
 	}
-
-	chatReq, err := translate.BuildChatRequest(translate.BuildOptions{
-		Request: req.Req, Messages: t.Messages, ToolsRaw: req.Req.ToolsRaw, Model: req.Req.Model, Stream: true,
-	})
-	if err != nil {
-		s.log.Error("create streaming: build chat request", slog.String("response_id", t.ID), slog.Any("error", err))
-		terminateFailed(err, nil, nil)
-		return
-	}
-	body, err := translate.MarshalChatRequest(chatReq)
-	if err != nil {
-		s.log.Error("create streaming: marshal chat request", slog.String("response_id", t.ID), slog.Any("error", err))
-		terminateFailed(err, nil, nil)
-		return
-	}
-
-	stream, upErr := s.deps.Upstream.Stream(ctx, upstream.ChatOptions{Bearer: t.Bearer, Body: body})
-	if upErr != nil {
-		// A failure before the first frame still owes the client its one
-		// terminator: nothing has been produced, so output and usage are
-		// both nil, the same shape failResponse's non-streaming sibling
-		// uses for the identical case.
-		terminateFailed(upErr, nil, nil)
-		return
-	}
-	// Mandatory even once Next has already returned false on its own -
-	// see Stream's own doc comment for the goroutine and the connection
-	// this releases. Deferred here rather than only reached at the bottom
-	// of the read loop below, so a disconnect that cuts the loop short
-	// still abandons the upstream call instead of leaving it running for a
-	// reply nothing downstream will ever forward.
-	defer stream.Close()
 
 	acc := translate.NewAccumulator(translate.AccumulatorOptions{
 		MintID:        ids.Mint,
