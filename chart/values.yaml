@@ -1,0 +1,423 @@
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/alilxxey/stateful-responses-server
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+commonLabels: {}
+commonAnnotations: {}
+# Annotations on the Secret this chart creates for the credentials below.
+# A secrets manager that resolves references at admission reads its
+# configuration from annotations on the Secret itself, not from
+# podAnnotations, and the resolution runs before any pod exists.
+secretAnnotations: {}
+
+ports:
+  api: 8080
+  admin: 9090
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+  labels: {}
+  # Admin carries /metrics, /healthz and /readyz. It stays a separate ClusterIP
+  # service so an ingress or gateway pointed at the api service cannot reach it.
+  admin:
+    enabled: true
+    type: ClusterIP
+    port: 9090
+    annotations: {}
+    labels: {}
+
+server:
+  logLevel: info
+  logFormat: json
+  # Per-pod ceiling on concurrent SSE streams; over it the api answers 429.
+  maxConcurrentStreams: 256
+  maxRequestBytes: 8388608
+  requestTimeoutSeconds: 600
+  extraArgs: []
+
+# drain.timeoutSeconds is how long live streams may run to their terminating
+# event after readiness is withdrawn; terminationGracePeriodSeconds is derived
+# from it so the kubelet never kills a stream the server is still finishing.
+drain:
+  timeoutSeconds: 120
+  gracePeriodBufferSeconds: 30
+  preStopSleepSeconds: 5
+
+upstream:
+  baseUrl: http://openai-compatible-upstream:8000/v1
+  # passthrough | static | none. passthrough keeps the caller bearer token;
+  # static presents apiKey on every call and requires it to be set.
+  apiKeyMode: passthrough
+  apiKey: ""
+  existingSecret: ""
+  existingSecretKey: upstream-api-key
+  timeoutSeconds: 600
+  connectTimeoutSeconds: 5
+  maxRetries: 2
+  maxIdleConnsPerHost: 128
+  # auto | reasoning_content | inline_think | inline_think_preseeded
+  # inline_think_preseeded is only correct for a backend whose chat template
+  # pre-seeds the opening think marker on EVERY response; pick it explicitly,
+  # never as a substitute for auto, and never for a backend where thinking is
+  # toggled per request (that shape has no marker at all on a plain answer,
+  # so this mode would read the whole answer as thinking).
+  reasoningMode: auto
+  # Certificate authorities to trust for baseUrl, on top of the image's own
+  # bundle, for an upstream behind a private or corporate CA. Give the PEM
+  # inline as caBundle, or name a ConfigMap that already holds one. Both
+  # extend the system pool rather than replacing it, so a bundle carrying
+  # only the private CA still leaves public certificates verifiable.
+  tls:
+    caBundle: ""
+    existingConfigMap: ""
+    existingConfigMapKey: ca.crt
+
+auth:
+  # passthrough | static | none (upstream-introspect and oidc are recognised
+  # but rejected at startup: no working plugin backs either one yet)
+  mode: passthrough
+  ownerClaim: sub
+  introspectUrl: ""
+  oidc:
+    issuer: ""
+    audience: ""
+    jwksUrl: ""
+  staticToken: ""
+  existingSecret: ""
+  existingSecretKey: auth-static-token
+
+# Sealed reasoning: the only cryptographic key material this chart handles,
+# wired exactly like postgres.external.dsn / redis.external.url / upstream.
+# apiKey / auth.staticToken above - an inline value for evaluation, or
+# existingSecret for everywhere else - never a bare value in extraEnv, which
+# would put a 32-byte AES-256 key in plaintext in the Deployment manifest,
+# Helm release history and any GitOps repo. Leaving sealKeys empty leaves the
+# feature off end to end; nothing else in this chart depends on it.
+reasoning:
+  # id:base64key[,id2:base64key2,...], one 32-byte AES-256-GCM key per id.
+  sealKeys: ""
+  # Which id in sealKeys new tokens are sealed under; every other id stays
+  # valid for opening a token minted before a rotation.
+  activeSealKey: ""
+  existingSecret: ""
+  existingSecretKeySealKeys: reasoning-seal-keys
+  existingSecretKeyActiveSealKey: reasoning-seal-active-key
+
+# In-cluster Postgres via the bundled "postgres" dependency (aliased
+# postgresql below), the official postgres image under Apache-2.0 from
+# CloudPirates - not bitnami/postgresql, which moved behind a paid
+# subscription in September 2025 and is no longer freely usable.
+# Mutually exclusive with postgres.external: exactly one supplies the DSN
+# the server and the migrate Job use, chosen by postgresql.enabled alone,
+# so a value under the wrong one of the two is silently never read rather
+# than silently overriding the other.
+postgresql:
+  enabled: false
+  auth:
+    username: stateful_responses
+    database: stateful_responses
+    # Left blank, the subchart then generates a random password and keeps it
+    # across helm upgrades by looking up its own prior Secret.
+    # That lookup returns nothing wherever manifests are rendered without a
+    # cluster to read - `helm template`, and every GitOps controller that
+    # renders that way, ArgoCD included. Each render then produces a fresh
+    # random password, the controller writes it over the live Secret, and the
+    # database keeps the one it was initialised with, so the server starts
+    # authenticating with a password nothing accepts. Under any such
+    # controller, set this (or auth.existingSecret) explicitly, and keep the
+    # Secret's data out of what the controller overwrites.
+    password: ""
+  persistence:
+    size: 20Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+postgres:
+  # Used only when postgresql.enabled is false: any managed or self-hosted
+  # Postgres this chart does not deploy itself.
+  external:
+    dsn: ""
+    existingSecret: ""
+    existingSecretKey: postgres-dsn
+  maxConns: 20
+  minConns: 2
+  statementTimeoutSeconds: 30
+
+# In-cluster Redis-protocol cache via the bundled "valkey" dependency, the
+# official valkey image under Apache-2.0 from CloudPirates. Valkey, not
+# Redis: Redis itself moved off a permissive license in 2024 and, even
+# back under an OSI-approved license since Redis 8 (AGPLv3), carries
+# copyleft terms most consumers of an OSS chart would rather not take on
+# for a dependency; Valkey is the BSD-3-Clause fork maintained under the
+# Linux Foundation, wire-compatible with the Redis protocol this server
+# speaks. Mutually exclusive with redis.external.
+valkey:
+  enabled: false
+  auth:
+    enabled: true
+    # Same reasoning as postgresql.auth.password above, including the caveat
+    # for controllers that render without a cluster.
+    password: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+redis:
+  # Optional at runtime regardless of source: without it resumable streams
+  # and the key-validation cache degrade, nothing else does. SRS_REDIS_
+  # ENABLED and SRS_REDIS_URL are both derived from whichever of valkey.
+  # enabled or redis.external is active - there is no separate on/off
+  # switch to keep in sync with either.
+  external:
+    url: ""
+    existingSecret: ""
+    existingSecretKey: redis-url
+
+store:
+  retentionDays: 30
+  prefixSnapshotInterval: 8
+  compression: zstd
+  # How far previous_response_id is followed rebuilding one conversation's
+  # history, so a branch or a cycle costs a bounded number of queries rather
+  # than an unbounded walk.
+  maxChainDepth: 256
+  # How many items a from-items history rebuild is allowed to collect, so a
+  # very long conversation costs a bounded number of rows rather than
+  # however many the whole chain actually has.
+  maxHistoryItems: 4096
+  # How many hops the prefix-chain walk follows looking for the nearest
+  # snapshot before giving up on the fast path and falling back to a
+  # from-items rebuild. 0 derives this from prefixSnapshotInterval above
+  # (interval + 2, one hop past the worst case) every time the server
+  # starts, so raising prefixSnapshotInterval alone keeps this in step with
+  # it; set a positive number here only to pin the walk depth independently
+  # of that interval.
+  prefixWalkDepth: 0
+
+jobs:
+  enabled: true
+  pollIntervalSeconds: 2
+  reaperTimeoutSeconds: 900
+
+tracing:
+  enabled: false
+  endpoint: ""
+  sampleRatio: 0.01
+
+# Extra environment variables, merged last so they can override anything above.
+extraEnv: []
+extraEnvFrom: []
+
+# Non-sensitive extra configuration, rendered as a ConfigMap and loaded with
+# envFrom. Credentials belong in the secret wiring above, not here.
+configMap:
+  enabled: false
+  data: {}
+
+# Schema migrations run as a helm hook Job, never from the pod start path.
+migration:
+  enabled: true
+  args:
+    - migrate
+    - up
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 600
+  annotations: {}
+  labels: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  # Streams are long lived and cheap on CPU, so CPU is a poor scaling signal.
+  # Default is the concurrent-stream gauge exposed on the admin port; it needs
+  # a metrics adapter (prometheus-adapter or KEDA) publishing the pods metric.
+  streams:
+    enabled: true
+    metricName: stateful_responses_active_streams
+    targetAverageValue: "128"
+  # Fallback when no custom metrics pipeline exists. Enable only one of the two
+  # in practice; both together let CPU spikes drive replicas.
+  cpu:
+    enabled: false
+    targetAverageUtilization: 70
+  memory:
+    enabled: false
+    targetAverageUtilization: 80
+  behavior: {}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  maxUnavailable: ""
+
+probes:
+  startup:
+    initialDelaySeconds: 2
+    periodSeconds: 3
+    timeoutSeconds: 2
+    failureThreshold: 30
+  liveness:
+    initialDelaySeconds: 0
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+  readiness:
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 3
+    successThreshold: 1
+    failureThreshold: 3
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+  capabilities:
+    drop:
+      - ALL
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+dnsPolicy: ""
+dnsConfig: {}
+hostAliases: []
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 25%
+    maxUnavailable: 0
+
+extraVolumes: []
+extraVolumeMounts: []
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  path: /metrics
+  labels: {}
+  annotations: {}
+  honorLabels: false
+  metricRelabelings: []
+  relabelings: []
+
+# Grafana dashboard, shipped as a ConfigMap for the sidecar that most
+# Grafana installs run to pick up. The default label is the one
+# kube-prometheus-stack's sidecar watches; an install whose sidecar watches a
+# different label, or only one namespace, sets these instead of forking the
+# dashboard. The panels read the same metric names this chart's alerts do, so
+# the two never drift apart.
+dashboard:
+  enabled: false
+  labels:
+    grafana_dashboard: "1"
+  # Empty means the release namespace, which is right wherever the sidecar
+  # watches all namespaces.
+  namespace: ""
+
+prometheusRule:
+  enabled: false
+  labels: {}
+  annotations: {}
+  # Label matchers appended to every rule expression. Empty means job name
+  # prefix plus release namespace.
+  metricSelector: ""
+  extraRules: []
+  rules:
+    overheadP99:
+      enabled: true
+      thresholdSeconds: 0.25
+      for: 10m
+      severity: warning
+    promptHashMismatch:
+      enabled: true
+      window: 15m
+      threshold: 0
+      for: 5m
+      severity: critical
+    jobsStale:
+      enabled: true
+      severity: warning
+      # Thresholds are small multiples of how often each kind actually
+      # ticks, not arbitrary: the reaper's interval is jobs.
+      # pollIntervalSeconds above (2s by default) and is genuinely
+      # configurable; partition maintenance and retention both tick on a
+      # fixed 24h interval hardcoded in internal/jobs (no chart knob
+      # controls it), so their thresholds below assume that interval - review
+      # them alongside internal/jobs if that ever changes.
+      reaper:
+        thresholdSeconds: 900
+        for: 5m
+      partitions:
+        thresholdSeconds: 172800
+        for: 30m
+      retention:
+        thresholdSeconds: 259200
+        for: 30m
+    nonTerminatedStreams:
+      enabled: true
+      window: 10m
+      # Fraction of streams that ended without completed/failed/incomplete.
+      threshold: 0.01
+      for: 10m
+      severity: critical

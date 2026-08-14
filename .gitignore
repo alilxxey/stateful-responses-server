@@ -1,0 +1,36 @@
+bin/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+
+coverage.out
+coverage.html
+coverage/
+*.prof
+*.pprof
+reports/
+
+vendor/
+.cache/
+.gocache/
+
+node_modules/
+package-lock.json
+
+.env
+.env.*
+!.env.example
+
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Fetched by `helm dependency build` from Chart.lock, which IS tracked and
+# pins the exact version and digest; the archives themselves are as
+# regenerable as a vendored Go module and don't belong in git.
+chart/charts/*.tgz

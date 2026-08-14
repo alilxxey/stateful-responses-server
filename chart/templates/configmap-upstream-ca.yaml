@@ -1,0 +1,16 @@
+{{- if and .Values.upstream.tls.caBundle (not .Values.upstream.tls.existingConfigMap) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-upstream-ca" (include "stateful-responses-server.fullname" .) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "stateful-responses-server.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  ca.crt: |
+    {{- .Values.upstream.tls.caBundle | nindent 4 }}
+{{- end }}

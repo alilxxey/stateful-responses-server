@@ -1,0 +1,1 @@
+{"id":"chatcmpl-golden-cut-midstream","object":"chat.completion.chunk","created":1755000600,"model":"golden-upstream","choices":[{"index":0,"delta":{"content":"Scanning the manifest for stale entries"},"finish_reason":null}]}

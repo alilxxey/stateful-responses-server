@@ -1,0 +1,17 @@
+{{- if .Values.dashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-dashboard" (include "stateful-responses-server.fullname" .) }}
+  namespace: {{ default .Release.Namespace .Values.dashboard.namespace }}
+  labels:
+    {{- include "stateful-responses-server.labels" . | nindent 4 }}
+    {{- toYaml .Values.dashboard.labels | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  stateful-responses-server.json: |
+    {{- .Files.Get "dashboards/stateful-responses-server.json" | nindent 4 }}
+{{- end }}

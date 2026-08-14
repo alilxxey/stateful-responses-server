@@ -1,0 +1,25 @@
+{{ include "stateful-responses-server.fullname" . }} is installed in namespace {{ .Release.Namespace }}.
+
+API service:   {{ include "stateful-responses-server.fullname" . }}:{{ .Values.service.port }}
+{{- if .Values.service.admin.enabled }}
+Admin service: {{ include "stateful-responses-server.fullname" . }}-admin:{{ .Values.service.admin.port }} (/metrics, /healthz, /readyz)
+{{- end }}
+Upstream:      {{ .Values.upstream.baseUrl }}
+Auth mode:     {{ .Values.auth.mode }}
+Postgres:      {{ if .Values.postgresql.enabled }}in-cluster (postgresql subchart){{ else if include "stateful-responses-server.postgresConfigured" . }}external{{ else }}NOT CONFIGURED{{ end }}
+Redis:         {{ if .Values.valkey.enabled }}in-cluster (valkey subchart){{ else if include "stateful-responses-server.redisConfigured" . }}external{{ else }}not configured (optional){{ end }}
+
+{{- if not (include "stateful-responses-server.postgresConfigured" .) }}
+
+WARNING: no Postgres is configured. Only the store:false request path will work.
+Set postgresql.enabled=true for an in-cluster database, or postgres.external.dsn / postgres.external.existingSecret for a managed one.
+{{- end }}
+{{- if and .Values.autoscaling.enabled .Values.autoscaling.streams.enabled }}
+
+The HPA targets the pods metric {{ .Values.autoscaling.streams.metricName }}. It scales nothing until a
+custom metrics adapter serves that metric from the admin endpoint.
+{{- end }}
+
+Check the rollout:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "stateful-responses-server.fullname" . }}

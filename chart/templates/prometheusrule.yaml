@@ -1,0 +1,150 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- $sel := include "stateful-responses-server.metricSelector" . -}}
+{{- $rules := .Values.prometheusRule.rules -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "stateful-responses-server.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "stateful-responses-server.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if or .Values.prometheusRule.annotations .Values.commonAnnotations }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.prometheusRule.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  groups:
+    - name: {{ include "stateful-responses-server.fullname" . }}
+      rules:
+        {{- if $rules.overheadP99.enabled }}
+        - alert: StatefulResponsesOverheadP99High
+          expr: >-
+            histogram_quantile(0.99,
+              sum by (le) (rate(stateful_responses_overhead_seconds_bucket{ {{- $sel }}, phase!="emit" }[5m]))
+            ) > {{ $rules.overheadP99.thresholdSeconds }}
+          for: {{ $rules.overheadP99.for }}
+          labels:
+            severity: {{ $rules.overheadP99.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Own overhead p99 above {{ $rules.overheadP99.thresholdSeconds }}s
+            description: >-
+              Time spent in this service's own phases (excluding phase="emit", which on the
+              streaming path necessarily includes the wait for each upstream frame - see
+              chunk_cpu_seconds for that path's own server-only cost) is
+              {{ `{{ $value | humanizeDuration }}` }} at p99.
+              Latency is being added by history rebuild, prefix assembly or storage, not by the model.
+        {{- end }}
+        {{- if $rules.promptHashMismatch.enabled }}
+        - alert: StatefulResponsesPromptHashMismatch
+          expr: >-
+            sum(increase(stateful_responses_prompt_hash_mismatch_total{ {{- $sel }} }[{{ $rules.promptHashMismatch.window }}]))
+            > {{ $rules.promptHashMismatch.threshold }}
+          for: {{ $rules.promptHashMismatch.for }}
+          labels:
+            severity: {{ $rules.promptHashMismatch.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Reconstructed prefix chain disagrees with its own head blob
+            description: >-
+              {{ `{{ $value | printf "%.0f" }}` }} mismatches in {{ $rules.promptHashMismatch.window }}.
+              A reconstructed prefix chain's own bytes disagreed with the hash its head blob
+              recorded at write time - a lost or corrupted delta, or a wrong parent in the
+              chain, not a claim that history reconstruction is non-deterministic. Falls back
+              to the items path automatically; the prefix cache is degraded until investigated.
+        {{- end }}
+        {{- /*
+        stateful_responses_jobs_queue_depth no longer measures a queue: each
+        of the three maintenance kinds is a periodic sweep, not a claimable
+        work queue, so the metric is the row count its LAST run acted on -
+        legitimately large right after a long outage (the reaper catching up
+        on a backlog of stale responses is success, not a problem) and
+        legitimately zero on every healthy, idle tick. No threshold on that
+        number is true in general, so there is no "retargeted" version of
+        the old StatefulResponsesJobsQueueDepthHigh alert; jobsStale below,
+        against jobs_last_success_unix_seconds, is what replaced it as the
+        real "is background maintenance still running" signal.
+
+        Rendered only when this chart itself wires a Postgres (in-cluster or
+        external): all three kinds are no-ops without one (see internal/jobs'
+        own doc comment - "no store configured" is not an error and never
+        advances the metric this alert reads), so a deployment that points
+        at a database this chart doesn't know about, or runs store:false
+        only, would otherwise page forever on a metric that was never
+        going to move. jobs_last_success_unix_seconds is pre-created at 0
+        for a kind that has never completed a run; each `for` window below
+        is sized past that kind's own tick interval so a pod's first
+        successful tick lands before the alert could ever fire.
+        */}}
+        {{- if and $rules.jobsStale.enabled (include "stateful-responses-server.postgresConfigured" .) }}
+        - alert: StatefulResponsesReaperStale
+          expr: >-
+            max(time() - stateful_responses_jobs_last_success_unix_seconds{ {{- $sel }}, kind="reaper" }) > {{ $rules.jobsStale.reaper.thresholdSeconds }}
+          for: {{ $rules.jobsStale.reaper.for }}
+          labels:
+            severity: {{ $rules.jobsStale.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: The reaper has not completed a run in over {{ $rules.jobsStale.reaper.thresholdSeconds }}s
+            description: >-
+              No error-free reaper tick in {{ `{{ $value | humanizeDuration }}` }}, well past its own
+              {{ .Values.jobs.pollIntervalSeconds }}s poll interval. Responses left in_progress by a pod
+              that died mid-turn are no longer being retired; GET on any of them, and every later turn
+              chaining off one, will keep answering as if that turn were still running.
+        - alert: StatefulResponsesPartitionMaintenanceStale
+          expr: >-
+            max(time() - stateful_responses_jobs_last_success_unix_seconds{ {{- $sel }}, kind="partitions" }) > {{ $rules.jobsStale.partitions.thresholdSeconds }}
+          for: {{ $rules.jobsStale.partitions.for }}
+          labels:
+            severity: {{ $rules.jobsStale.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Partition maintenance has not completed a run in over {{ $rules.jobsStale.partitions.thresholdSeconds }}s
+            description: >-
+              No error-free partition-maintenance tick in {{ `{{ $value | humanizeDuration }}` }}. The
+              partition window this deployment pre-creates ahead of the clock is eroding; once it runs
+              out, rows start landing in the default partition and the month that happened in can never
+              get its own partition again.
+        - alert: StatefulResponsesRetentionStale
+          expr: >-
+            max(time() - stateful_responses_jobs_last_success_unix_seconds{ {{- $sel }}, kind="retention" }) > {{ $rules.jobsStale.retention.thresholdSeconds }}
+          for: {{ $rules.jobsStale.retention.for }}
+          labels:
+            severity: {{ $rules.jobsStale.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Retention has not completed a run in over {{ $rules.jobsStale.retention.thresholdSeconds }}s
+            description: >-
+              No error-free retention tick in {{ `{{ $value | humanizeDuration }}` }}. Conversations and
+              partitions past store.retentionDays are no longer being reclaimed; storage grows unbounded
+              until this resumes.
+        {{- end }}
+        {{- if $rules.nonTerminatedStreams.enabled }}
+        - alert: StatefulResponsesNonTerminatedStreams
+          expr: >-
+            sum(rate(stateful_responses_stream_terminations_total{ {{- $sel }}, reason!~"completed|failed|incomplete" }[{{ $rules.nonTerminatedStreams.window }}]))
+            /
+            clamp_min(sum(rate(stateful_responses_stream_terminations_total{ {{- $sel }} }[{{ $rules.nonTerminatedStreams.window }}])), 0.001)
+            > {{ $rules.nonTerminatedStreams.threshold }}
+          for: {{ $rules.nonTerminatedStreams.for }}
+          labels:
+            severity: {{ $rules.nonTerminatedStreams.severity }}
+            service: {{ include "stateful-responses-server.name" . }}
+          annotations:
+            summary: Streams ending without a terminating event
+            description: >-
+              {{ `{{ $value | humanizePercentage }}` }} of streams ended without response.completed,
+              response.failed or response.incomplete. Clients treat a missing terminator as a hard error.
+        {{- end }}
+        {{- with .Values.prometheusRule.extraRules }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

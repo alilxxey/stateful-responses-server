@@ -1,0 +1,32 @@
+{{- if .Values.service.admin.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "stateful-responses-server.fullname" . }}-admin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "stateful-responses-server.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+    {{- with .Values.service.admin.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if or .Values.service.admin.annotations .Values.commonAnnotations }}
+  annotations:
+    {{- with .Values.commonAnnotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.service.admin.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.admin.type }}
+  ports:
+    - name: admin
+      port: {{ .Values.service.admin.port }}
+      targetPort: admin
+      protocol: TCP
+      appProtocol: http
+  selector:
+    {{- include "stateful-responses-server.podSelectorLabels" . | nindent 4 }}
+{{- end }}
