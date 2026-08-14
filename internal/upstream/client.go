@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // APIKeyMode selects the credential presented upstream.
@@ -161,7 +163,16 @@ func New(opts Options) (*Client, error) {
 	return &Client{
 		// No client-level Timeout: it would cut a long stream mid-flight. The
 		// per-request context carries the deadline instead.
-		httpClient: &http.Client{Transport: transport},
+		//
+		// otelhttp wraps the transport rather than each call site so that both
+		// shapes - the buffered chat call and the streamed one - get the same
+		// client span and, more importantly, the same W3C traceparent header:
+		// without it a trace stops at this service's own boundary and the time
+		// spent inside the model server cannot be told apart from the time
+		// spent reaching it. The span it opens ends when the response body is
+		// closed, so a stream's span spans the stream. With tracing disabled
+		// the global provider is a no-op and this costs a nil check per call.
+		httpClient: &http.Client{Transport: otelhttp.NewTransport(transport)},
 		opts:       opts,
 		endpoint:   endpoint,
 	}, nil

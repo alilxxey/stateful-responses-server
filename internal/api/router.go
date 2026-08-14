@@ -176,6 +176,10 @@ func (s *Server) Handler() http.Handler {
 	// recoverer needs that wrapper to tell "panicked before the response
 	// started" from "panicked mid-stream", and the two cases end differently.
 	r.Use(accessLog(s.log))
+	// tracing needs accessLog's response recorder to read a status, and needs
+	// to stay outside recoverer so a recovered panic's 500 lands on the span;
+	// see its own doc comment.
+	r.Use(tracing)
 	r.Use(recoverer(s.log))
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) { writeNotFound(w) })
