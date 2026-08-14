@@ -214,7 +214,7 @@ func TestContentDeltaOpensMessageAtIndexZero(t *testing.T) {
 
 	id := "msg_00000000000000000000000001"
 	assertEvents(t, events, []wantEvent{
-		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + id + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + id + `","role":"assistant","status":"in_progress","content":[]}}`},
 		{EventContentPartAdded, `{"item_id":"` + id + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
 		{EventOutputTextDelta, `{"item_id":"` + id + `","output_index":0,"content_index":0,"delta":"Hi there","logprobs":[]}`},
 	})
@@ -248,7 +248,7 @@ func TestContentDeltaAfterReasoningClosesAndOpensAtIndexOne(t *testing.T) {
 		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"Because X."}}`},
 		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"Because X."}`},
 		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"Because X."}],"content":[{"type":"reasoning_text","text":"Because X."}],"status":"completed"}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[]}}`},
 		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
 		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"Hi there","logprobs":[]}`},
 	})
@@ -692,7 +692,7 @@ func TestSingleChunkMarkerLeadingOnePairRoutesReasoningFirst(t *testing.T) {
 		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"thinking"}}`},
 		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"thinking"}`},
 		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"thinking"}],"content":[{"type":"reasoning_text","text":"thinking"}],"status":"completed"}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[]}}`},
 		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
 		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"answer","logprobs":[]}`},
 	})
@@ -735,7 +735,7 @@ func TestSingleChunkMarkerLeadingTwoPairsRoutesReasoningFirst(t *testing.T) {
 		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"AB"}}`},
 		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"AB"}`},
 		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"AB"}],"content":[{"type":"reasoning_text","text":"AB"}],"status":"completed"}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[]}}`},
 		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
 		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"x","logprobs":[]}`},
 	})
@@ -785,7 +785,7 @@ func TestSingleChunkLeadingContentStillRoutesReasoningFirstWhenNothingOpen(t *te
 		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"THINK"}}`},
 		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"THINK"}`},
 		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"THINK"}],"content":[{"type":"reasoning_text","text":"THINK"}],"status":"completed"}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[]}}`},
 		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
 		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"beforeafter","logprobs":[]}`},
 	})
@@ -866,7 +866,7 @@ func TestReasoningSpanBeforeContentSpanWhenReasoningAlreadyOpen(t *testing.T) {
 		{EventReasoningSummaryPartDone, `{"item_id":"` + rID + `","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"partial thought"}}`},
 		{EventReasoningTextDone, `{"item_id":"` + rID + `","output_index":0,"content_index":0,"text":"partial thought"}`},
 		{EventOutputItemDone, `{"output_index":0,"item":{"type":"reasoning","id":"` + rID + `","summary":[{"type":"summary_text","text":"partial thought"}],"content":[{"type":"reasoning_text","text":"partial thought"}],"status":"completed"}}`},
-		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":1,"item":{"type":"message","id":"` + mID + `","role":"assistant","status":"in_progress","content":[]}}`},
 		{EventContentPartAdded, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
 		{EventOutputTextDelta, `{"item_id":"` + mID + `","output_index":1,"content_index":0,"delta":"answer","logprobs":[]}`},
 	})
@@ -2124,7 +2124,7 @@ func TestMultipleChoicesInOneChunkShareOneItemDeclaredLimitation(t *testing.T) {
 
 	id := "msg_00000000000000000000000001"
 	assertEvents(t, events, []wantEvent{
-		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + id + `","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[]}]}}`},
+		{EventOutputItemAdded, `{"output_index":0,"item":{"type":"message","id":"` + id + `","role":"assistant","status":"in_progress","content":[]}}`},
 		{EventContentPartAdded, `{"item_id":"` + id + `","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}`},
 		{EventOutputTextDelta, `{"item_id":"` + id + `","output_index":0,"content_index":0,"delta":"Hello ","logprobs":[]}`},
 		{EventOutputTextDelta, `{"item_id":"` + id + `","output_index":0,"content_index":0,"delta":"World","logprobs":[]}`},

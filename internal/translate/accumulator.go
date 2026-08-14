@@ -942,6 +942,21 @@ func (a *Accumulator) textDelta(events []Event, content string) []Event {
 // index, emitting output_item.added and content_part.added for its empty
 // starting output_text part. Callers must have already closed out whatever
 // else was open and must not call this while a message is already open.
+//
+// a.items[idx] itself keeps the pre-populated single empty ContentPart
+// newMessageItem gives it: textDelta and closeMessage both write straight
+// into that slot (st.item.Content[0]) for as long as this item stays open,
+// and neither one ever grows the slice by appending, so the slot has to
+// already exist before the first delta arrives. The output_item.added EVENT
+// this function emits is a SEPARATE, independent snapshot instead of that
+// same live item, with content left empty: the reference API ships an empty
+// content: [] on output_item.added, and the content_part.added event right
+// after it is what a real client's own accumulator appends the first part
+// from - openai-python's own ResponseTextDeltaEvent handling APPENDS rather
+// than replacing index 0, so echoing the live item's own pre-populated slot
+// here would leave a client holding two content parts: a real one
+// accumulating deltas, and a permanent empty duplicate that only
+// self-heals once response.completed resends the full, correct snapshot.
 func (a *Accumulator) openMessage(events []Event) []Event {
 	id := a.opts.MintID(messageItemPrefix)
 	idx := len(a.items)
@@ -949,8 +964,15 @@ func (a *Accumulator) openMessage(events []Event) []Event {
 	a.open = openMessage
 	a.message = &messageState{outputIndex: idx, item: a.items[idx].Message}
 
+	added := Item{Type: ItemTypeMessage, Message: &MessageItem{
+		Type:   ItemTypeMessage,
+		ID:     id,
+		Role:   ChatRoleAssistant,
+		Status: ItemStatusInProgress,
+	}}
+
 	return append(events,
-		Event{Type: EventOutputItemAdded, Payload: OutputItemPayload{OutputIndex: idx, Item: snapshotItem(a.items[idx])}},
+		Event{Type: EventOutputItemAdded, Payload: OutputItemPayload{OutputIndex: idx, Item: added}},
 		Event{Type: EventContentPartAdded, Payload: ContentPartPayload{ItemID: id, OutputIndex: idx, ContentIndex: 0, Part: NewOutputText("")}},
 	)
 }
