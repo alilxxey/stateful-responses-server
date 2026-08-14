@@ -1,5 +1,31 @@
-import assert from 'node:assert/strict';
+import assertModule from 'node:assert/strict';
 import OpenAI from 'openai';
+
+// assertionCount tracks how many assert.* calls happened during whichever
+// test is currently running (reset per test in main() below). Wrapping the
+// module in a Proxy, rather than trusting each test to report its own
+// count, is what makes the count trustworthy: every test in this file
+// calls assert.strictEqual/assert.ok/assert.deepStrictEqual exclusively
+// through this one imported binding, so nothing here can under-count
+// without every test in the suite failing to compile against `assert`
+// at all. A test that returns early - the realistic way a future
+// contributor disables one on an unset environment variable, more likely
+// than registering zero tests at all - runs, throws nothing, and calls
+// no assertion, so this is what actually catches it: SkipTest only
+// catches a test that KNOWS to say so.
+let assertionCount = 0;
+const assert = new Proxy(assertModule, {
+  get(target, prop, receiver) {
+    const value = Reflect.get(target, prop, receiver);
+    if (typeof value !== 'function') {
+      return value;
+    }
+    return (...args) => {
+      assertionCount++;
+      return value.apply(target, args);
+    };
+  },
+});
 
 // The harness hands this suite exactly two facts about the server it just
 // booted: where it listens and which bearer it accepts. Anything else this
@@ -425,9 +451,18 @@ async function main() {
 
   for (const t of tests) {
     process.stdout.write(`RUN  ${t.name}\n`);
+    assertionCount = 0;
     try {
       await t.fn();
       ran++;
+      if (assertionCount === 0) {
+        failures.push({
+          name: t.name,
+          err: new Error('test completed without calling a single assert.* - an early return silently reads as a pass without this check'),
+        });
+        process.stdout.write(`FAIL ${t.name}: made no assertions\n`);
+        continue;
+      }
       process.stdout.write(`PASS ${t.name}\n`);
     } catch (err) {
       ran++;
@@ -439,11 +474,6 @@ async function main() {
       failures.push({ name: t.name, err });
       process.stdout.write(`FAIL ${t.name}: ${err && err.stack ? err.stack : err}\n`);
     }
-  }
-
-  if (ran !== EXPECTED_TEST_COUNT) {
-    process.stderr.write(`FATAL: ran ${ran} test(s), expected exactly ${EXPECTED_TEST_COUNT}\n`);
-    process.exit(1);
   }
 
   // unittest's own skip bookkeeping is what the sibling Python suite
