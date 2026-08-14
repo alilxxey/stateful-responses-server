@@ -42,7 +42,7 @@ const (
 )
 
 // ChatRole values. A Responses message item's role and a rendered
-// chat.completions message's role share one set of constants so the two
+// /v1/chat/completions message's role share one set of constants so the two
 // never drift into different spellings of the same word.
 const (
 	ChatRoleUser      = "user"

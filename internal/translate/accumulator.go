@@ -128,7 +128,7 @@ type callState struct {
 	done        bool
 }
 
-// Accumulator turns a stream of upstream chat.completions chunks into the
+// Accumulator turns a stream of upstream /v1/chat/completions chunks into the
 // ordered Responses output-item events for one response: reasoning and
 // visible text, tool calls, and the final close-out when the stream ends
 // (see closeOpenExcept's openCall case, closeCall and Close).
@@ -255,7 +255,7 @@ type callState struct {
 // messageState carries a refusal builder and closeMessage's documented
 // contract is to append a refusal ContentPart when it is non-empty. Nothing
 // in this file's own Ingest ever writes to it: ChatDelta carries no field
-// for a streamed refusal fragment, even though real chat.completions
+// for a streamed refusal fragment, even though real /v1/chat/completions
 // upstreams can send one (delta.refusal). The mechanism is implemented and
 // exercised directly in accumulator_test.go by writing to the field itself
 // rather than through Ingest, because there is currently no public path

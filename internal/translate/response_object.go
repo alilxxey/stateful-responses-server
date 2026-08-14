@@ -252,7 +252,7 @@ type AssembleOptions struct {
 // only what is actually applied, or what carries no applied/not-applied
 // question at all.
 //
-//   - Genuinely applied, forwarded to the upstream chat.completions call by
+//   - Genuinely applied, forwarded to the upstream /v1/chat/completions call by
 //     BuildChatRequest (request.go): MaxOutputTokens, Reasoning.Effort
 //     (Summary is NOT echoed - see below), ToolChoice, Text's "format"
 //     sub-key ONLY (every sibling key, e.g. verbosity, is NOT echoed - see
@@ -282,7 +282,7 @@ type AssembleOptions struct {
 //     "format" reaches request.go's textFormat and the upstream
 //     response_format). Truncation is dropped entirely, for a sharper
 //     reason than either of those two: request.go's own BuildChatRequest doc
-//     comment already lists it among the fields with "no chat.completions
+//     comment already lists it among the fields with "no /v1/chat/completions
 //     meaning," because this service implements NO truncation strategy at
 //     all - unlike a sampling parameter, where the question is whether the
 //     MODEL honoured a value this service forwarded, truncation is this
@@ -505,7 +505,7 @@ func Skeleton(opts AssembleOptions) *Response {
 	return resp
 }
 
-// StatusFromFinishReason maps a chat.completions finish_reason onto this
+// StatusFromFinishReason maps a /v1/chat/completions finish_reason onto this
 // service's own Status/IncompleteDetails pair. Only FinishLength and
 // FinishContentFilter ever produce StatusIncomplete; every other input,
 // including FinishStop, FinishToolCalls, the empty string and any string

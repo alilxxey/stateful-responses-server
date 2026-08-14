@@ -35,7 +35,7 @@ func newFakeHTTPServer(t *testing.T, srv *Server) *httptest.Server {
 	return hs
 }
 
-// chatBody builds the minimal request body a real chat.completions caller
+// chatBody builds the minimal request body a real /v1/chat/completions caller
 // sends: this fake routes and records purely on "model" and "stream", so
 // that is all a test needs to control, plus one message so the body still
 // looks like a real request in Requests().Body.
@@ -51,7 +51,7 @@ func chatBody(model string, stream bool) []byte {
 	return b
 }
 
-// rawPost issues one POST against hs's chat.completions endpoint outside
+// rawPost issues one POST against hs's /v1/chat/completions endpoint outside
 // of upstream.Client entirely, so a test can inspect the literal response
 // headers and bytes upstream.Client would otherwise parse away. It reports
 // every failure through t.Errorf rather than t.Fatalf/t.Fatal: this is

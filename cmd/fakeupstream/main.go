@@ -1,5 +1,5 @@
 // Command fakeupstream serves internal/fakeupstream's scripted
-// chat.completions behaviour as a standalone process, so the same eight
+// /v1/chat/completions behaviour as a standalone process, so the same eight
 // scenarios can be pointed at from outside a Go program - by hand with
 // curl, or from a real OpenAI-compatible client in any language - rather
 // than only from inside a Go test binary. Scenario selection works exactly

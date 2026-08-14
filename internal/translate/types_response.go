@@ -17,7 +17,7 @@ const (
 	StatusCancelled  = "cancelled"
 )
 
-// Finish reasons as reported by the chat.completions upstream. Only these
+// Finish reasons as reported by the /v1/chat/completions upstream. Only these
 // four are ever mapped into a Responses status; an unrecognised one is
 // treated the same as the empty string (see StatusFromFinishReason).
 const (
@@ -138,7 +138,7 @@ type Usage struct {
 }
 
 // UsageFromChat renders the Responses usage shape from whatever the
-// chat.completions upstream carried, including no usage object at all. The
+// /v1/chat/completions upstream carried, including no usage object at all. The
 // result is never nil and never has a nil nested details object.
 func UsageFromChat(u *ChatUsage) *Usage {
 	usage := &Usage{}

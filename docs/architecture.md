@@ -1,7 +1,7 @@
 # Architecture
 
 The server accepts Responses API requests, owns the conversation state,
-and issues exactly one `chat.completions` call per turn against an
+and issues exactly one `/v1/chat/completions` call per turn against an
 OpenAI-compatible backend. Nothing about the backend is assumed beyond
 that shape.
 
@@ -13,7 +13,7 @@ flowchart TB
         API["api<br/>routing, auth, SSE"]
     end
     subgraph core["Per-turn work"]
-        TR["translate<br/>Responses to chat.completions<br/>and back"]
+        TR["translate<br/>Responses to /v1/chat/completions<br/>and back"]
         UP["upstream<br/>HTTP client, retries"]
         SL["sealed<br/>AES-256-GCM tokens"]
     end
@@ -34,7 +34,7 @@ flowchart TB
 | Package | Responsibility |
 |---|---|
 | `internal/api` | Routing, authentication, request validation, SSE framing, the two create paths |
-| `internal/translate` | The Responses <-> `chat.completions` mapping, prompt rendering, streaming accumulator |
+| `internal/translate` | The Responses <-> `/v1/chat/completions` mapping, prompt rendering, streaming accumulator |
 | `internal/upstream` | The backend HTTP client: timeouts, retry policy, connection reuse |
 | `internal/store` | Postgres access. Every statement carries the owner filter |
 | `internal/jobs` | In-process maintenance loops |
@@ -56,7 +56,7 @@ sequenceDiagram
     S->>DB: resolve chain, owner-filtered
     DB-->>S: cached prefix, or items to rebuild from
     S->>S: render prompt (prefix + this turn)
-    S->>U: one chat.completions call
+    S->>U: one /v1/chat/completions call
     U-->>S: stream or JSON
     S->>DB: persist turn, synchronously
     S-->>C: terminal event only after the write lands
@@ -126,7 +126,7 @@ without any user table.
 
 ## Streaming
 
-The accumulator turns a `chat.completions` delta stream into the
+The accumulator turns a `/v1/chat/completions` delta stream into the
 Responses event vocabulary: lifecycle events, output-item and
 output-text delta/done pairs, tool calls, and both reasoning families.
 

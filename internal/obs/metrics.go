@@ -257,7 +257,7 @@ var (
 	UpstreamLatencySeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: Namespace,
 		Name:      "upstream_latency_seconds",
-		Help:      "Upstream chat.completions call duration.",
+		Help:      "Upstream /v1/chat/completions call duration.",
 		Buckets:   latencyBuckets,
 	}, []string{"streaming"})
 

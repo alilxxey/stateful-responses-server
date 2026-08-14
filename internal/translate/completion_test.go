@@ -12,7 +12,7 @@ import (
 
 // --- fixtures specific to the non-streaming path ---
 
-// syncMessage builds a ChatChunk shaped like a synchronous chat.completions
+// syncMessage builds a ChatChunk shaped like a synchronous /v1/chat/completions
 // response: Choices[0].Message set, Delta left nil. This is deliberately
 // NOT deltaChunk/contentChunk (accumulator_test.go's own fixtures, which
 // always populate Delta): TranslateCompletion's whole contract is that it

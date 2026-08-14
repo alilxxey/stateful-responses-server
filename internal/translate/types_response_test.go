@@ -82,7 +82,7 @@ func TestUsageFromChatFillsTotalFromSumWhenUpstreamOmitsIt(t *testing.T) {
 	}
 }
 
-// The Responses usage shape and the chat.completions usage shape name their
+// The Responses usage shape and the /v1/chat/completions usage shape name their
 // token counts differently on purpose (input_tokens/output_tokens vs
 // prompt_tokens/completion_tokens) and must stay two distinct types. If a
 // caller accidentally fed a Usage where a ChatUsage belongs (or vice
@@ -95,7 +95,7 @@ func TestResponseUsageAndChatUsageAreDistinctShapes(t *testing.T) {
 		t.Fatalf("Marshal: unexpected error: %v", err)
 	}
 	if strings.Contains(string(got), "prompt_tokens") || strings.Contains(string(got), "completion_tokens") {
-		t.Fatalf("Responses Usage leaked chat.completions field names: %s", got)
+		t.Fatalf("Responses Usage leaked /v1/chat/completions field names: %s", got)
 	}
 
 	chatUsage := ChatUsage{PromptTokens: 5, CompletionTokens: 7, TotalTokens: 12}

@@ -1402,7 +1402,7 @@ func recordingUpstream(t testing.TB) (*upstream.Client, *fakeupstream.Server) {
 	return client, fake
 }
 
-// decodeSentMessages reads the "messages" field a chat.completions upstream
+// decodeSentMessages reads the "messages" field a /v1/chat/completions upstream
 // request body carries out of one recorded fakeupstream.Request's own Body -
 // the literal bytes a real HTTP round trip sent, never t.Messages or
 // anything else the code under test itself computed.
@@ -2166,7 +2166,7 @@ func TestConversationCrossesASnapshotBoundaryReplayingByteForByteThroughRealHTTP
 
 // TestReasoningRoundTripsByteForByteThroughRealHTTP drives reasoning
 // content through the real create endpoint end to end -
-// TranslateCompletion parsing a real chat.completions
+// TranslateCompletion parsing a real /v1/chat/completions
 // reasoning_content field, AppendItems persisting the resulting
 // ItemTypeReasoning row, savePrefix rendering it into the stored blob - and
 // then checks the NEXT turn's own real upstream request carries that exact

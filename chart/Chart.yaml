@@ -1,6 +1,6 @@
 apiVersion: v2
 name: stateful-responses-server
-description: Stateful OpenAI Responses API server in front of any OpenAI-compatible chat.completions upstream
+description: Stateful OpenAI Responses API server in front of any OpenAI-compatible /v1/chat/completions upstream
 type: application
 version: 0.2.0
 appVersion: "0.2.0"

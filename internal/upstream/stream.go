@@ -17,7 +17,7 @@ import (
 // maxEventBytes bounds the total on-wire size of one SSE frame — every
 // field line plus the terminating blank line — that sse.Read will accept
 // before failing instead of parsing it: generous enough for the largest
-// legitimate delta a chat.completions upstream sends in one event (a long
+// legitimate delta a /v1/chat/completions upstream sends in one event (a long
 // tool-call argument fragment, or an uninterrupted content span), while
 // still bounding how much of a single frame this package buffers before
 // giving up on it. A frame whose on-wire size is exactly this many bytes
@@ -26,14 +26,14 @@ import (
 // ordinary truncation (see fail and errors.go's own reasonFrameTooLarge).
 const maxEventBytes = 1 << 20
 
-// doneMarker is the sentinel chat.completions upstreams send as the final
+// doneMarker is the sentinel /v1/chat/completions upstreams send as the final
 // SSE data frame in place of any other close signal. It is compared
 // against a frame's raw Data verbatim, the same as every other frame this
 // file hands back through Data: this package frames bytes, it does not
 // decode them.
 const doneMarker = "[DONE]"
 
-// Stream reads one server-sent-events chat.completions response frame by
+// Stream reads one server-sent-events /v1/chat/completions response frame by
 // frame, undecoded. Next, and Data/Err/FirstByteAt (which only ever report
 // what the most recent Next call left behind), are for a single goroutine
 // to drive sequentially — the same contract a *bufio.Scanner or an
@@ -81,7 +81,7 @@ type Stream struct {
 	closeErr  error
 }
 
-// Stream opens one chat.completions call and returns a live reader
+// Stream opens one /v1/chat/completions call and returns a live reader
 // positioned before its first frame. opts.Body is forwarded exactly as
 // Complete forwards it — this package does not inject "stream": true or
 // otherwise inspect the body — asking the upstream to stream is the
@@ -133,7 +133,7 @@ func (c *Client) Stream(ctx context.Context, opts ChatOptions) (*Stream, error) 
 		if err != nil {
 			return nil, err
 		}
-		// A chat.completions error response is still ordinary JSON even
+		// A /v1/chat/completions error response is still ordinary JSON even
 		// for a request that asked to stream (see the non-2xx branch
 		// below), so this only tells the upstream what a SUCCESSFUL
 		// response should look like.

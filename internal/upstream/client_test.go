@@ -6,7 +6,7 @@ import "testing"
 // public constructor gets: a malformed BaseURL is a startup failure, not a
 // per-request one that fails identically and invisibly forever. New builds
 // the exact endpoint newRequest will later build (BaseURL trimmed, joined
-// with the fixed chat.completions suffix) and runs it through the same
+// with the fixed /v1/chat/completions suffix) and runs it through the same
 // http.NewRequestWithContext check, so this is the same validation, run
 // once instead of on every call.
 func TestNewRejectsMalformedBaseURL(t *testing.T) {

@@ -139,7 +139,7 @@ func TestBuildChatRequestNoToolsRawOmitsToolsKey(t *testing.T) {
 }
 
 // MaxOutputTokens, Reasoning.Effort, ChatTemplateKwargs and ToolChoice all
-// copy through onto their chat.completions names, each checked against its
+// copy through onto their /v1/chat/completions names, each checked against its
 // exact expected bytes: ChatTemplateKwargs and ToolChoice fixtures use
 // unsorted keys and a formatting-sensitive number for the same reason the
 // tools fixture does, since both are documented as forwarded verbatim.
@@ -235,7 +235,7 @@ func TestBuildChatRequestNoTextAndNilRequestOmitResponseFormat(t *testing.T) {
 	}
 }
 
-// Temperature, TopP, ParallelToolCalls and User are real chat.completions
+// Temperature, TopP, ParallelToolCalls and User are real /v1/chat/completions
 // parameters, not Responses-only bookkeeping: dropping them here would let
 // the response object this service later builds assert a value that was
 // never actually applied to generation. Asserted against the full

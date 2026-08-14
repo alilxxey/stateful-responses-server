@@ -1,4 +1,4 @@
-// Package reasoning splits a chat.completions delta into visible content
+// Package reasoning splits a /v1/chat/completions delta into visible content
 // and hidden thinking, whichever of the two shapes the upstream chose for
 // this deployment. It imports nothing from this project and performs no
 // IO: both the streaming and non-streaming paths depend on it, and
@@ -81,7 +81,7 @@ type Delta struct {
 // real field after Flush already ended a Splitter's lifecycle.
 var errUsedAfterFlush = errors.New("reasoning: Split called with content after Flush")
 
-// Splitter recovers thinking from a stream of chat.completions deltas. It
+// Splitter recovers thinking from a stream of /v1/chat/completions deltas. It
 // is single-use: one Splitter per stream, Flush once at the end. A Split
 // call afterward that carries real content or field text is refused (see
 // Err) rather than silently misclassifying the next stream using this

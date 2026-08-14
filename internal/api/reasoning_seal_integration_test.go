@@ -518,7 +518,7 @@ func TestStreamingSealingDoesNotCorruptStoredReasoningContent(t *testing.T) {
 // sealed reasoning back and replays it must produce the exact same
 // upstream prompt a store:true turn's own server-side replay would. ---
 
-// chatRequestMessages decodes body as the chat.completions request this
+// chatRequestMessages decodes body as the /v1/chat/completions request this
 // service sent upstream and returns its own "messages" field verbatim —
 // the FULL rendered array, not one field pulled out of it. A caller
 // compares this wholesale between two paths precisely because a divergence
@@ -546,7 +546,7 @@ func chatRequestMessages(t *testing.T, body json.RawMessage) json.RawMessage {
 	return decoded.Messages
 }
 
-// chatRequestReasoningContent decodes body as the chat.completions request
+// chatRequestReasoningContent decodes body as the /v1/chat/completions request
 // this service sent upstream and returns the assistant message's own
 // reasoning_content field — empty if there is no such message, which a
 // caller treats as a setup failure, not a legitimate empty reasoning turn,
@@ -580,7 +580,7 @@ func chatRequestReasoningContent(t *testing.T, body json.RawMessage) string {
 // all, the client instead echoing back exactly the output items a real
 // SDK would have kept from turn one (its own sealed reasoning item and the
 // assistant's text) as the whole of turn two's input — and asserts the
-// chat.completions request BOTH turn twos actually sent upstream carried
+// /v1/chat/completions request BOTH turn twos actually sent upstream carried
 // the SAME FULL RENDERED MESSAGES ARRAY, byte for byte, not merely the same
 // reasoning_content field. Comparing one field would pass on a divergence
 // in message order, role, or any other rendered field between the two

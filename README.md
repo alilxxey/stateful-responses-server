@@ -1,25 +1,25 @@
 # stateful-responses-server
 
 A stateful [OpenAI Responses API](https://platform.openai.com/docs/api-reference/responses)
-in front of any OpenAI-compatible `chat.completions` backend.
+in front of any OpenAI-compatible `/v1/chat/completions` backend.
 
 The Responses API is stateful by contract: create a response, retrieve it
 later, list what went into it, and chain the next turn with
 `previous_response_id` instead of resending the conversation. Most
-self-hosted backends speak only the older, stateless `chat.completions`
+self-hosted backends speak only the older, stateless `/v1/chat/completions`
 shape and remember nothing between calls. This server is the layer in
 between - it owns the conversation state, and translates each turn into a
-single `chat.completions` call against whatever sits behind it.
+single `/v1/chat/completions` call against whatever sits behind it.
 
 ```mermaid
 flowchart LR
-    C["OpenAI SDK<br/>Codex, n8n, Vercel AI SDK"]
+    C["OpenAI-compatible clients<br/>Codex, opencode, Claude Code<br/>n8n, Vercel AI SDK"]
     S["stateful-responses-server<br/>:8080 API - :9090 admin"]
     U["OpenAI-compatible backend<br/>vLLM - SGLang - gateway - OpenAI"]
     PG[("PostgreSQL<br/>responses - items - prefix_blobs")]
 
     C -->|"POST /v1/responses<br/>previous_response_id"| S
-    S -->|"one chat.completions call<br/>per turn"| U
+    S -->|"one /v1/chat/completions call<br/>per turn"| U
     U -->|"SSE or JSON"| S
     S -->|"Responses API events"| C
     S <-->|"render prefix - persist turn"| PG
@@ -27,7 +27,7 @@ flowchart LR
 
 ## Why
 
-- **Backend-agnostic.** Anything that speaks OpenAI `chat.completions`:
+- **Backend-agnostic.** Anything that speaks OpenAI `/v1/chat/completions`:
   vLLM, SGLang, an API gateway, or the real OpenAI API. No dependency on
   any particular vendor or proxy.
 - **Prompt prefixes are reused, not re-rendered.** Each turn stores the
@@ -59,7 +59,7 @@ flowchart LR
 ## Quickstart
 
 No backend and no database required - `cmd/fakeupstream` serves scripted
-`chat.completions` scenarios selected by the `model` field:
+`/v1/chat/completions` scenarios selected by the `model` field:
 
 ```sh
 go run ./cmd/fakeupstream            # :8091
@@ -87,7 +87,7 @@ semantics. Configuration is environment-only, `SRS_`-prefixed, and
 
 | Variable | Purpose |
 |---|---|
-| `SRS_UPSTREAM_BASE_URL` | Required. The `chat.completions` backend. |
+| `SRS_UPSTREAM_BASE_URL` | Required. The `/v1/chat/completions` backend. |
 | `SRS_POSTGRES_DSN` | Enables persistence, chaining and retrieval. |
 | `SRS_AUTH_MODE` | `passthrough` (default), `static`, `none`. |
 | `SRS_UPSTREAM_API_KEY_MODE` | How the backend is authenticated: `passthrough`, `static`, `none`. |

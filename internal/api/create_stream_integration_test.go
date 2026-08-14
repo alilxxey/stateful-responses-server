@@ -264,7 +264,7 @@ func newStoreFalsePanicServer(t testing.TB) *Server {
 }
 
 // TestFailCreateStoreFalseNeverSchedulesPersistenceOnInternalTranslateError
-// closes the one persistence gate no real chat.completions reply can ever
+// closes the one persistence gate no real /v1/chat/completions reply can ever
 // reach: translateCompletion's own internal failure - an *accumulator*
 // invariant, never an *upstream.Error - the exact shape
 // TestFailCreateNonUpstreamErrorStillAnswers500AndMarksTurnFailed already

@@ -25,7 +25,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // assistantMessagesFor renders a turn's own output items into the
-// chat.completions messages a follow-up turn's stored prefix is built from -
+// /v1/chat/completions messages a follow-up turn's stored prefix is built from -
 // the counterpart, on the output side, of the render openTurn already runs
 // for input. RenderOptions carries no drop callbacks: every item here came
 // out of the Accumulator, which only ever opens an assistant-role message, a

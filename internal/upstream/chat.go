@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// ChatOptions is one non-streaming chat.completions call. Body is the
+// ChatOptions is one non-streaming /v1/chat/completions call. Body is the
 // caller's already-rendered request, forwarded unchanged: this package
 // knows nothing about what shape it carries.
 type ChatOptions struct {
@@ -145,7 +145,7 @@ func countUpstreamError(opts Options, cerr *Error) {
 	}
 }
 
-// Complete posts one chat.completions request and returns the response
+// Complete posts one /v1/chat/completions request and returns the response
 // body exactly as received, undecoded: this package does not know, and
 // must not assume, what shape the caller expects back, so the JSON cost is
 // paid wherever that shape is actually needed. A failed attempt is retried

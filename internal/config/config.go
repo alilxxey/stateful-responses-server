@@ -15,7 +15,7 @@ import (
 
 const EnvPrefix = "SRS_"
 
-// APIKeyMode decides which credential the upstream chat.completions client
+// APIKeyMode decides which credential the upstream /v1/chat/completions client
 // presents.
 type APIKeyMode string
 

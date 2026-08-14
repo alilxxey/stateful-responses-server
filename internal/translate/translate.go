@@ -1,7 +1,7 @@
-// Package translate converts between the Responses API and chat.completions.
+// Package translate converts between the Responses API and /v1/chat/completions.
 //
 // Everything here is a pure function: a Responses request plus its replayed
-// history becomes a chat.completions request, and an upstream chunk becomes a
+// history becomes a /v1/chat/completions request, and an upstream chunk becomes a
 // sequence of Responses events. Nothing in this package performs IO, reads the
 // clock or touches the store, which is what makes the translation testable
 // against recorded fixtures and reproducible byte for byte.

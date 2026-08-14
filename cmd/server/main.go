@@ -1,5 +1,5 @@
 // Command stateful-responses-server serves the stateful OpenAI Responses API on
-// top of a single OpenAI-compatible chat.completions upstream.
+// top of a single OpenAI-compatible /v1/chat/completions upstream.
 package main
 
 import (

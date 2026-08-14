@@ -135,7 +135,7 @@ func stringIDSet(ids []string) map[string]struct{} {
 }
 
 // RenderMessages walks a conversation's stored items in order and renders
-// them into the chat.completions message array the upstream chat template
+// them into the /v1/chat/completions message array the upstream chat template
 // expects.
 //
 // # Turn boundary rules

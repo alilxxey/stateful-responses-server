@@ -312,7 +312,7 @@ test('two-turn tool call loop threads the tool result through', async () => {
 test('a request field the SDK types do not declare still reaches a working turn', async () => {
   const client = makeClient();
   // chat_template_kwargs is a vendor extension this server forwards
-  // opaquely to the chat.completions upstream; the OpenAI Node SDK's own
+  // opaquely to the /v1/chat/completions upstream; the OpenAI Node SDK's own
   // generated request types have no such property, and nothing casts
   // around that here - a .mjs file has no compiler in the loop to satisfy
   // in the first place. The point is that the SDK's request path performs

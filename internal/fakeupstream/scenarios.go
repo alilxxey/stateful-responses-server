@@ -32,7 +32,7 @@ const fixedCreated = 1755000000
 // chunkDelta is the "delta" object one chat.completion.chunk choice
 // carries: whichever of these fields is non-empty is what the frame
 // contributes to the running message, matching how a real streaming
-// chat.completions upstream never sends more than one kind of content in a
+// /v1/chat/completions upstream never sends more than one kind of content in a
 // single delta.
 type chunkDelta struct {
 	Role             string          `json:"role,omitempty"`
@@ -61,7 +61,7 @@ type usage struct {
 
 // deltaChunk renders one chat.completion.chunk carrying d as its single
 // choice's delta and finish_reason left null — the shape a streaming
-// chat.completions upstream sends for every token or tool-call fragment
+// /v1/chat/completions upstream sends for every token or tool-call fragment
 // before the turn ends.
 func deltaChunk(model string, d chunkDelta) string {
 	return mustMarshal(map[string]any{
@@ -74,7 +74,7 @@ func deltaChunk(model string, d chunkDelta) string {
 }
 
 // finishChunk renders the chunk that closes a choice: an empty delta and
-// the given finish_reason, exactly how chat.completions marks a turn's end
+// the given finish_reason, exactly how /v1/chat/completions marks a turn's end
 // before the trailing usage frame and the [DONE] sentinel.
 func finishChunk(model, reason string) string {
 	return mustMarshal(map[string]any{
@@ -86,7 +86,7 @@ func finishChunk(model, reason string) string {
 	})
 }
 
-// usageChunk renders the trailing chunk a chat.completions upstream sends
+// usageChunk renders the trailing chunk a /v1/chat/completions upstream sends
 // with an empty choices array and the call's token accounting — the last
 // real frame before [DONE].
 func usageChunk(model string, u usage) string {

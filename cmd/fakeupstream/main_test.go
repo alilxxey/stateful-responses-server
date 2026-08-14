@@ -17,7 +17,7 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
 )
 
-// chatRequestBody builds the minimal chat.completions request body this
+// chatRequestBody builds the minimal /v1/chat/completions request body this
 // binary's handler routes and records on. The "model" field is the whole
 // selection mechanism: an external caller in any language picks a scenario
 // by naming one of internal/fakeupstream's registered models here, exactly
@@ -68,7 +68,7 @@ func listenAndServe(t *testing.T, srv *http.Server) string {
 	return "http://" + ln.Addr().String()
 }
 
-// postChat issues one POST against baseURL's chat.completions endpoint and
+// postChat issues one POST against baseURL's /v1/chat/completions endpoint and
 // returns the literal status, response headers and body, failing the test
 // loudly on any transport-level error instead of letting json.Unmarshal
 // fail on an empty body with no indication why it was empty.
@@ -241,7 +241,7 @@ func TestNewServerRoutesByModelNotByAConstantResponse(t *testing.T) {
 	}
 }
 
-// errorEnvelope decodes just the "code" field of a chat.completions error
+// errorEnvelope decodes just the "code" field of a /v1/chat/completions error
 // body, the one field a caller's own classifier keys off.
 type errorEnvelope struct {
 	Error struct {

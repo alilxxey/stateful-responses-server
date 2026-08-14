@@ -3,7 +3,7 @@ package translate
 import "encoding/json"
 
 // StreamOptions requests the final usage-bearing chunk on a streamed
-// chat.completions call.
+// /v1/chat/completions call.
 type StreamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
@@ -26,7 +26,7 @@ type ChatToolCall struct {
 	Function ChatToolFunction `json:"function"`
 }
 
-// ChatMessage is a chat.completions message, both the shape this service
+// ChatMessage is a /v1/chat/completions message, both the shape this service
 // sends upstream and the shape a synchronous completion's choice carries
 // back.
 //
@@ -92,7 +92,7 @@ type ChatPromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
 }
 
-// ChatUsage is the chat.completions usage shape, distinct from the
+// ChatUsage is the /v1/chat/completions usage shape, distinct from the
 // Responses Usage type: it names its counters prompt_tokens/
 // completion_tokens rather than input_tokens/output_tokens, and every field
 // is optional because a chunk mid-stream typically carries none of them at
@@ -105,7 +105,7 @@ type ChatUsage struct {
 	CompletionTokensDetails *ChatCompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 }
 
-// ChatChunk is the chat.completions response envelope, for both a single
+// ChatChunk is the /v1/chat/completions response envelope, for both a single
 // synchronous completion and one frame of a streamed one.
 type ChatChunk struct {
 	ID      string       `json:"id,omitempty"`
@@ -116,7 +116,7 @@ type ChatChunk struct {
 	Usage   *ChatUsage   `json:"usage,omitempty"`
 }
 
-// ChatRequest is the chat.completions request this service sends upstream.
+// ChatRequest is the /v1/chat/completions request this service sends upstream.
 type ChatRequest struct {
 	Model    string        `json:"model"`
 	Messages []ChatMessage `json:"messages"`
@@ -133,7 +133,7 @@ type ChatRequest struct {
 	ReasoningEffort     *string `json:"reasoning_effort,omitempty"`
 
 	// Temperature, TopP, ParallelToolCalls and User are all real
-	// chat.completions parameters the client can set on the Responses
+	// /v1/chat/completions parameters the client can set on the Responses
 	// request; dropping them here would be an active misrepresentation, not
 	// merely a missing feature, because the response object built from this
 	// same request echoes the caller's requested values back regardless of
@@ -154,7 +154,7 @@ type ChatRequest struct {
 	Tools      json.RawMessage `json:"tools,omitempty"`
 
 	// ResponseFormat is the Responses request's text.format object,
-	// relocated to the field chat.completions expects for the same
+	// relocated to the field /v1/chat/completions expects for the same
 	// concept. Only its position moves; the bytes are never decoded and
 	// rebuilt, so a caller-specified schema's key order survives.
 	ResponseFormat json.RawMessage `json:"response_format,omitempty"`

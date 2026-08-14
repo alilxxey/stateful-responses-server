@@ -7,7 +7,7 @@ import (
 )
 
 // CompletionResult is what TranslateCompletion produces from one
-// synchronous chat.completions response: the output items a client must see
+// synchronous /v1/chat/completions response: the output items a client must see
 // identically whether it asked for a stream or not, the mandatory usage
 // object, and the response-level completeness the caller stamps onto the
 // assembled Response (see StatusFromFinishReason).
@@ -25,7 +25,7 @@ type CompletionResult struct {
 	Model string
 }
 
-// TranslateCompletion converts one synchronous chat.completions response
+// TranslateCompletion converts one synchronous /v1/chat/completions response
 // into Responses output items. It reads Choices[0].Message, never Delta: a
 // synchronous choice carries no delta at all, only the settled message a
 // stream's own accumulation would have converged to.
@@ -138,7 +138,7 @@ type CompletionResult struct {
 // # Refusal
 //
 // A synchronous message whose whole answer is a moderation refusal (real
-// chat.completions upstreams carry this in its own "refusal" field,
+// /v1/chat/completions upstreams carry this in its own "refusal" field,
 // separate from "content") currently produces ZERO output items and
 // whatever status the turn's finish reason maps to — the refusal text
 // itself is lost, not merely unlabelled. This is a genuine, known gap, not
@@ -248,7 +248,7 @@ func TranslateCompletion(chunk *ChatChunk, opts AccumulatorOptions) (CompletionR
 	return result, nil
 }
 
-// completionText flattens a chat.completions message's content field into
+// completionText flattens a /v1/chat/completions message's content field into
 // the plain text the accumulator's own splitter operates on. A synchronous
 // assistant message ordinarily carries a bare JSON string, but some
 // OpenAI-compatible backends send an array of content parts instead, each

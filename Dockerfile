@@ -39,7 +39,7 @@ ARG VERSION=dev
 ARG REVISION=unknown
 
 LABEL org.opencontainers.image.title="stateful-responses-server" \
-      org.opencontainers.image.description="Stateful OpenAI Responses API server over any OpenAI-compatible chat.completions upstream" \
+      org.opencontainers.image.description="Stateful OpenAI Responses API server over any OpenAI-compatible /v1/chat/completions upstream" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"

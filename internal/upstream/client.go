@@ -1,5 +1,5 @@
 // Package upstream talks to the single configured OpenAI-compatible
-// chat.completions endpoint. It knows nothing about models, routing or billing.
+// /v1/chat/completions endpoint. It knows nothing about models, routing or billing.
 //
 // This package never imports internal/obs, so it raises no metrics and owns
 // no counter of its own. Every observable signal it produces — a failed
@@ -178,7 +178,7 @@ func New(opts Options) (*Client, error) {
 	}, nil
 }
 
-// Endpoint is the fully qualified chat.completions url.
+// Endpoint is the fully qualified /v1/chat/completions url.
 func (c *Client) Endpoint() string { return c.endpoint }
 
 // HTTPClient exposes the pooled client to the request layer.

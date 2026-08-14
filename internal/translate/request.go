@@ -7,7 +7,7 @@ import (
 )
 
 // BuildOptions carries everything BuildChatRequest needs to assemble the
-// chat.completions request that goes upstream. Messages and ToolsRaw are
+// /v1/chat/completions request that goes upstream. Messages and ToolsRaw are
 // taken as given rather than derived from Request here: by the time this
 // runs, Messages is already the renderer's output and ToolsRaw is whatever
 // the caller decided the live tool set is, and neither decision belongs to
@@ -24,7 +24,7 @@ type BuildOptions struct {
 	Stream   bool
 }
 
-// BuildChatRequest assembles the chat.completions request this service
+// BuildChatRequest assembles the /v1/chat/completions request this service
 // sends upstream from a Responses request plus its already-rendered
 // history.
 //
@@ -39,7 +39,7 @@ type BuildOptions struct {
 //     chat_template_kwargs in particular is known to change model
 //     behaviour, so its bytes must reach the engine exactly as sent.
 //     Temperature, TopP, ParallelToolCalls and User are real
-//     chat.completions parameters, not Responses-only bookkeeping: the
+//     /v1/chat/completions parameters, not Responses-only bookkeeping: the
 //     response object this service later builds echoes whatever the
 //     caller asked for on these regardless of whether generation ever saw
 //     them, so silently dropping them here would leave a response
@@ -47,13 +47,13 @@ type BuildOptions struct {
 //   - Already spent before this call: Input and Instructions are the
 //     source material the history renderer already turned into Messages;
 //     forwarding them again here would resend the same content under a
-//     field chat.completions does not have.
-//   - Responses-API bookkeeping with no chat.completions meaning:
+//     field /v1/chat/completions does not have.
+//   - Responses-API bookkeeping with no /v1/chat/completions meaning:
 //     PreviousResponseID, Conversation, Store and Background describe how
 //     THIS service threads and persists a turn, not anything about the
 //     model call itself; Metadata and Truncation are Responses-object
 //     concepts (arbitrary tags on the stored response, and an
-//     API-managed context-truncation strategy) that chat.completions has
+//     API-managed context-truncation strategy) that /v1/chat/completions has
 //     no field for. Include controls what this service attaches to its
 //     OWN output items after the model has already answered (see
 //     ResponseRequest.WantsReasoningEncryptedContent) and has no upstream
@@ -126,7 +126,7 @@ func BuildChatRequest(opts BuildOptions) (*ChatRequest, error) {
 
 // textFormat pulls the format object out of a Responses text field
 // (`{"format": {...}, ...}`) so BuildChatRequest can relocate it onto
-// response_format, the chat.completions field for the same concept. Only
+// response_format, the /v1/chat/completions field for the same concept. Only
 // the field is relocated; its own bytes are returned exactly as decoded,
 // never re-marshalled from a rebuilt value, so key order inside the format
 // object survives. A missing, empty or non-object text field reports false

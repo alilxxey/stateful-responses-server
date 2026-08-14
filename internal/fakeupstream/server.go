@@ -1,5 +1,5 @@
 // Package fakeupstream is a scriptable stand-in for an OpenAI-compatible
-// chat.completions backend. It answers every request purely from a
+// /v1/chat/completions backend. It answers every request purely from a
 // pre-registered script keyed by the request's own "model" field, so a
 // caller gets the same behaviour on every run: no live model, no network
 // dependency, no ordering left to chance.
@@ -54,7 +54,7 @@ type Timing struct {
 // [200,300), is a success: Chunks answers a streaming call, Completion a
 // non-streaming one, picked by the request's own "stream" field. Any other
 // Status is answered with that status and StatusBody verbatim, for both
-// call shapes alike — a real chat.completions upstream returns an ordinary
+// call shapes alike — a real /v1/chat/completions upstream returns an ordinary
 // JSON error body even for a request that asked to stream, never a partial
 // SSE response, so this fake does the same.
 //
@@ -110,7 +110,7 @@ type Request struct {
 	Auth   string
 }
 
-// Server is a scriptable chat.completions double. The zero value is not
+// Server is a scriptable /v1/chat/completions double. The zero value is not
 // usable; construct one with New or Default. All methods are safe to call
 // concurrently, including ServeHTTP, since a caller under test may issue
 // several calls at once.
@@ -262,7 +262,7 @@ func writeJSONError(w http.ResponseWriter, status int, body string) {
 	io.WriteString(w, body)
 }
 
-// ServeHTTP answers exactly one chat.completions call: it records the
+// ServeHTTP answers exactly one /v1/chat/completions call: it records the
 // request, rejects a wrong method or path loudly, advances the named
 // model's Scenario by one call, and writes whatever the resulting Step
 // scripts. Recording happens before any of those checks can fail, so a
@@ -354,7 +354,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // notFoundBody is the JSON error envelope for a model nobody registered,
-// shaped like a real chat.completions 404 so a caller's own error
+// shaped like a real /v1/chat/completions 404 so a caller's own error
 // classifier sees the same fields it would against a live backend. model
 // is JSON-escaped rather than interpolated raw, since it comes straight
 // from the caller's own request body.

@@ -432,7 +432,7 @@ func TestCompleteStatus300IsClassifiedNotSucceeded(t *testing.T) {
 // side: every other success test in this file uses exactly 200, so a
 // mutation narrowing the range to that one literal status would survive
 // them all. 201 exercises a real, meaningfully different 2xx a
-// chat.completions-shaped upstream could plausibly send (a proxy or
+// /v1/chat/completions-shaped upstream could plausibly send (a proxy or
 // gateway echoing its own "created" semantics) rather than an arbitrary
 // number chosen only to sit inside the range.
 func TestCompleteNonStandard2xxIsStillSuccess(t *testing.T) {
