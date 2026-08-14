@@ -223,24 +223,41 @@ func run() error {
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), cfg.DrainTimeout)
 	defer cancelDrain()
 
-	// Streams, detached persistence goroutines, and any in-flight
-	// maintenance tick are drained concurrently, each against the full
-	// drainCtx budget rather than splitting it: they bound three different
-	// things (an open SSE connection, a turn's own store write already
-	// running in the background after its handler returned, and a
-	// reaper/partition/retention sweep already in flight) and none should
-	// be shortchanged by however long the others happen to take. Folding
-	// jobRunner.Drain in here - rather than an unconditional wait sitting
-	// ahead of the HTTP listeners closing below - is what keeps a wedged
-	// tick from delaying public.Shutdown/admin.Shutdown past this same
-	// bounded window: the listeners now close promptly once drainCtx
-	// expires (or all three finish early), not after however long an
-	// unbounded job wait happens to take.
+	// Streams and detached persistence are drained in that ORDER, on one
+	// goroutine, not as two independent siblings: a stream is a PRODUCER of
+	// persistence work, not an unrelated concern that happens to share a
+	// deadline with it. terminate() calls schedulePersist (or, for a
+	// replayable outcome, persistTurnOutcomeSync directly) while the stream
+	// still holds its own gate slot, so nothing has necessarily been
+	// scheduled yet at the instant shutdown begins - only once streams.Drain
+	// has actually returned (every stream finished, or drainCtx gave up on
+	// the ones that had not) has every persistence goroutine a draining
+	// stream might still schedule actually been launched. Running the two
+	// concurrently, as siblings on the same WaitGroup, let DrainPersistence
+	// take its first sample - active <= 0 - before any of that scheduling
+	// had happened, so it would report "0 abandoned" for work that had not
+	// been scheduled yet, not work that had genuinely finished; the
+	// persistence half of the story never gets a second sample after that
+	// once shutdown proceeds past this block, so a persist_abandoned_total
+	// of 0 asserted nothing at all. Composing them sequentially here, both
+	// still bounded by the one drainCtx budget (DrainPersistence gets
+	// whatever remains of it once streams.Drain returns, never a fresh
+	// window of its own), is what makes DrainPersistence's own first sample
+	// mean "nothing left to wait for" rather than "nothing has been
+	// scheduled yet".
+	//
+	// jobRunner has no such relationship to either: a maintenance tick is
+	// never scheduled BY a request or a stream, so its own drain stays a
+	// true sibling, run concurrently with the streams-then-persistence pair
+	// rather than folded into their sequence.
 	var abandonedStreams, abandonedPersist, abandonedJobs int64
 	var drainWG sync.WaitGroup
-	drainWG.Add(3)
-	go func() { defer drainWG.Done(); abandonedStreams = streams.Drain(drainCtx) }()
-	go func() { defer drainWG.Done(); abandonedPersist = server.DrainPersistence(drainCtx) }()
+	drainWG.Add(2)
+	go func() {
+		defer drainWG.Done()
+		abandonedStreams = streams.Drain(drainCtx)
+		abandonedPersist = server.DrainPersistence(drainCtx)
+	}()
 	go func() { defer drainWG.Done(); abandonedJobs = jobRunner.Drain(drainCtx) }()
 	drainWG.Wait()
 

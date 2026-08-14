@@ -32,6 +32,8 @@ import (
 	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
+	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
 )
 
@@ -361,4 +363,139 @@ func TestStreamsDrainReportsAbandonedStreamStillOpenAtDeadline(t *testing.T) {
 		t.Fatal("createStreaming already returned before Drain's own deadline expired: the abandonment this test claims to prove never actually happened")
 	default:
 	}
+}
+
+// drainOrderStore delays SetResponseStatus by a fixed, generous window -
+// long enough for this test's own drain goroutine to start polling while
+// persistTurnOutcomeSync's synchronous write is still in flight, well
+// before the stream's own gate slot is released - and then blocks
+// PutPrefixBlob, the write schedulePersist goes on to launch once
+// persistTurnOutcomeSync has succeeded, until released. The two together
+// give a test a genuinely mid-flight stream (StreamGate slot still held)
+// immediately followed by a genuinely mid-flight detached persistence
+// goroutine (PutPrefixBlob still blocked), each observable rather than
+// assumed.
+type drainOrderStore struct {
+	*store.Postgres
+	statusDelay time.Duration
+	blobReached chan struct{}
+	blobRelease chan struct{}
+	once        sync.Once
+}
+
+func (d *drainOrderStore) SetResponseStatus(ctx context.Context, ownerID, id string, upd store.StatusUpdate) error {
+	time.Sleep(d.statusDelay)
+	return d.Postgres.SetResponseStatus(ctx, ownerID, id, upd)
+}
+
+func (d *drainOrderStore) PutPrefixBlob(ctx context.Context, blob store.PrefixBlob) error {
+	d.once.Do(func() { close(d.blobReached) })
+	<-d.blobRelease
+	return d.Postgres.PutPrefixBlob(ctx, blob)
+}
+
+// TestShutdownDrainsStreamsBeforePersistenceSoScheduledWorkIsObserved is
+// I13/I20's own reproduction: a stream is a PRODUCER of detached
+// persistence work, not an unrelated concern that merely shares a drain
+// deadline with it - terminate() calls schedulePersist while the stream
+// still holds its own gate slot, so persistence a still-finishing stream
+// is ABOUT to schedule cannot be told apart, by a drain that samples too
+// early, from persistence that will never be scheduled at all. This drains
+// streams and persistence in exactly the sequence cmd/server's own run()
+// now composes them - one goroutine, streams first, persistence bounded by
+// whatever remains of the shared drainCtx afterward - against a stream
+// genuinely still open when the drain starts and a detached savePrefix
+// goroutine genuinely still running (PutPrefixBlob blocked) once it stops
+// being open, and requires both facts to be independently proven, not
+// merely the final counts to come out zero: a drain that sampled
+// persistence before it was ever scheduled would ALSO report zero
+// abandoned, for the wrong reason entirely, so the meaningful assertion is
+// that the drain pair provably cannot finish before the still-running
+// goroutine this test controls is released.
+func TestShutdownDrainsStreamsBeforePersistenceSoScheduledWorkIsObserved(t *testing.T) {
+	db := testpg.Open(t)
+	st := &drainOrderStore{
+		Postgres:    db.Store,
+		statusDelay: 500 * time.Millisecond,
+		blobReached: make(chan struct{}),
+		blobRelease: make(chan struct{}),
+	}
+	up := newFakeUpstream(t, fakeupstream.Default().ServeHTTP)
+	srv := newIntegrationServer(t, st, up)
+
+	hs := httptest.NewServer(srv.Handler())
+	t.Cleanup(hs.Close)
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		body := fmt.Sprintf(`{"model":%q,"store":true,"stream":true,"input":[{"role":"user","content":"drain order probe"}]}`, fakeupstream.ModelText)
+		req, err := http.NewRequest(http.MethodPost, hs.URL+"/v1/responses", strings.NewReader(body))
+		if err != nil {
+			t.Errorf("build request: %v", err)
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+testBearer)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Errorf("request: %v", err)
+			return
+		}
+		defer res.Body.Close()
+		io.Copy(io.Discard, res.Body)
+	}()
+
+	// The stream's own gate slot cannot be released until persistTurnOutcomeSync's
+	// synchronous SetResponseStatus call returns, and that is deliberately
+	// stalled by statusDelay above: this is guaranteed to observe the
+	// stream still genuinely open, not merely likely to.
+	waitFor(t, func() bool { return srv.Streams().Active() == 1 })
+
+	srv.BeginShutdown()
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type drainResult struct{ streams, persist int64 }
+	resultCh := make(chan drainResult, 1)
+	go func() {
+		// Exactly cmd/server's own composition: persistence is drained only
+		// once streams have been, both against the one shared budget.
+		var r drainResult
+		r.streams = srv.Streams().Drain(drainCtx)
+		r.persist = srv.DrainPersistence(drainCtx)
+		resultCh <- r
+	}()
+
+	select {
+	case <-st.blobReached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PutPrefixBlob was never reached: schedulePersist never ran, so this test proves nothing about draining it")
+	}
+
+	// At the exact instant the detached goroutine has reached its own
+	// store call and blocked there, persist.active is provably still
+	// nonzero (PutPrefixBlob has not returned), so DrainPersistence cannot
+	// have sampled active<=0 yet under any correct implementation; the
+	// drain pair above can therefore not have finished. A composition that
+	// samples persistence before streams have been drained could reach
+	// this same instant having already returned 0 abandoned - for a
+	// stream not yet even released - which is exactly the false "nothing
+	// to wait for" this test exists to rule out.
+	select {
+	case r := <-resultCh:
+		t.Fatalf("the drain pair already finished (streams=%d persist=%d) while the scheduled persistence goroutine was still blocked in its own store call: persistence must be drained only after streams have been, so it can see work a still-finishing stream schedules", r.streams, r.persist)
+	default:
+	}
+
+	close(st.blobRelease)
+
+	r := <-resultCh
+	if r.streams != 0 {
+		t.Fatalf("abandoned streams = %d, want 0: the stream itself finished well inside the drain deadline", r.streams)
+	}
+	if r.persist != 0 {
+		t.Fatalf("abandoned persist goroutines = %d, want 0: DrainPersistence must wait for a goroutine schedulePersist already launched, not merely notice it existed after the fact", r.persist)
+	}
+
+	<-reqDone
 }
