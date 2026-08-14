@@ -130,6 +130,20 @@ var (
 		Help:      "Clients that went away before the terminating event.",
 	})
 
+	// ShutdownRefusalsTotal is the one signal that separates the shutdown
+	// refusal from the degraded-start 503 (internal/api's errServiceUnavailable):
+	// on the wire the two are deliberately near-identical opaque 503s, since
+	// an unauthenticated caller reaching either must not be able to
+	// fingerprint which pod-lifecycle condition produced it, but an operator
+	// watching a 503 spike still needs to tell "this pod is draining" from
+	// "this pod's database has not connected yet" apart. This counter only
+	// ever moves for the former.
+	ShutdownRefusalsTotal = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "shutdown_refusals_total",
+		Help:      "Requests refused because this pod has begun shutting down.",
+	})
+
 	// LateRequestStateWriteTotal's "field" values are the RequestStateField*
 	// constants in phases.go. A write here means some goroutine tried to set
 	// a per-request field after accessLog had already sealed and read that

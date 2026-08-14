@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/translate"
 )
 
@@ -103,23 +104,37 @@ func writeTooManyStreams(w http.ResponseWriter, retryAfter string) {
 }
 
 // writeShuttingDown deliberately shares {type: server_error, code:
-// server_error} with writeInternal rather than carrying a code of its own:
-// the closed vocabulary above (CodeInvalidRequest, CodeInvalidAPIKey,
-// CodeNotFound, CodeRateLimitExceeded, CodeServerError) has no member that
-// fits a pod refusing work because it is about to exit - rate_limit_exceeded
-// already names a distinct, real condition (writeTooManyStreams, a caller
-// that could get in if it waited for a slot rather than a pod that will
-// never open one) and reusing it here would make the two indistinguishable
-// to a client that does treat them differently. Inventing a new code
-// instead would make a strict client that switches on this closed enum fail
-// to classify the response at all - worse than answering with the nearest
-// existing member. The distinction a client that does care can still make
-// lives one level up, in what the closed enum does not have to carry twice:
-// the 503 status itself, which HTTP already defines as temporary and
-// retryable where a bare 500 is not, plus Retry-After naming how long.
+// server_error} with errServiceUnavailable's own degraded-start 503 rather
+// than carrying a code of its own: the closed vocabulary above
+// (CodeInvalidRequest, CodeInvalidAPIKey, CodeNotFound, CodeRateLimitExceeded,
+// CodeServerError) still has no member that fits a pod refusing work
+// because it is about to exit - rate_limit_exceeded already names a
+// distinct, real condition (writeTooManyStreams, a caller that could get in
+// if it waited for a slot rather than a pod that will never open one) and
+// reusing it here would make the two indistinguishable to a client that
+// does treat them differently, and inventing a new member would make a
+// strict client that switches on this closed enum fail to classify the
+// response at all - worse than answering with the nearest existing member.
+//
+// What used to also match errServiceUnavailable's shape was its own literal
+// wording - "shutting down and is not accepting new requests" - and that,
+// unlike the shared code, was a genuine problem: shutdownGate runs ahead of
+// ownerFor on purpose (see that function's own doc comment), so any
+// unauthenticated caller could read this pod's lifecycle state straight off
+// the wire, a free readiness oracle on a port whose own stated policy is
+// that nothing revealing internals is reachable pre-auth. The message below
+// is opaque instead, matching writeInternal's own "deliberately opaque"
+// precedent, and Connection: close is set - the correct instruction to any
+// client or proxy either way, since this connection will not be reused, but
+// specifically NOT set on the degraded-start 503, which is why it is a weak
+// but genuine, machine-readable half of the distinction an operator's own
+// dashboard cannot get from the body alone. The strong half is
+// ShutdownRefusalsTotal, which only this function increments.
 func writeShuttingDown(w http.ResponseWriter) {
+	obs.ShutdownRefusalsTotal.Inc()
+	w.Header().Set("Connection", "close")
 	w.Header().Set("Retry-After", "5")
 	WriteError(w, http.StatusServiceUnavailable,
-		"The server is shutting down and is not accepting new requests.",
+		"The server is not able to process this request right now. Retry shortly.",
 		ErrorTypeServer, CodeServerError)
 }
