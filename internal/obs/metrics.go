@@ -43,12 +43,21 @@ var (
 
 // Request and stream contract.
 var (
-	// OverheadSeconds is the headline metric: wall time minus upstream time,
-	// split by phase so a regression points at its own code path.
+	// OverheadSeconds is the headline metric: wall time by phase, split so
+	// a regression points at its own code path. Every phase except emit
+	// excludes upstream time. emit is the one exception, and only on the
+	// streaming path: it necessarily includes the wait for each upstream
+	// frame, since a stream has no single blocking call to time apart from
+	// one that arrives a frame at a time (see create_stream.go's own
+	// StartPhase call site for why). Reading phase="emit" as this
+	// service's own cost reads a slow model as a slow server;
+	// ChunkCPUSeconds is what isolates the per-chunk translation cost
+	// alone, independent of that wait, and is what a "server-owned
+	// latency" panel or alert should read instead.
 	OverheadSeconds = factory.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: Namespace,
 		Name:      "overhead_seconds",
-		Help:      "Server time excluding upstream time, by phase.",
+		Help:      "Server-side wall time by phase. phase=\"emit\" on the streaming path includes upstream generation time; see chunk_cpu_seconds for that path's own server-only cost.",
 		Buckets:   overheadBuckets,
 	}, []string{"phase", "streaming"})
 
@@ -176,6 +185,35 @@ func init() {
 	LateRequestStateWriteTotal.WithLabelValues(RequestStateFieldStreaming).Add(0)
 }
 
+// terminationReasons lists every Termination* constant once, for the
+// pre-creation loop below - the same reason jobKinds exists for the jobs_*
+// family further down this file.
+var terminationReasons = []string{
+	TerminationCompleted, TerminationFailed, TerminationIncomplete, TerminationUnknown,
+	TerminationRejectedOverLimit, TerminationShutdownDeadline, TerminationClientDisconnect,
+	TerminationUpstreamError, TerminationTimeout,
+}
+
+// init pre-creates every Termination* child of StreamTerminationsTotal at 0,
+// for the same reason the LateRequestStateWriteTotal init above does: a
+// *Vec with no child yet observed is entirely absent from a Gather pass, so
+// "this reason has never fired" and "nothing reads this metric any more"
+// would otherwise be the same invisible absence to a caller checking one
+// reason in isolation. TerminationCompleted fires on essentially every real
+// workload and would end up on the wire on its own regardless, but that is
+// exactly the trap: a *Vec family kept alive by ONE sibling reads as
+// "present" to a check that only looks at the family, which is what let
+// the acceptance gate's own reason-scoped zero-checks pass identically
+// whether TerminationFailed/TerminationIncomplete/TerminationClientDisconnect's
+// own increment sites existed or had been deleted. Pre-creating every
+// reason here, not only the three the gate happens to check today, is what
+// makes that distinguishable for any reason this vocabulary ever gains.
+func init() {
+	for _, reason := range terminationReasons {
+		StreamTerminationsTotal.WithLabelValues(reason).Add(0)
+	}
+}
+
 // Conversations, history and prefix reuse.
 var (
 	HistoryDepth = factory.NewHistogramVec(prometheus.HistogramOpts{
@@ -199,12 +237,18 @@ var (
 		Buckets:   ratioBuckets,
 	})
 
-	// PromptHashMismatchTotal is strictly zero in a healthy system: a non-zero
-	// rate means prompt rendering is not deterministic.
+	// PromptHashMismatchTotal is strictly zero in a healthy system. It does
+	// not compare against a fresh rebuild from items - rebuildFromPrefix
+	// never calls that path at all - it compares the prefix chain's own
+	// reconstructed bytes (snapshot plus every delta, decompressed and
+	// concatenated) against the hash the chain's OWN head blob recorded at
+	// write time. A non-zero rate means that specific comparison disagreed:
+	// a lost or corrupted delta, or a wrong parent in the chain, not a
+	// claim that history reconstruction is non-deterministic.
 	PromptHashMismatchTotal = factory.NewCounter(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Name:      "prompt_hash_mismatch_total",
-		Help:      "Stored prefix hash disagreeing with a full rebuild.",
+		Help:      "Reconstructed prefix chain disagreeing with the hash its own head blob recorded.",
 	})
 )
 

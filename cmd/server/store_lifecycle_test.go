@@ -115,6 +115,6 @@ func assertReadyz(t *testing.T, readiness *obs.Readiness, want int) {
 
 func readyzCode(readiness *obs.Readiness) int {
 	rec := httptest.NewRecorder()
-	obs.AdminHandler(readiness).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	obs.AdminHandler(readiness, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	return rec.Code
 }

@@ -469,11 +469,17 @@ const unknownToolCallItem = `{"type":"custom_tool_call","call_id":"call_unknown_
 // completed turn's own output, and the drift counter this deployment would
 // alert on actually moved. The counter is read by an exact delta rather than
 // merely "moved upward at all" - decodeCreate observes this exact item once
-// while parsing the request, and openTurn's own render observes it again
-// while building the turn's prompt, so a single unmodelled item in one
-// request reliably contributes exactly two, and a test that only checked
-// "greater than before" would not notice either half of that going silent
-// on its own.
+// while parsing the request, the one place this metric counts a genuine
+// arrival (see persist.go's openTurn, which deliberately leaves its own
+// render-time OnUnknownItem unwired to this counter so re-rendering the
+// same item within the same request, or replaying it on a later cold
+// rebuild, cannot inflate an arrival-rate signal with no new arrival behind
+// it), so a single unmodelled item in one request contributes exactly one,
+// and a test that only checked "greater than before" would not notice that
+// count drifting from what an operator's own rate comparison depends on.
+// "custom_tool_call" is itself outside obs's own bounded item-type
+// vocabulary (see obs.CountUnknownItemType), so it is read back under the
+// bounded "other" label, not its own raw string.
 func TestUnknownInputItemNeverFails(t *testing.T) {
 	db := testpg.Open(t)
 	fake := fakeupstream.Default()
@@ -481,7 +487,7 @@ func TestUnknownInputItemNeverFails(t *testing.T) {
 	s := newIntegrationServer(t, db.Store, up)
 	h := s.Handler()
 
-	labels := map[string]string{"type": "custom_tool_call"}
+	labels := map[string]string{"type": "other"}
 	before := obstest.CounterValue(t, "unknown_item_type_total", labels)
 
 	body := fmt.Sprintf(`{"model":%q,"store":true,"stream":true,"input":[{"role":"user","content":"mixed input probe"},%s]}`,
@@ -500,8 +506,8 @@ func TestUnknownInputItemNeverFails(t *testing.T) {
 	terminal := decodeResponse(t, terminator)
 
 	after := obstest.CounterValue(t, "unknown_item_type_total", labels)
-	if after != before+2 {
-		t.Fatalf("unknown_item_type_total{type=custom_tool_call} moved by %v, want exactly 2 (once from decoding the request, once from rendering the turn's own prompt)",
+	if after != before+1 {
+		t.Fatalf("unknown_item_type_total{type=other} moved by %v, want exactly 1 (one arrival, counted once at decode time)",
 			after-before)
 	}
 

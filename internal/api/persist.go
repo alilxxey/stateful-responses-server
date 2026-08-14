@@ -271,8 +271,16 @@ func (s *Server) openTurn(ctx context.Context, ownerID, bearer string, req *crea
 	historyEmpty := len(history.Messages) == 0
 
 	opts := translate.RenderOptions{
-		OnUnknownRole:   obs.CountUnknownRole,
-		OnUnknownItem:   obs.CountUnknownItemType,
+		OnUnknownRole: obs.CountUnknownRole,
+		// OnUnknownItem is deliberately left unwired here: decodeCreate's
+		// own ParseInput call (create.go) already counts every unmodelled
+		// item in req.InputItems exactly once, at the moment it parses the
+		// request's own JSON. That is the one true "arrival" this metric
+		// means to track (see UnknownItemTypeTotal's own doc comment on
+		// the rate comparison it exists for); this render walks the same
+		// items again to build the outgoing prompt, and a second increment
+		// here for the identical item on the identical request would only
+		// double the count without a second arrival to justify it.
 		OnUnknownCallID: obs.CountUnknownCallID,
 	}
 	if historyEmpty {
@@ -675,7 +683,20 @@ func (s *Server) savePrefix(ctx context.Context, t *turn, assistantMessages []tr
 		}
 	}
 
-	obs.ObservePrefixReuse(fullLen, t.History.ReusedBytes)
+	// A root turn (t.History.ParentResponseID nil, the same test savePrefix
+	// already uses above to pick snapshot over delta) has no prefix to
+	// reuse by construction: ReusedBytes is 0 not because caching failed
+	// but because there was nothing yet to cache against. Recording it
+	// anyway would land in the histogram's le=0 bucket next to a genuine
+	// cache miss on a follow-up turn, making the two indistinguishable in
+	// a conversation-heavy workload's own share-at-zero reading. Skipping
+	// it here matches ObservePrefixReuse's own zero-denominator skip: it
+	// already treats "nothing measured yet" as a different claim from
+	// "nothing reused", and a root turn is exactly that same case on the
+	// numerator side instead of the denominator.
+	if t.History.ParentResponseID != nil {
+		obs.ObservePrefixReuse(fullLen, t.History.ReusedBytes)
+	}
 
 	return st.PutPrefixBlob(ctx, store.PrefixBlob{
 		ResponseID: t.ID,

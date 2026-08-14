@@ -398,6 +398,20 @@ func TestMetricsGate(t *testing.T) {
 		requireHistogramHasSamples(t, families, "cached_tokens_ratio", nil)
 	})
 
+	t.Run("connection pool", func(t *testing.T) {
+		// Read by value, not merely by family presence: db_pool_max_connections
+		// is a bare Gauge, registered whether or not anything ever publishes
+		// to it, so a family that only ever reads 0 would pass a
+		// presence-only check identically to one genuinely reporting the
+		// pool's own ceiling. db_pool_connections has no fixed value this
+		// gate can pin down (the workload's own concurrency decides how many
+		// connections end up acquired), so "total" reading at least 1 after
+		// a full workload of real store traffic is what distinguishes a
+		// published gauge from one nothing ever calls Set on.
+		requireCounterAtLeast(t, families, "db_pool_max_connections", nil, 1)
+		requireCounterAtLeast(t, families, "db_pool_connections", map[string]string{"state": "total"}, 1)
+	})
+
 	t.Run("late request state writes", func(t *testing.T) {
 		// A nonzero reading means some goroutine tried to set a
 		// per-request field after that request's own state had already
@@ -423,7 +437,11 @@ func TestMetricsGate(t *testing.T) {
 	})
 
 	t.Run("spec drift", func(t *testing.T) {
-		requireCounterMoved(t, families, "unknown_item_type_total", map[string]string{"type": "custom_tool_call"})
+		// "custom_tool_call" is outside obs's own bounded item-type
+		// vocabulary (see obs.CountUnknownItemType), so the Python suite's
+		// unmodelled-item probe is read back under the bounded "other"
+		// label, not its own raw string.
+		requireCounterMoved(t, families, "unknown_item_type_total", map[string]string{"type": "other"})
 		requireCounterMoved(t, families, "items_written_total", map[string]string{"type": "message"})
 	})
 

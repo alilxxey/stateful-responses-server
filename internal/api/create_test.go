@@ -225,6 +225,37 @@ func TestDecodeCreateAcceptsValidBodyAndMarksStoreStreamingAndItems(t *testing.T
 	}
 }
 
+// TestDecodeCreateTimesValidatePhaseAsUnsetNotFalse is
+// TestOwnerForTimesAuthPhaseAsUnsetNotFalse's decodeCreate counterpart: the
+// validate phase starts before the body is decoded, so its own Timer is
+// constructed not knowing streaming-ness either, even though decodeCreate
+// determines the real answer moments later, further down the same call.
+// The observation must still land under streaming=unset, because
+// StartPhaseUnset fixes the label at construction time, not at Stop time.
+func TestDecodeCreateTimesValidatePhaseAsUnsetNotFalse(t *testing.T) {
+	s := New(Deps{MaxRequestBytes: 1 << 20})
+	body := `{"model":"gpt-mini","store":false,"stream":true,"input":"hi"}`
+	req, _ := decodeCreateRequest(body)
+
+	unsetBefore := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseValidate, "streaming": obs.Unset})
+	falseBefore := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseValidate, "streaming": "false"})
+	trueBefore := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseValidate, "streaming": "true"})
+
+	if _, apiErr := s.decodeCreate(req); apiErr != nil {
+		t.Fatalf("decodeCreate(...) apiErr = %+v, want nil", apiErr)
+	}
+
+	if got := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseValidate, "streaming": obs.Unset}); got != unsetBefore+1 {
+		t.Fatalf("overhead_seconds{phase=validate,streaming=unset} count = %d, want %d", got, unsetBefore+1)
+	}
+	if got := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseValidate, "streaming": "false"}); got != falseBefore {
+		t.Fatalf("overhead_seconds{phase=validate,streaming=false} count changed from %d to %d, want unchanged", falseBefore, got)
+	}
+	if got := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseValidate, "streaming": "true"}); got != trueBefore {
+		t.Fatalf("overhead_seconds{phase=validate,streaming=true} count changed from %d to %d, want unchanged: this request's own body was decoded as stream:true, but the Timer's label was already fixed at unset before that was known", trueBefore, got)
+	}
+}
+
 // TestDecodeCreateDefaultsStoreToTrue pins Stateful()'s documented default
 // (store omitted means stateful) all the way through markStore, against an
 // independent literal rather than by re-reading translate.ResponseRequest's
@@ -270,17 +301,22 @@ func TestDecodeCreateStoreStreamingStayUnsetOnUnparsableBody(t *testing.T) {
 // TestDecodeCreateWiresUnknownItemTypeMetric proves this layer actually owns
 // the drift callback translate.ParseOptions exposes: an input item of a type
 // translate does not model must be counted through obs.UnknownItemTypeTotal,
-// not silently dropped. It reads the metric by delta, since the registry is
-// process-global and shared with every other test in this package. It calls
-// decodeCreate directly because the assertion needs InputItems, which the
-// handler's own response never exposes.
+// not silently dropped. futureType is deliberately client-chosen and never
+// in obs's own known-item-type vocabulary, so the metric label it produces
+// is the bounded "other", not futureType itself (see obs.CountUnknownItemType);
+// InputItems keeps futureType verbatim regardless, since bounding is a
+// label-cardinality concern for the metric only, never a rewrite of the
+// item translate itself parsed and stored. It reads the metric by delta,
+// since the registry is process-global and shared with every other test in
+// this package. It calls decodeCreate directly because the assertion needs
+// InputItems, which the handler's own response never exposes.
 func TestDecodeCreateWiresUnknownItemTypeMetric(t *testing.T) {
 	s := New(Deps{MaxRequestBytes: 1 << 20})
 	const futureType = "future_tool_result_v9"
 	body := fmt.Sprintf(`{"model":"m","input":[{"type":%q,"payload":"opaque"}]}`, futureType)
 	req, _ := decodeCreateRequest(body)
 
-	labels := map[string]string{"type": futureType}
+	labels := map[string]string{"type": "other"}
 	before := obstest.CounterValue(t, "unknown_item_type_total", labels)
 
 	got, apiErr := s.decodeCreate(req)
@@ -293,8 +329,8 @@ func TestDecodeCreateWiresUnknownItemTypeMetric(t *testing.T) {
 
 	after := obstest.CounterValue(t, "unknown_item_type_total", labels)
 	if after != before+1 {
-		t.Fatalf("unknown_item_type_total{type=%s} = %v, want %v: decodeCreate must wire translate.ParseOptions.OnUnknownType",
-			futureType, after, before+1)
+		t.Fatalf("unknown_item_type_total{type=other} = %v, want %v: decodeCreate must wire translate.ParseOptions.OnUnknownType",
+			after, before+1)
 	}
 }
 
@@ -465,6 +501,34 @@ func TestOwnerForAcceptsValidCredentialAndMarksOwner(t *testing.T) {
 	gotOwner, gotBearer := st.ownerSnapshot()
 	if gotOwner != "owner-1" || gotBearer != goodBearer {
 		t.Fatalf("ownerSnapshot() = (%q, %q), want (%q, %q)", gotOwner, gotBearer, "owner-1", goodBearer)
+	}
+}
+
+// TestOwnerForTimesAuthPhaseAsUnsetNotFalse proves ownerFor's own StartPhase
+// call site actually uses StartPhaseUnset, not a call site that compiles
+// but still hardcodes false: authentication runs before the body is read,
+// so nothing about this request's own streaming-ness is knowable yet, and
+// a request driven through the real handler, not a bare Timer, is what
+// proves the wiring rather than the primitive alone.
+func TestOwnerForTimesAuthPhaseAsUnsetNotFalse(t *testing.T) {
+	s := newAuthedTestServer(t, 0)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set("Authorization", "Bearer "+goodBearer)
+	rec := httptest.NewRecorder()
+
+	unsetBefore := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseAuth, "streaming": obs.Unset})
+	falseBefore := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseAuth, "streaming": "false"})
+
+	if _, _, ok := s.ownerFor(rec, req); !ok {
+		t.Fatalf("ownerFor(...) ok = false, want true (body=%s)", rec.Body.String())
+	}
+
+	if got := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseAuth, "streaming": obs.Unset}); got != unsetBefore+1 {
+		t.Fatalf("overhead_seconds{phase=auth,streaming=unset} count = %d, want %d", got, unsetBefore+1)
+	}
+	if got := obstest.HistogramCount(t, "overhead_seconds", map[string]string{"phase": obs.PhaseAuth, "streaming": "false"}); got != falseBefore {
+		t.Fatalf("overhead_seconds{phase=auth,streaming=false} count changed from %d to %d, want unchanged: auth must not report a false answer it never actually determined", falseBefore, got)
 	}
 }
 

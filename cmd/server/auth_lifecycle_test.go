@@ -111,7 +111,7 @@ func TestBuildAuthenticatorPropagatesConstructionError(t *testing.T) {
 // overall status flipped.
 func readyzBody(readiness *obs.Readiness) (int, string) {
 	rec := httptest.NewRecorder()
-	obs.AdminHandler(readiness).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	obs.AdminHandler(readiness, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	return rec.Code, rec.Body.String()
 }
 

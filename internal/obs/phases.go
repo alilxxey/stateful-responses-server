@@ -3,6 +3,8 @@ package obs
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -11,10 +13,17 @@ import (
 // actually moves through them: authenticate, validate the request shape,
 // replay or rebuild conversation history, reuse or render a stored prefix,
 // translate the upstream response, emit it to the client, and persist the
-// result afterward. Together they are meant to account for the request's
-// full server-side cost outside upstream time, so a regression in any one
-// of them shows up as that phase's own series growing rather than as an
-// unexplained rise in a single combined number.
+// result afterward. Six of the seven are timed by a real StartPhase call
+// site and together account for the request's own server-side cost outside
+// upstream time (emit's own exception is OverheadSeconds' own doc comment,
+// not this one). PhasePrefix is the seventh: no call site times it today -
+// prefix assembly happens inside resolveHistory's own rebuildFromPrefix
+// call, folded into PhaseHistory's own observation - so
+// overhead_seconds{phase="prefix"} never appears on the wire. It stays
+// named here rather than removed so a future caller that DOES split prefix
+// assembly out of the history phase has a constant to time it under
+// instead of inventing its own literal beside this block; a panel or query
+// built against phase="prefix" today will read as absent, not zero.
 const (
 	PhaseAuth      = "auth"
 	PhaseValidate  = "validate"
@@ -117,7 +126,11 @@ const (
 // every overhead observation lands under the same two labels regardless
 // of how it was timed.
 func ObserveOverhead(phase string, streaming bool, d time.Duration) {
-	OverheadSeconds.WithLabelValues(phase, BoolLabel(streaming)).Observe(d.Seconds())
+	observeOverhead(phase, BoolLabel(streaming), d)
+}
+
+func observeOverhead(phase, streaming string, d time.Duration) {
+	OverheadSeconds.WithLabelValues(phase, streaming).Observe(d.Seconds())
 }
 
 // Timer measures one phase of request handling. The phase begins the
@@ -133,7 +146,7 @@ func ObserveOverhead(phase string, streaming bool, d time.Duration) {
 // duration instead of lengthening the phase or recording it a second time.
 type Timer struct {
 	phase     string
-	streaming bool
+	streaming string
 	start     time.Time
 
 	once sync.Once
@@ -144,7 +157,19 @@ type Timer struct {
 // request being timed is a streaming one, mirroring OverheadSeconds' own
 // "streaming" label.
 func StartPhase(phase string, streaming bool) *Timer {
-	return &Timer{phase: phase, streaming: streaming, start: time.Now()}
+	return &Timer{phase: phase, streaming: BoolLabel(streaming), start: time.Now()}
+}
+
+// StartPhaseUnset begins timing phase now, for a phase whose caller has
+// not yet learned whether the request it is timing streams: auth runs
+// before the body is read at all, and validate's own job is what decides
+// the answer, so both start not knowing it. Passing false here, StartPhase's
+// only other option, would misreport a request nobody actually classified
+// as one this service chose, on purpose, to handle the false way - the
+// same reasoning Unset exists for elsewhere in this package (RequestsTotal's
+// "store" label, TTFBSeconds' "streaming" label).
+func StartPhaseUnset(phase string) *Timer {
+	return &Timer{phase: phase, streaming: Unset, start: time.Now()}
 }
 
 // Stop ends the phase and returns its duration. Only the first call stops
@@ -160,7 +185,7 @@ func (t *Timer) Stop() time.Duration {
 	}
 	t.once.Do(func() {
 		t.d = time.Since(t.start)
-		ObserveOverhead(t.phase, t.streaming, t.d)
+		observeOverhead(t.phase, t.streaming, t.d)
 	})
 	return t.d
 }
@@ -267,25 +292,124 @@ func ObserveBlob(kind string, rawLen, compressedLen int) {
 	}
 }
 
+// knownItemTypes, knownRoles and knownHTTPMethods are the closed
+// vocabularies boundedItemType, boundedRole and BoundedHTTPMethod bound a
+// raw value against before it may become a label on
+// unknown_item_type_total{type}, items_written_total{type},
+// unknown_role_total{role} or requests_total{endpoint}'s method half. Each
+// is this service's own small, fixed set - never derived from, or extended
+// by, anything a client sends - so the number of series any of those four
+// metrics can ever reach is fixed at process start regardless of what a
+// caller puts in a request or a raw socket: a value outside its set
+// collapses to boundedOtherLabel, one shared series, instead of minting a
+// new one. item type and role reuse the same values internal/translate's
+// own Item/ChatRole vocabularies use, kept as literals here rather than
+// imported, the same way phases.go already keeps its own copies of
+// wire-facing vocabularies elsewhere in this file; HTTP method reuses
+// net/http's own closed set of nine tokens.
+var (
+	knownItemTypes = map[string]struct{}{
+		"message":              {},
+		"function_call":        {},
+		"function_call_output": {},
+		"reasoning":            {},
+		"item_reference":       {},
+		"unknown":              {},
+	}
+
+	knownRoles = map[string]struct{}{
+		"user":      {},
+		"assistant": {},
+		"system":    {},
+		"developer": {},
+		"tool":      {},
+	}
+
+	knownHTTPMethods = map[string]struct{}{
+		http.MethodGet:     {},
+		http.MethodHead:    {},
+		http.MethodPost:    {},
+		http.MethodPut:     {},
+		http.MethodPatch:   {},
+		http.MethodDelete:  {},
+		http.MethodConnect: {},
+		http.MethodOptions: {},
+		http.MethodTrace:   {},
+	}
+)
+
+// boundedOtherLabel is what a value outside knownItemTypes, knownRoles or
+// knownHTTPMethods collapses to.
+const boundedOtherLabel = "other"
+
+// logOutOfVocabulary is where the raw value an out-of-vocabulary label
+// would otherwise have become goes instead: a log line, not a permanent
+// series. maxLogged bounds it for the same reason the label itself had to
+// be bounded - the identical unbounded string a caller chose as a label
+// value is just as capable of becoming an oversized log line.
+func logOutOfVocabulary(kind, raw string) {
+	if raw == "" {
+		return
+	}
+	const maxLogged = 256
+	if len(raw) > maxLogged {
+		raw = raw[:maxLogged] + "...(truncated)"
+	}
+	slog.Default().Debug("metric label value outside known vocabulary", "kind", kind, "value", raw)
+}
+
+func boundedItemType(raw string) string {
+	if _, ok := knownItemTypes[raw]; ok {
+		return raw
+	}
+	logOutOfVocabulary("item_type", raw)
+	return boundedOtherLabel
+}
+
+func boundedRole(raw string) string {
+	if _, ok := knownRoles[raw]; ok {
+		return raw
+	}
+	logOutOfVocabulary("role", raw)
+	return boundedOtherLabel
+}
+
+// BoundedHTTPMethod bounds an HTTP request's raw method token against
+// net/http's own closed vocabulary, for use in requests_total{endpoint}.
+// routePattern's own path half is already collapsed by the chi pattern it
+// prefers; without this, the method half stayed open to any token a raw
+// socket can send, reachable before authentication ever runs.
+func BoundedHTTPMethod(method string) string {
+	if _, ok := knownHTTPMethods[method]; ok {
+		return method
+	}
+	logOutOfVocabulary("http_method", method)
+	return boundedOtherLabel
+}
+
 // CountItemWritten records one item persisted, by item type. Alongside
 // UnknownItemTypeTotal this is the early warning that upstream traffic has
-// drifted onto a type the prompt renderer does not yet model.
+// drifted onto a type the prompt renderer does not yet model. itemType is
+// bounded against knownItemTypes first: see that var's own doc comment for
+// why a value outside it must never reach WithLabelValues verbatim.
 func CountItemWritten(itemType string) {
-	ItemsWrittenTotal.WithLabelValues(itemType).Inc()
+	ItemsWrittenTotal.WithLabelValues(boundedItemType(itemType)).Inc()
 }
 
 // CountUnknownItemType records one accepted input item of a type the
 // prompt renderer does not model yet. A rising rate here against a flat
 // items_written_total is what turns an unannounced spec change into an
-// alert instead of a support ticket.
+// alert instead of a support ticket. itemType is bounded the same way
+// CountItemWritten's is.
 func CountUnknownItemType(itemType string) {
-	UnknownItemTypeTotal.WithLabelValues(itemType).Inc()
+	UnknownItemTypeTotal.WithLabelValues(boundedItemType(itemType)).Inc()
 }
 
 // CountUnknownRole records one input message carrying a role the prompt
 // template ignores: the message-role counterpart of CountUnknownItemType.
+// role is bounded against knownRoles the same way.
 func CountUnknownRole(role string) {
-	UnknownRoleTotal.WithLabelValues(role).Inc()
+	UnknownRoleTotal.WithLabelValues(boundedRole(role)).Inc()
 }
 
 // CountUnknownCallID records one function_call_output dropped because its
