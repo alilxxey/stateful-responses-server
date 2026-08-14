@@ -1385,6 +1385,13 @@ func TestStartHarnessCleansUpChildProcessOnTestEnd(t *testing.T) {
 		h = startHarness(t)
 	})
 
+	// The subtest above owns the only assignment to h, and it fails rather
+	// than returns when the server never becomes ready. Dereferencing a nil
+	// h here would replace that readable failure with a segfault, hiding the
+	// startup output the boot subtest already reported.
+	if h == nil {
+		t.Fatal("the boot subtest did not produce a harness, so its own failure above is the real one to read")
+	}
 	if h.cmd.ProcessState == nil {
 		t.Fatal("the acceptance server process is still running after the subtest that started it has already ended and run its cleanup: registerStop's SIGTERM/kill cleanup did not actually terminate it")
 	}
