@@ -86,10 +86,12 @@ Deliberately incomplete in this milestone:
   the request path reads or writes through it. Leave it unset.
 - **`SRS_STORE_COMPRESSION` is validated but not enforced.** Prefix blobs
   are always zstd-compressed.
-- **Tracing exports no spans.** The config, tracer provider and OTLP
-  exporter are wired, but no span is started anywhere in the request
-  path, so enabling tracing produces an exporter that ships nothing.
-  Metrics and structured logs are unaffected and complete.
+- **Tracing covers the two boundaries, not the phases.** Each request
+  gets a server span named by route, and each backend call a client span
+  carrying `traceparent` onward. The phases in between - history rebuild,
+  translation, persistence - are measured by `overhead_seconds` but are
+  not spans of their own yet, so a trace shows how long this service took
+  and how much of that was the backend, without decomposing the rest.
 
 ### A note on echoing sealed reasoning
 

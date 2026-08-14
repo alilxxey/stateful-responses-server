@@ -134,12 +134,25 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if include "stateful-responses-server.upstreamCAConfigMap" . }}
+            - name: upstream-ca
+              mountPath: /etc/ssl/upstream-ca
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if include "stateful-responses-server.upstreamCAConfigMap" . }}
+        - name: upstream-ca
+          configMap:
+            name: {{ include "stateful-responses-server.upstreamCAConfigMap" . }}
+            items:
+              - key: {{ include "stateful-responses-server.upstreamCAKey" . }}
+                path: ca.crt
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

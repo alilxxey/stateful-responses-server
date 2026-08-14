@@ -20,6 +20,11 @@ podAnnotations: {}
 podLabels: {}
 commonLabels: {}
 commonAnnotations: {}
+# Annotations on the Secret this chart creates for the credentials below.
+# A secrets manager that resolves references at admission reads its
+# configuration from annotations on the Secret itself, not from
+# podAnnotations, and the resolution runs before any pod exists.
+secretAnnotations: {}
 
 ports:
   api: 8080
@@ -75,6 +80,15 @@ upstream:
   # toggled per request (that shape has no marker at all on a plain answer,
   # so this mode would read the whole answer as thinking).
   reasoningMode: auto
+  # Certificate authorities to trust for baseUrl, on top of the image's own
+  # bundle, for an upstream behind a private or corporate CA. Give the PEM
+  # inline as caBundle, or name a ConfigMap that already holds one. Both
+  # extend the system pool rather than replacing it, so a bundle carrying
+  # only the private CA still leaves public certificates verifiable.
+  tls:
+    caBundle: ""
+    existingConfigMap: ""
+    existingConfigMapKey: ca.crt
 
 auth:
   # passthrough | static | none (upstream-introspect and oidc are recognised
@@ -120,10 +134,16 @@ postgresql:
   auth:
     username: stateful_responses
     database: stateful_responses
-    # Left blank on purpose: the subchart's own secret.yaml generates a
-    # random password and persists it (via a lookup against its own prior
-    # Secret) across every subsequent helm upgrade, rather than asking for
-    # a plaintext value here.
+    # Left blank, the subchart then generates a random password and keeps it
+    # across helm upgrades by looking up its own prior Secret.
+    # That lookup returns nothing wherever manifests are rendered without a
+    # cluster to read - `helm template`, and every GitOps controller that
+    # renders that way, ArgoCD included. Each render then produces a fresh
+    # random password, the controller writes it over the live Secret, and the
+    # database keeps the one it was initialised with, so the server starts
+    # authenticating with a password nothing accepts. Under any such
+    # controller, set this (or auth.existingSecret) explicitly, and keep the
+    # Secret's data out of what the controller overwrites.
     password: ""
   persistence:
     size: 20Gi
@@ -157,8 +177,8 @@ valkey:
   enabled: false
   auth:
     enabled: true
-    # Same reasoning as postgresql.auth.password above: left blank so the
-    # subchart generates and persists it.
+    # Same reasoning as postgresql.auth.password above, including the caveat
+    # for controllers that render without a cluster.
     password: ""
   resources:
     requests:
@@ -340,6 +360,20 @@ serviceMonitor:
   honorLabels: false
   metricRelabelings: []
   relabelings: []
+
+# Grafana dashboard, shipped as a ConfigMap for the sidecar that most
+# Grafana installs run to pick up. The default label is the one
+# kube-prometheus-stack's sidecar watches; an install whose sidecar watches a
+# different label, or only one namespace, sets these instead of forking the
+# dashboard. The panels read the same metric names this chart's alerts do, so
+# the two never drift apart.
+dashboard:
+  enabled: false
+  labels:
+    grafana_dashboard: "1"
+  # Empty means the release namespace, which is right wherever the sidecar
+  # watches all namespaces.
+  namespace: ""
 
 prometheusRule:
   enabled: false

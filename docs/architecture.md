@@ -21,7 +21,7 @@ flowchart TB
         ST["store<br/>owner-filtered SQL"]
         JB["jobs<br/>reaper, partitions, retention"]
     end
-    OB["obs<br/>metrics, logs, admin listener"]
+    OB["obs<br/>metrics, logs, traces<br/>admin listener"]
 
     API --> TR --> UP
     API --> SL
@@ -39,7 +39,7 @@ flowchart TB
 | `internal/store` | Postgres access. Every statement carries the owner filter |
 | `internal/jobs` | In-process maintenance loops |
 | `internal/sealed` | Sealed reasoning tokens |
-| `internal/obs` | Metrics, structured logs, `/healthz`, `/readyz`, the metric label vocabularies |
+| `internal/obs` | Metrics, structured logs, traces, `/healthz`, `/readyz`, the metric label vocabularies |
 | `internal/auth` | Owner identity: passthrough, static tokens, or none |
 | `internal/ids` | ULID-based ids with typed prefixes (`resp_`, `msg_`, `rs_`), bounded to a length real clients accept |
 

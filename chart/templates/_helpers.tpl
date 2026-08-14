@@ -333,6 +333,10 @@ placing the password in a rendered manifest.
   valueFrom:
     fieldRef:
       fieldPath: metadata.namespace
+{{- if include "stateful-responses-server.upstreamCAConfigMap" . }}
+- name: SSL_CERT_DIR
+  value: "/etc/ssl/certs:/etc/ssl/upstream-ca"
+{{- end }}
 {{- with .Values.extraEnv }}
 {{ toYaml . }}
 {{- end }}
@@ -348,5 +352,29 @@ scrape is set up, so it stays overridable.
 {{ .Values.prometheusRule.metricSelector }}
 {{- else -}}
 job=~"{{ include "stateful-responses-server.fullname" . }}.*",namespace="{{ .Release.Namespace }}"
+{{- end -}}
+{{- end -}}
+
+{{/*
+ConfigMap holding the certificate authorities to trust for the upstream, or
+empty when none is configured. An inline bundle gets one this chart creates;
+existingConfigMap names one that already exists.
+*/}}
+{{- define "stateful-responses-server.upstreamCAConfigMap" -}}
+{{- if .Values.upstream.tls.existingConfigMap -}}
+{{- .Values.upstream.tls.existingConfigMap -}}
+{{- else if .Values.upstream.tls.caBundle -}}
+{{- printf "%s-upstream-ca" (include "stateful-responses-server.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Key inside that ConfigMap. The generated one always uses ca.crt.
+*/}}
+{{- define "stateful-responses-server.upstreamCAKey" -}}
+{{- if .Values.upstream.tls.existingConfigMap -}}
+{{- .Values.upstream.tls.existingConfigMapKey -}}
+{{- else -}}
+ca.crt
 {{- end -}}
 {{- end -}}

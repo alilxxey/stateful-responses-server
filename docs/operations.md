@@ -107,7 +107,7 @@ replica at once.
 
 ### Metrics
 
-29 series under the `stateful_responses_` prefix on the admin listener.
+38 series under the `stateful_responses_` prefix on the admin listener.
 The ones worth a dashboard panel:
 
 | Metric | Reads as |
@@ -125,7 +125,11 @@ The ones worth a dashboard panel:
 | `jobs_last_success_unix_seconds` | Per maintenance kind. Staleness here is the alert that matters |
 | `db_pool_connections` | Pool state by phase |
 
-A dashboard is at `grafana/dashboard.json`.
+A Grafana dashboard covering all of them is at
+`chart/dashboards/stateful-responses-server.json`. The chart ships it as a
+ConfigMap labelled `grafana_dashboard: "1"` when `dashboard.enabled` is
+set, which the sidecar most Grafana installs run picks up from any
+namespace; the raw JSON imports by hand just as well.
 
 ### Alerts
 
@@ -147,8 +151,26 @@ carried through the turn. `SRS_LOG_FORMAT=text` for local work.
 
 ### Tracing
 
-Configured but not yet emitting: see
-[api.md](api.md#limitations).
+Off by default. `SRS_TRACING_ENABLED=true` plus an OTLP/HTTP endpoint
+turns it on:
+
+```sh
+SRS_TRACING_ENABLED=true
+SRS_TRACING_ENDPOINT=http://collector:4318
+SRS_TRACING_SAMPLE_RATIO=0.1
+```
+
+An endpoint written as host and port, with no path, has `/v1/traces`
+appended for it - the exporter would otherwise POST to `/`, which a
+collector answers with 404 while reporting the failure somewhere the
+service's own logs never show. The `server started` line prints the
+address spans are really posted to, so a silent pipeline is visible at
+startup rather than at the first missing trace.
+
+Each request produces a server span named by route template, and each
+backend call a client span with `traceparent` propagated onward, so a
+trace that arrives here from a caller continues instead of starting
+over.
 
 ## Maintenance
 

@@ -51,6 +51,10 @@ flowchart LR
 - **Runs itself.** Reaper, monthly partition rollover, and retention run
   in-process, coordinated across replicas by a Postgres advisory lock. No
   sidecar, no CronJob.
+- **Observable enough to run.** 38 metrics with bounded label
+  vocabularies, a Grafana dashboard and alert rules in the chart,
+  structured logs, and OTLP traces that continue a caller's trace and
+  carry it on to the backend.
 
 ## Quickstart
 
@@ -99,11 +103,11 @@ See [docs/operations.md](docs/operations.md).
 
 ## Status
 
-First milestone. Deliberately incomplete, rather than absent by accident:
-no multimodal input, `/v1/conversations/*` and `cancel` answer `501`,
-Redis is accepted but unused, and the tracing exporter ships no spans
-because nothing is instrumented yet. The full list, with what each one
-means for a client, is in [docs/api.md](docs/api.md#limitations).
+Running in production for one deployment. Deliberately incomplete, rather
+than absent by accident: no multimodal input, `/v1/conversations/*` and
+`cancel` answer `501`, and Redis is accepted but unused. The full list,
+with what each one means for a client, is in
+[docs/api.md](docs/api.md#limitations).
 
 ## Documentation
 
