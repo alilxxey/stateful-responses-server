@@ -798,9 +798,13 @@ func TestFailResponseNarrowsUpstream404ErrorCodeToClosedEnum(t *testing.T) {
 	if err := json.Unmarshal(got.Error, &errObj); err != nil {
 		t.Fatalf("decode stored error: %v (raw=%s)", err, got.Error)
 	}
-	if errObj.Code != translate.CodeServerError {
+	// The literal "server_error", not the CodeServerError symbol: this
+	// assertion exists to catch NewResponseError narrowing to the wrong
+	// value, so it must not be pinned through the very constant that
+	// function is built from.
+	if errObj.Code != "server_error" {
 		t.Fatalf("stored Error.Code = %q, want %q: %q is not a member of Response.error.code's own closed enum",
-			errObj.Code, translate.CodeServerError, translate.CodeNotFound)
+			errObj.Code, "server_error", translate.CodeNotFound)
 	}
 }
 

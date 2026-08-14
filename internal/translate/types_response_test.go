@@ -339,16 +339,22 @@ func TestResponseErrorCodePassesThroughVerbatim(t *testing.T) {
 // is not. Only CodeRateLimitExceeded, real in both vocabularies, survives
 // unchanged.
 func TestNewResponseErrorNarrowsEnvelopeCodeToClosedEnum(t *testing.T) {
+	// wantCode is the literal wire string, not the CodeServerError/
+	// CodeRateLimitExceeded symbol: the whole point of this test is that
+	// NewResponseError's OUTPUT lands on the real API's own two safe
+	// members, so pinning it through the same constants the function
+	// itself is built from would let a bad rename of either constant drag
+	// this test along with it and still pass.
 	cases := []struct {
 		rawCode  string
 		wantCode string
 	}{
-		{CodeInvalidRequest, CodeServerError},
-		{CodeInvalidAPIKey, CodeServerError},
-		{CodeNotFound, CodeServerError},
-		{CodeRateLimitExceeded, CodeRateLimitExceeded},
-		{CodeServerError, CodeServerError},
-		{"an_off_enum_value_nobody_declared", CodeServerError},
+		{CodeInvalidRequest, "server_error"},
+		{CodeInvalidAPIKey, "server_error"},
+		{CodeNotFound, "server_error"},
+		{CodeRateLimitExceeded, "rate_limit_exceeded"},
+		{CodeServerError, "server_error"},
+		{"an_off_enum_value_nobody_declared", "server_error"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.rawCode, func(t *testing.T) {
