@@ -96,14 +96,27 @@ func (r *Readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	fmt.Fprintln(w, "ready")
 }
 
-// AdminHandler serves metrics and probes on their own listener.
-func AdminHandler(ready *Readiness) http.Handler {
+// AdminHandler serves metrics and probes on their own listener. prePublish,
+// when non-nil, runs immediately before every /metrics scrape is served:
+// the hook a caller whose own gauges are pull-based snapshots of live state
+// - a connection pool's current stats, say - needs to refresh them right
+// before Gather reads the registry, rather than only whenever some other
+// event happened to touch them last. A nil prePublish is a caller with
+// nothing that needs refreshing this way; it costs nothing beyond one nil
+// check per scrape.
+func AdminHandler(ready *Readiness, prePublish func()) http.Handler {
 	mux := http.NewServeMux()
 
-	mux.Handle("GET /metrics", promhttp.HandlerFor(Registry, promhttp.HandlerOpts{
+	metricsHandler := promhttp.HandlerFor(Registry, promhttp.HandlerOpts{
 		Registry:          Registry,
 		ErrorHandling:     promhttp.ContinueOnError,
 		EnableOpenMetrics: true,
+	})
+	mux.Handle("GET /metrics", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if prePublish != nil {
+			prePublish()
+		}
+		metricsHandler.ServeHTTP(w, r)
 	}))
 
 	// Liveness answers as long as the process can schedule a goroutine.
