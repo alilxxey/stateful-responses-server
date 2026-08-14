@@ -819,34 +819,141 @@ func TestTenancyErrNotFoundIsIndistinguishableFromMissing(t *testing.T) {
 
 		ownInput, err := s.ListInputItems(ctx, ownerA, store.InputItemPage{ResponseID: resp.ID, Limit: 10, Order: store.OrderDesc})
 		if err != nil {
-			t.Fatalf("ListInputItems(own): %v", err)
+			t.Fatalf("ListInputItems(own,desc): %v", err)
 		}
 		gotOwnInput := itemIDs(ownInput)
 		if len(gotOwnInput) != 1 || gotOwnInput[0] != inputItemID {
-			t.Fatalf("ListInputItems(own) = %v, want exactly [%s]", gotOwnInput, inputItemID)
+			t.Fatalf("ListInputItems(own,desc) = %v, want exactly [%s]", gotOwnInput, inputItemID)
 		}
 		foreignInput, err := s.ListInputItems(ctx, ownerB, store.InputItemPage{ResponseID: resp.ID, Limit: 10, Order: store.OrderDesc})
 		if err != nil {
-			t.Fatalf("ListInputItems(foreign): %v", err)
+			t.Fatalf("ListInputItems(foreign,desc): %v", err)
 		}
 		if len(foreignInput) != 0 {
-			t.Fatalf("ListInputItems(foreign) = %v, want empty", itemIDs(foreignInput))
+			t.Fatalf("ListInputItems(foreign,desc) = %v, want empty", itemIDs(foreignInput))
+		}
+
+		// The ascending twin is a genuinely separate generated statement
+		// (ListResponseInputItemsAsc, not a sort applied after Desc's own
+		// query runs), reachable through the public API via ?order=asc, so
+		// its own owner filter needs the identical own/foreign proof the
+		// Desc case just got - a store whose Asc statement quietly leaked a
+		// foreign owner's row would still pass every check above.
+		ownInputAsc, err := s.ListInputItems(ctx, ownerA, store.InputItemPage{ResponseID: resp.ID, Limit: 10, Order: store.OrderAsc})
+		if err != nil {
+			t.Fatalf("ListInputItems(own,asc): %v", err)
+		}
+		gotOwnInputAsc := itemIDs(ownInputAsc)
+		if len(gotOwnInputAsc) != 1 || gotOwnInputAsc[0] != inputItemID {
+			t.Fatalf("ListInputItems(own,asc) = %v, want exactly [%s]", gotOwnInputAsc, inputItemID)
+		}
+		foreignInputAsc, err := s.ListInputItems(ctx, ownerB, store.InputItemPage{ResponseID: resp.ID, Limit: 10, Order: store.OrderAsc})
+		if err != nil {
+			t.Fatalf("ListInputItems(foreign,asc): %v", err)
+		}
+		if len(foreignInputAsc) != 0 {
+			t.Fatalf("ListInputItems(foreign,asc) = %v, want empty: a foreign tenant must not see another tenant's row through ?order=asc either", itemIDs(foreignInputAsc))
 		}
 
 		ownConvItems, err := s.ListConversationItems(ctx, ownerA, store.ConversationItemPage{ConversationID: conv.ID, Limit: 10, Order: store.OrderDesc})
 		if err != nil {
-			t.Fatalf("ListConversationItems(own): %v", err)
+			t.Fatalf("ListConversationItems(own,desc): %v", err)
 		}
 		gotOwnConv := itemIDs(ownConvItems)
 		if len(gotOwnConv) != 2 || !containsID(gotOwnConv, itemID) || !containsID(gotOwnConv, inputItemID) {
-			t.Fatalf("ListConversationItems(own) = %v, want exactly [%s, %s]", gotOwnConv, itemID, inputItemID)
+			t.Fatalf("ListConversationItems(own,desc) = %v, want exactly [%s, %s]", gotOwnConv, itemID, inputItemID)
 		}
 		foreignConvItems, err := s.ListConversationItems(ctx, ownerB, store.ConversationItemPage{ConversationID: conv.ID, Limit: 10, Order: store.OrderDesc})
 		if err != nil {
-			t.Fatalf("ListConversationItems(foreign): %v", err)
+			t.Fatalf("ListConversationItems(foreign,desc): %v", err)
 		}
 		if len(foreignConvItems) != 0 {
-			t.Fatalf("ListConversationItems(foreign) = %v, want empty", itemIDs(foreignConvItems))
+			t.Fatalf("ListConversationItems(foreign,desc) = %v, want empty", itemIDs(foreignConvItems))
+		}
+
+		// Same asc/desc split as ListInputItems above: ListConversationItemsAsc
+		// is its own generated statement with its own owner filter.
+		ownConvItemsAsc, err := s.ListConversationItems(ctx, ownerA, store.ConversationItemPage{ConversationID: conv.ID, Limit: 10, Order: store.OrderAsc})
+		if err != nil {
+			t.Fatalf("ListConversationItems(own,asc): %v", err)
+		}
+		gotOwnConvAsc := itemIDs(ownConvItemsAsc)
+		if len(gotOwnConvAsc) != 2 || !containsID(gotOwnConvAsc, itemID) || !containsID(gotOwnConvAsc, inputItemID) {
+			t.Fatalf("ListConversationItems(own,asc) = %v, want exactly [%s, %s]", gotOwnConvAsc, itemID, inputItemID)
+		}
+		foreignConvItemsAsc, err := s.ListConversationItems(ctx, ownerB, store.ConversationItemPage{ConversationID: conv.ID, Limit: 10, Order: store.OrderAsc})
+		if err != nil {
+			t.Fatalf("ListConversationItems(foreign,asc): %v", err)
+		}
+		if len(foreignConvItemsAsc) != 0 {
+			t.Fatalf("ListConversationItems(foreign,asc) = %v, want empty: a foreign tenant must not see another tenant's row through ?order=asc either", itemIDs(foreignConvItemsAsc))
+		}
+	})
+
+	t.Run("counts", func(t *testing.T) {
+		// CountItemsForResponses shares ListItemsForResponses' owner filter
+		// but is its own generated statement (an aggregate, not a row
+		// fetch), so its own filter needs its own proof rather than
+		// inheriting ListItemsForResponses' coverage above.
+		ownCount, err := s.CountItemsForResponses(ctx, ownerA, []string{resp.ID})
+		if err != nil {
+			t.Fatalf("CountItemsForResponses(own): %v", err)
+		}
+		if ownCount != 2 {
+			t.Fatalf("CountItemsForResponses(own) = %d, want 2", ownCount)
+		}
+		foreignCount, err := s.CountItemsForResponses(ctx, ownerB, []string{resp.ID})
+		if err != nil {
+			t.Fatalf("CountItemsForResponses(foreign): %v", err)
+		}
+		if foreignCount != 0 {
+			t.Fatalf("CountItemsForResponses(foreign) = %d, want 0: a foreign owner must not be able to count another tenant's items", foreignCount)
+		}
+	})
+
+	// Run last, after every read-only subtest above has finished relying on
+	// resp's two fixture items still existing: DeleteItemsForResponse is
+	// only ever reached in production through DeleteResponse's own
+	// transaction, which already gates entry on an owner-matched response
+	// row, so calling it that way can never exercise a mutation of its OWN
+	// owner_id filter - the outer guard would refuse the call first. Going
+	// through sqlcgen directly against db.Pool, bypassing DeleteResponse
+	// entirely, is what actually reaches the filter under test.
+	t.Run("delete_items_for_response", func(t *testing.T) {
+		rawQ := sqlcgen.New(db.Pool)
+
+		foreignDeleted, err := rawQ.DeleteItemsForResponse(ctx, sqlcgen.DeleteItemsForResponseParams{
+			ResponseID: resp.ID, OwnerID: ownerB,
+		})
+		if err != nil {
+			t.Fatalf("DeleteItemsForResponse(foreign): %v", err)
+		}
+		if foreignDeleted != 0 {
+			t.Fatalf("DeleteItemsForResponse(foreign) reported %d rows deleted, want 0", foreignDeleted)
+		}
+		survivors, err := s.ListResponseItems(ctx, ownerA, resp.ID)
+		if err != nil {
+			t.Fatalf("ListResponseItems after foreign delete attempt: %v", err)
+		}
+		if len(survivors) != 2 {
+			t.Fatalf("ListResponseItems after foreign delete attempt = %v, want both fixture items still present: a foreign owner's DeleteItemsForResponse call must have no effect", itemIDs(survivors))
+		}
+
+		ownDeleted, err := rawQ.DeleteItemsForResponse(ctx, sqlcgen.DeleteItemsForResponseParams{
+			ResponseID: resp.ID, OwnerID: ownerA,
+		})
+		if err != nil {
+			t.Fatalf("DeleteItemsForResponse(own): %v", err)
+		}
+		if ownDeleted != 2 {
+			t.Fatalf("DeleteItemsForResponse(own) reported %d rows deleted, want 2: the rightful owner's call must actually remove both fixture items", ownDeleted)
+		}
+		remaining, err := s.ListResponseItems(ctx, ownerA, resp.ID)
+		if err != nil {
+			t.Fatalf("ListResponseItems after own delete: %v", err)
+		}
+		if len(remaining) != 0 {
+			t.Fatalf("ListResponseItems after own delete = %v, want empty", itemIDs(remaining))
 		}
 	})
 }
