@@ -514,12 +514,14 @@ func TestListInputItemsIntegrationTopLevelForeignAndMissingAnswerByteIdenticalBo
 }
 
 // TestListInputItemsIntegrationCursorNamingAnotherOwnersRealItemIsNotFound
-// is M2's own gap closed: GetItem's underlying query is owner-scoped, so a
-// cursor naming a REAL item that belongs to a different owner entirely must
-// never resolve at all, the same 404 a cursor naming nothing gets. Already
-// proven directly at the store layer
-// (postgres_integration_test.go's tenancy suite); this is the same claim
-// exercised through listInputItems' own HTTP surface for the first time.
+// proves GetItem's underlying query is genuinely owner-scoped: a cursor
+// naming a REAL row that belongs to a different owner entirely must never
+// resolve at all, the same 404 a cursor naming nothing gets. Already
+// proven directly at the store layer (postgres_integration_test.go's
+// tenancy suite); this is the same claim exercised through listInputItems'
+// own HTTP surface. The cursor under test is the foreign response's own
+// published LastID - the storage row's own id - not anything decoded off
+// the item's own displayed identity, which no longer names a row at all.
 func TestListInputItemsIntegrationCursorNamingAnotherOwnersRealItemIsNotFound(t *testing.T) {
 	db := testpg.Open(t)
 	_, upURL := startFakeUpstream(t)
@@ -532,12 +534,11 @@ func TestListInputItemsIntegrationCursorNamingAnotherOwnersRealItemIsNotFound(t 
 
 	_, foreignRaw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+foreignResp.ID+"/input_items", otherBearer, "")
 	foreignEnv := decodeListEnvelope(t, foreignRaw)
-	var foreignItem translate.Item
-	if err := json.Unmarshal(foreignEnv.Data[0], &foreignItem); err != nil {
-		t.Fatalf("decode foreign item: %v", err)
+	if foreignEnv.LastID == nil {
+		t.Fatal("foreign response LastID = nil, want a real row id")
 	}
 
-	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+ownedResp.ID+"/input_items?after="+foreignItem.Message.ID, goodBearer, "")
+	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+ownedResp.ID+"/input_items?after="+*foreignEnv.LastID, goodBearer, "")
 	if status != http.StatusNotFound {
 		t.Fatalf("status = %d, want %d (body=%s): a real item belonging to a different owner must not resolve as a cursor at all", status, http.StatusNotFound, raw)
 	}
@@ -930,10 +931,76 @@ func TestListInputItemsIntegrationItemReferenceReplayedInALaterTurnDoesNotShadow
 	}
 }
 
+// TestListInputItemsIntegrationClientSuppliedIDReusedInALaterTurnDoesNotShadowAnOlderTurnsCursor
+// is the ordinary-item counterpart of the item_reference test above,
+// reached through a different path than either C16/I4 or C17/I5 named: a
+// client supplies its own id on a plain message in turn A, then supplies
+// that SAME id on a DIFFERENT message in an unrelated turn B. Both create
+// calls succeed on their own (duplicateDisplayedItemID only ever looks
+// within one request's own input array), so before rowID applied
+// independently of origin per item kind, turn B's row would have reused
+// A's own row key, and GetItem's own tie-break would have resolved A's
+// cursor to B's row instead the moment B existed. The cursor is asserted
+// to differ from the client-supplied id itself first, proving the
+// row-id/display-id decoupling directly rather than only its consequence.
+func TestListInputItemsIntegrationClientSuppliedIDReusedInALaterTurnDoesNotShadowAnOlderTurnsCursor(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	const dupID = "msg_client_dup_across_turns"
+	bodyA := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"type":"message","id":%q,"role":"user","content":"a0"},{"role":"user","content":"a1"}]}`,
+		fakeupstream.ModelText, dupID)
+	respA := createResponseHTTP(t, hs.URL, goodBearer, bodyA)
+
+	statusPre, rawPre := doHTTP(t, http.MethodGet,
+		hs.URL+"/v1/responses/"+respA.ID+"/input_items?order=asc&limit=1", goodBearer, "")
+	if statusPre != http.StatusOK {
+		t.Fatalf("A page 1 status = %d, want 200 (body=%s)", statusPre, rawPre)
+	}
+	pagePre := decodeListEnvelope(t, rawPre)
+	if pagePre.LastID == nil || *pagePre.LastID == "" {
+		t.Fatalf("A page 1 LastID = %v, want a real cursor", pagePre.LastID)
+	}
+	if *pagePre.LastID == dupID {
+		t.Fatalf("A page 1 LastID = %q, want a row id distinct from the client-supplied displayed id %q", *pagePre.LastID, dupID)
+	}
+	targetID := *pagePre.LastID
+	cursorURL := hs.URL + "/v1/responses/" + respA.ID + "/input_items?order=asc&limit=1&after=" + targetID
+
+	statusBefore, rawBefore := doHTTP(t, http.MethodGet, cursorURL, goodBearer, "")
+	if statusBefore != http.StatusOK {
+		t.Fatalf("A cursor GET before B exists: status = %d, want 200 (body=%s)", statusBefore, rawBefore)
+	}
+
+	bodyB := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"type":"message","id":%q,"role":"user","content":"b0-unrelated-content"}]}`,
+		fakeupstream.ModelText, dupID)
+	createResponseHTTP(t, hs.URL, goodBearer, bodyB)
+
+	statusAfter, rawAfter := doHTTP(t, http.MethodGet, cursorURL, goodBearer, "")
+	if statusAfter != http.StatusOK {
+		t.Fatalf("A's own cursor after B reused the same client-supplied id: status = %d, want 200 (body=%s): an older turn's cursor must survive a later, unrelated turn supplying the same displayed id", statusAfter, rawAfter)
+	}
+	pageAfter := decodeListEnvelope(t, rawAfter)
+	if len(pageAfter.Data) != 1 {
+		t.Fatalf("A cursor page after B len(Data) = %d, want 1", len(pageAfter.Data))
+	}
+	gotTexts := itemTexts(t, pageAfter.Data)
+	if gotTexts[0] != "a1" {
+		t.Fatalf("A cursor page after B = %v, want [%q]: it must still answer A's own next input item, not B's", gotTexts, "a1")
+	}
+}
+
 // TestListInputItemsIntegrationCursorPointingAtADeletedItemIsNotFound is the
 // fourth named boundary: a cursor naming a row that existed when the client
 // first saw it, but was removed before the next page was requested, must
-// answer exactly like a cursor that never named a real row at all.
+// answer exactly like a cursor that never named a real row at all. The
+// page is fetched with limit=2 so its own published LastID is exactly the
+// middle (second) row's own id - the value listInputItems' cursor
+// mechanism actually resolves against - rather than anything decoded off
+// that item's own displayed identity, which no longer names a row at all.
 func TestListInputItemsIntegrationCursorPointingAtADeletedItemIsNotFound(t *testing.T) {
 	db := testpg.Open(t)
 	_, upURL := startFakeUpstream(t)
@@ -943,25 +1010,24 @@ func TestListInputItemsIntegrationCursorPointingAtADeletedItemIsNotFound(t *test
 
 	resp := createResponseHTTP(t, hs.URL, goodBearer, buildUserInputBody(fakeupstream.ModelText, 3))
 
-	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items?order=asc", goodBearer, "")
+	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items?order=asc&limit=2", goodBearer, "")
 	if status != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body=%s)", status, raw)
 	}
 	env := decodeListEnvelope(t, raw)
-	if len(env.Data) != 3 {
-		t.Fatalf("len(Data) = %d, want 3", len(env.Data))
+	if len(env.Data) != 2 {
+		t.Fatalf("len(Data) = %d, want 2", len(env.Data))
 	}
-	var middle translate.Item
-	if err := json.Unmarshal(env.Data[1], &middle); err != nil {
-		t.Fatalf("decode middle item: %v", err)
+	if env.LastID == nil {
+		t.Fatal("LastID = nil, want the second item's own row id")
 	}
-	middleID := middle.Message.ID
+	middleRowID := *env.LastID
 
-	if err := db.Store.DeleteItem(context.Background(), "owner-1", middleID); err != nil {
-		t.Fatalf("DeleteItem(%s): %v", middleID, err)
+	if err := db.Store.DeleteItem(context.Background(), "owner-1", middleRowID); err != nil {
+		t.Fatalf("DeleteItem(%s): %v", middleRowID, err)
 	}
 
-	afterStatus, afterRaw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items?after="+middleID, goodBearer, "")
+	afterStatus, afterRaw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items?after="+middleRowID, goodBearer, "")
 	if afterStatus != http.StatusNotFound {
 		t.Fatalf("status after=deleted item = %d, want %d (body=%s)", afterStatus, http.StatusNotFound, afterRaw)
 	}
@@ -969,8 +1035,10 @@ func TestListInputItemsIntegrationCursorPointingAtADeletedItemIsNotFound(t *test
 
 // TestListInputItemsIntegrationCursorFromADifferentResponseIsNotFound proves
 // the id-shaped cursor still gets resolved against Postgres, not merely
-// against an in-memory owner check: a real item belonging to a DIFFERENT
-// response, owned by the SAME caller, must still be rejected.
+// against an in-memory owner check: a real ROW belonging to a DIFFERENT
+// response, owned by the SAME caller, must still be rejected. The cursor
+// under test is response A's own published LastID, not anything decoded
+// off the item's own displayed identity, which no longer names a row.
 func TestListInputItemsIntegrationCursorFromADifferentResponseIsNotFound(t *testing.T) {
 	db := testpg.Open(t)
 	_, upURL := startFakeUpstream(t)
@@ -983,12 +1051,11 @@ func TestListInputItemsIntegrationCursorFromADifferentResponseIsNotFound(t *test
 
 	_, rawA := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+respA.ID+"/input_items", goodBearer, "")
 	envA := decodeListEnvelope(t, rawA)
-	var itemA translate.Item
-	if err := json.Unmarshal(envA.Data[0], &itemA); err != nil {
-		t.Fatalf("decode: %v", err)
+	if envA.LastID == nil {
+		t.Fatal("response A LastID = nil, want a real row id")
 	}
 
-	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+respB.ID+"/input_items?after="+itemA.Message.ID, goodBearer, "")
+	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+respB.ID+"/input_items?after="+*envA.LastID, goodBearer, "")
 	if status != http.StatusNotFound {
 		t.Fatalf("status = %d, want %d (body=%s): a real item from response A must not resolve as a cursor into response B's own list", status, http.StatusNotFound, raw)
 	}

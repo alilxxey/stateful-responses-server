@@ -150,12 +150,17 @@ func TestStampItemIDsMintsMissingAndPreservesExisting(t *testing.T) {
 
 // --- itemRows ---
 
-// TestItemRowsFieldValues builds two items and asserts every resulting
-// store.Item field by value: response id, owner id, origin, seq (by
-// position), type/role/call_id (from ToStored) and created-at, so a mutant
-// that swapped, say, Seq for a constant 0 or ResponseID for OwnerID fails
-// here rather than merely producing a slice of the right length.
-func TestItemRowsFieldValues(t *testing.T) {
+// TestItemRowsFieldValuesOutputOriginReusesEachItemsOwnID builds two output
+// items and asserts every resulting store.Item field by value: response
+// id, owner id, origin, seq (by position), type/role/call_id (from
+// ToStored) and created-at, so a mutant that swapped, say, Seq for a
+// constant 0 or ResponseID for OwnerID fails here rather than merely
+// producing a slice of the right length. The row id is checked as EQUAL to
+// each item's own fixed id ("msg_fixed"/"fc_fixed"): an output item's own
+// id is always minted by this service, never a client, so rowID reuses it
+// - see rowID's own doc comment for why that reuse, not independence, is
+// what output rows need for retry-idempotency.
+func TestItemRowsFieldValuesOutputOriginReusesEachItemsOwnID(t *testing.T) {
 	createdAt := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
 	items := []translate.Item{
 		pxMsg(translate.ChatRoleUser, "hello"),
@@ -187,6 +192,40 @@ func TestItemRowsFieldValues(t *testing.T) {
 	}
 }
 
+// TestItemRowsFieldValuesInputOriginMintsFreshRegardlessOfEachItemsOwnID is
+// TestItemRowsFieldValuesOutputOriginReusesEachItemsOwnID's own mirror for
+// the input side: the SAME two items, given the SAME fixed ids, must NOT
+// see those ids reused as their row keys once origin is OriginInput -
+// itemRows' own dispatch to rowID(origin, item), exercised end to end
+// rather than through rowID directly, must actually route on origin the
+// way rowID's own doc comment says it does.
+func TestItemRowsFieldValuesInputOriginMintsFreshRegardlessOfEachItemsOwnID(t *testing.T) {
+	createdAt := time.Date(2026, 8, 11, 12, 0, 0, 0, time.UTC)
+	items := []translate.Item{
+		pxMsg(translate.ChatRoleUser, "hello"),
+		{FunctionCall: &translate.FunctionCallItem{CallID: "call_abc", Name: "lookup", Arguments: `{"x":1}`}},
+	}
+	items[0].SetID("msg_fixed")
+	items[1].SetID("fc_fixed")
+
+	rows, err := itemRows("resp_1", "owner_1", store.OriginInput, items, createdAt)
+	if err != nil {
+		t.Fatalf("itemRows: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("len(rows) = %d, want 2", len(rows))
+	}
+	if rows[0].ID == "" || rows[0].ID == "msg_fixed" || !strings.HasPrefix(rows[0].ID, ids.PrefixItem) {
+		t.Fatalf("rows[0].ID = %q, want a fresh row id distinct from %q", rows[0].ID, "msg_fixed")
+	}
+	if rows[1].ID == "" || rows[1].ID == "fc_fixed" || !strings.HasPrefix(rows[1].ID, ids.PrefixItem) {
+		t.Fatalf("rows[1].ID = %q, want a fresh row id distinct from %q", rows[1].ID, "fc_fixed")
+	}
+	if rows[0].ID == rows[1].ID {
+		t.Fatalf("rows[0].ID = rows[1].ID = %q, want two distinct minted row ids", rows[0].ID)
+	}
+}
+
 // TestItemRowsPropagatesEncodeErrorNamingTheIndex proves a batch that fails
 // to encode is reported with the offending index rather than silently
 // dropped or panicking: an Item with no variant and no Unknown payload is
@@ -208,57 +247,130 @@ func TestItemRowsPropagatesEncodeErrorNamingTheIndex(t *testing.T) {
 
 // --- rowID ---
 
-// TestRowIDNeverReusesAnItemReferenceTargetAsTheRowsOwnKey pins the
-// item_reference half of rowID's own contract: unlike every other modelled
-// item, a non-empty item.ID() must NOT become the row id, because that id
-// names the item being pointed at, not this row. The assertion rules out
-// reuse directly: rowID(reference) must differ from reference.ID itself,
-// not merely be non-empty (a mutant that special-cased item_reference to a
-// constant instead of a fresh mint would still be non-empty and would
-// still be wrong).
-func TestRowIDNeverReusesAnItemReferenceTargetAsTheRowsOwnKey(t *testing.T) {
+// TestRowIDInputOriginAlwaysMintsFreshRegardlessOfTheItemsOwnID pins the
+// cross-kind half of rowID's own contract, directly at the unit level: an
+// ORDINARY modelled item (not just item_reference) carrying its own
+// non-empty, client-visible id must still get a row key fully independent
+// of it on the input side, for every kind that carries an id field at all.
+// Two calls with the SAME item and the SAME id must also mint two
+// DIFFERENT row ids - the property that keeps two turns each supplying
+// that same id from ever colliding in GetItem.
+func TestRowIDInputOriginAlwaysMintsFreshRegardlessOfTheItemsOwnID(t *testing.T) {
+	cases := []struct {
+		name string
+		item translate.Item
+	}{
+		{"message", translate.Item{Message: &translate.MessageItem{ID: "msg_client_set", Role: translate.ChatRoleUser}}},
+		{"function_call", translate.Item{FunctionCall: &translate.FunctionCallItem{ID: "fc_client_set", CallID: "call_1"}}},
+		{"function_call_output", translate.Item{FunctionCallOutput: &translate.FunctionCallOutputItem{ID: "fco_client_set", CallID: "call_1"}}},
+		{"reasoning", translate.Item{Reasoning: &translate.ReasoningItem{ID: "rs_client_set"}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ownID := c.item.ID()
+			got := rowID(store.OriginInput, c.item)
+			if got == "" {
+				t.Fatal("rowID(OriginInput) = \"\", want a minted id")
+			}
+			if got == ownID {
+				t.Fatalf("rowID(OriginInput) = %q, want a fresh row id distinct from the item's own displayed id %q", got, ownID)
+			}
+			// Called again with the identical item: a client resupplying
+			// the same id across two turns must never collide.
+			if again := rowID(store.OriginInput, c.item); again == got {
+				t.Fatalf("rowID(OriginInput) called twice for the same item = %q both times, want two distinct row ids", got)
+			}
+		})
+	}
+}
+
+// TestRowIDItemReferenceAlwaysMintsFreshRegardlessOfOrigin proves the
+// item_reference rule holds no matter which origin carries it: its own
+// ID() names the item it points AT, never a row of its own, so it is never
+// reused as the row's key even on the (never actually produced by the
+// model) output side.
+func TestRowIDItemReferenceAlwaysMintsFreshRegardlessOfOrigin(t *testing.T) {
 	ref := translate.Item{Reference: &translate.ItemReference{ID: "msg_target"}}
-	got := rowID(ref)
-	if got == "msg_target" {
-		t.Fatalf("rowID(item_reference) = %q, want a fresh row id distinct from the referenced item's own id", got)
-	}
-	if got == "" {
-		t.Fatal("rowID(item_reference) = \"\", want a minted id")
-	}
-	// The item's own payload identity must stay untouched: rowID mints only
-	// for the row's own column, never writes back onto the item.
-	if ref.ID() != "msg_target" {
-		t.Fatalf("ref.ID() after rowID = %q, want unchanged %q: rowID must never mutate the item's own payload", ref.ID(), "msg_target")
+	for _, origin := range []store.Origin{store.OriginInput, store.OriginOutput} {
+		if got := rowID(origin, ref); got == "msg_target" || got == "" {
+			t.Fatalf("rowID(%v, item_reference) = %q, want a fresh row id distinct from the referenced item's own id", origin, got)
+		}
 	}
 }
 
-// TestRowIDMintsDistinctIDsForTwoReferencesToTheSameTarget is the batch-
-// level consequence of rowID always minting for an item_reference: two such
-// items in the same call that both point at the same target id must not
-// collide with each other, the same way two references to different
-// targets never collide either - a bare mint call, called once per item,
-// has no way to know about a sibling in the same batch and so cannot
-// accidentally repeat a value for one.
-func TestRowIDMintsDistinctIDsForTwoReferencesToTheSameTarget(t *testing.T) {
-	a := rowID(translate.Item{Reference: &translate.ItemReference{ID: "msg_target"}})
-	b := rowID(translate.Item{Reference: &translate.ItemReference{ID: "msg_target"}})
-	if a == b {
-		t.Fatalf("rowID(ref1) = rowID(ref2) = %q, want two distinct row ids for two references to the same target", a)
+// TestRowIDOutputOriginReusesTheItemsOwnMintedID is finishTurn's own
+// retry-idempotency guarantee, pinned at the unit level: an output item's
+// id is minted by this service itself before rowID ever sees it (the
+// accumulator's own MintID), never by a client, so reusing it as the row's
+// key is what lets InsertItems' own ON CONFLICT (id, created_at) DO
+// NOTHING absorb a genuine replay of the same write - see rowID's own doc
+// comment for why that is safe specifically because the id was never a
+// client's to begin with.
+func TestRowIDOutputOriginReusesTheItemsOwnMintedID(t *testing.T) {
+	item := translate.Item{Message: &translate.MessageItem{ID: "msg_server_minted", Role: translate.ChatRoleAssistant}}
+	if got := rowID(store.OriginOutput, item); got != "msg_server_minted" {
+		t.Fatalf("rowID(OriginOutput) = %q, want unchanged %q", got, "msg_server_minted")
 	}
 }
 
-// TestRowIDPreservesEveryOtherModelledItemsOwnID is the negative control:
-// the item_reference special case must not spill over onto any other
-// modelled kind, each of which must keep using its own, already-stamped id
-// unchanged.
-func TestRowIDPreservesEveryOtherModelledItemsOwnID(t *testing.T) {
-	msg := translate.Item{Message: &translate.MessageItem{ID: "msg_fixed", Role: translate.ChatRoleUser}}
-	if got := rowID(msg); got != "msg_fixed" {
-		t.Fatalf("rowID(message) = %q, want unchanged %q", got, "msg_fixed")
+// TestRowIDOutputOriginMintsFreshWhenTheItemHasNoIDOfItsOwn is the
+// defensive fallback: an output item that somehow reaches rowID with no id
+// of its own (should not happen - the accumulator mints one for every
+// output item it builds - but rowID must not return an empty row key
+// either way) still gets a real, minted value.
+func TestRowIDOutputOriginMintsFreshWhenTheItemHasNoIDOfItsOwn(t *testing.T) {
+	item := translate.Item{Message: &translate.MessageItem{Role: translate.ChatRoleAssistant}}
+	if got := rowID(store.OriginOutput, item); got == "" {
+		t.Fatal("rowID(OriginOutput, id-less item) = \"\", want a minted id")
 	}
-	fc := translate.Item{FunctionCall: &translate.FunctionCallItem{ID: "fc_fixed", CallID: "call_1"}}
-	if got := rowID(fc); got != "fc_fixed" {
-		t.Fatalf("rowID(function_call) = %q, want unchanged %q", got, "fc_fixed")
+}
+
+// --- duplicateDisplayedItemID ---
+
+// TestDuplicateDisplayedItemIDFindsASharedNonEmptyID pins the positive
+// case: two items with the SAME non-empty displayed id, of two different
+// modelled kinds, must be reported as a match, by that exact id value -
+// not merely "found something".
+func TestDuplicateDisplayedItemIDFindsASharedNonEmptyID(t *testing.T) {
+	items := []translate.Item{
+		{Message: &translate.MessageItem{ID: "shared_id", Role: translate.ChatRoleUser}},
+		{FunctionCall: &translate.FunctionCallItem{ID: "shared_id", CallID: "call_1"}},
+	}
+	id, dup := duplicateDisplayedItemID(items)
+	if !dup {
+		t.Fatal("duplicateDisplayedItemID = false, want true")
+	}
+	if id != "shared_id" {
+		t.Fatalf("duplicateDisplayedItemID id = %q, want %q", id, "shared_id")
+	}
+}
+
+// TestDuplicateDisplayedItemIDIgnoresEmptyIDs is the negative control
+// stampItemIDs' own scope depends on staying true: two items that both
+// arrived with no id of their own (an Unknown kind, or a bare
+// item_reference) must NOT be flagged, since "" is not a claim that either
+// one is really the other.
+func TestDuplicateDisplayedItemIDIgnoresEmptyIDs(t *testing.T) {
+	items := []translate.Item{
+		{Type: "future_kind", Unknown: json.RawMessage(`{"type":"future_kind"}`)},
+		{Type: "future_kind", Unknown: json.RawMessage(`{"type":"future_kind","x":2}`)},
+	}
+	if id, dup := duplicateDisplayedItemID(items); dup {
+		t.Fatalf("duplicateDisplayedItemID = (%q, true), want (_, false): two id-less items must not collide", id)
+	}
+}
+
+// TestDuplicateDisplayedItemIDAcceptsAllDistinctIDs is the ordinary,
+// well-formed-batch negative control: every item carries its own distinct
+// id, and nothing is reported.
+func TestDuplicateDisplayedItemIDAcceptsAllDistinctIDs(t *testing.T) {
+	items := []translate.Item{
+		{Message: &translate.MessageItem{ID: "msg_a", Role: translate.ChatRoleUser}},
+		{Message: &translate.MessageItem{ID: "msg_b", Role: translate.ChatRoleUser}},
+		{FunctionCall: &translate.FunctionCallItem{ID: "fc_a", CallID: "call_1"}},
+	}
+	if id, dup := duplicateDisplayedItemID(items); dup {
+		t.Fatalf("duplicateDisplayedItemID = (%q, true), want (_, false)", id)
 	}
 }
 
@@ -481,6 +593,28 @@ func TestPersistInputEmptyInputItemsTouchesNoStoreAtAll(t *testing.T) {
 	}
 	if err := s.persistInput(context.Background(), tr); err != nil {
 		t.Fatalf("persistInput err = %v, want nil", err)
+	}
+}
+
+// TestPersistInputRejectsDuplicateDisplayedIDBeforeTouchingTheStore proves
+// the new guard fires ahead of the store lookup, using PanicStore the same
+// way TestPersistInputStoreFalseTouchesNoStoreAtAll does: any store call at
+// all fails this test loudly, naming the method, so a passing run is proof
+// the rejection genuinely happens before storage is ever reached, not
+// merely that AppendItems eventually rejects it.
+func TestPersistInputRejectsDuplicateDisplayedIDBeforeTouchingTheStore(t *testing.T) {
+	s := New(Deps{Store: storeHandleFor(testpg.PanicStore{})})
+	dup := []translate.Item{
+		{Message: &translate.MessageItem{ID: "msg_dupe", Role: translate.ChatRoleUser, Content: []translate.ContentPart{translate.NewInputText("first")}}},
+		{Message: &translate.MessageItem{ID: "msg_dupe", Role: translate.ChatRoleUser, Content: []translate.ContentPart{translate.NewInputText("second")}}},
+	}
+	tr := &turn{
+		ID: "resp_1", OwnerID: "owner-1", CreatedAt: time.Now().UTC(),
+		Req: &createRequest{Store: true, InputItems: dup},
+	}
+	err := s.persistInput(context.Background(), tr)
+	if !errors.Is(err, errDuplicateInputItemID) {
+		t.Fatalf("persistInput err = %v, want errors.Is(err, errDuplicateInputItemID)", err)
 	}
 }
 

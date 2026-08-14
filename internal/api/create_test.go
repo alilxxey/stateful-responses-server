@@ -660,19 +660,38 @@ func TestErrorFromStoreUnwrapsNotFound(t *testing.T) {
 	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
 }
 
-// TestErrorFromStoreMapsConflictToTruthful400NotOpaque500 pins
-// errorFromStore's own client-facing handling of store.ErrConflict:
-// AppendItems' own signal that the caller's request, not this server, is
-// at fault, so it must render as a 400 a caller can act on rather than the
-// opaque 500 an unrecognised error would fall through to - the same
-// unwrap-through-errors.Is discipline TestErrorFromStoreUnwrapsNotFound
-// pins for store.ErrNotFound.
-func TestErrorFromStoreMapsConflictToTruthful400NotOpaque500(t *testing.T) {
+// TestErrorFromStoreMapsConflictTo500NeverBlamesClientInput pins the
+// opposite of what this mapping used to do: store.ErrConflict is now a
+// store-layer invariant no current caller can trip from a client's own
+// request (every row id is minted independently of the item it carries -
+// see rowID's own doc comment), so a real occurrence could only mean this
+// server's own id-minting collided with itself. Rendering it as the
+// caller's fault would blame a client for a bug entirely on this side;
+// this asserts the opaque 500 instead, and specifically that the message
+// never mentions "input" the way the caller-facing duplicate-id rejection
+// below does.
+func TestErrorFromStoreMapsConflictTo500NeverBlamesClientInput(t *testing.T) {
 	rec := writeAPIError(t, errorFromStore(store.ErrConflict))
+	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+
+	wrapped := fmt.Errorf("append items: %w", store.ErrConflict)
+	rec = writeAPIError(t, errorFromStore(wrapped))
+	assertErrorEnvelope(t, rec, http.StatusInternalServerError, ErrorTypeServer, CodeServerError,
+		"The server had an error while processing your request.", "")
+}
+
+// TestErrorFromStoreMapsDuplicateInputItemIDToTruthful400 pins the
+// caller-facing half: errDuplicateInputItemID (persistInput's own guard,
+// reading a client's req.InputItems directly) must render as a 400 a
+// caller can act on, the same unwrap-through-errors.Is discipline
+// TestErrorFromStoreUnwrapsNotFound pins for store.ErrNotFound.
+func TestErrorFromStoreMapsDuplicateInputItemIDToTruthful400(t *testing.T) {
+	rec := writeAPIError(t, errorFromStore(errDuplicateInputItemID))
 	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"'input' contains two items with the same id.", "input")
 
-	wrapped := fmt.Errorf("append items: %w", store.ErrConflict)
+	wrapped := fmt.Errorf("api: persist input: %w: id %q", errDuplicateInputItemID, "msg_dupe")
 	rec = writeAPIError(t, errorFromStore(wrapped))
 	assertErrorEnvelope(t, rec, http.StatusBadRequest, ErrorTypeInvalidRequest, "",
 		"'input' contains two items with the same id.", "input")

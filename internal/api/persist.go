@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -81,52 +82,101 @@ func stampItemIDs(items []translate.Item) {
 	}
 }
 
-// rowID resolves the identifier a stored row's own ID column gets, which is
-// NOT always item.ID(). Two cases diverge from it, for different reasons:
+// rowID mints the identifier a stored row's own ID column gets. Whether it
+// reuses item's own displayed identity (Item.ID()) or mints one fully
+// independent of it turns on origin, because the two origins face opposite
+// hazards from the exact same question - "may this row's key ever equal
+// what the item displays?":
 //
-// An item_reference's own ID() names the item it points AT, never a row of
-// its own (translate.ItemReference's own doc comment says so directly), so
-// it is never safe to reuse as this row's storage key even when it is
-// non-empty - especially when it is non-empty, since that is the ordinary,
-// working case (a bare id-less reference is the malformed one). Reusing the
-// referenced item's own id as this row's key would let one turn's replay of
-// an earlier item share a storage key with rows from other responses
-// entirely: GetItem's own tie-break (order by created_at desc limit 1)
-// resolves an id to whichever row under it is newest, so a cursor another
-// turn already holds for its own, older row under that same id would stop
-// resolving to that row the moment a newer turn wrote one sharing it. A row
-// id minted here instead is never handed to a caller as if it were the
-// reference's own target - see newListEnvelope and listInputItems' own
-// row-id stamping, both of which already treat this column as a storage
-// detail distinct from the item's own identity - so nothing a client reads
-// back changes.
+// An INPUT item's own id can be a client's, and a client is free to supply
+// one, or to resend an item it already holds an id for (an earlier turn's
+// own output, echoed back as a later turn's own input - the loose,
+// client-managed-history shape real SDKs send), and neither is malformed
+// on its own. If an input row's own key were ever that displayed id, the
+// same id would then name several distinct rows across several responses,
+// and GetItem's own tie-break (order by created_at desc limit 1) resolves
+// an id to whichever row is newest: an older turn's own cursor - obtained
+// and handed to a client before any later turn ever wrote a second row
+// under that value - would stop resolving to that turn's own row the
+// moment a newer one shared it. item_reference makes the same point even
+// more directly: its own ID() names the item it points AT, never a row of
+// its own at all (translate.ItemReference's own doc comment says so),
+// regardless of which origin carries it. Both need a row key this layer
+// alone assigns, on every call, never one a client's own request can
+// influence.
 //
-// Any other item type this layer never learned to model at all is the
-// second case: itemIDStampPrefix already refuses to mint an id for it (see
-// its own doc comment - an unmodelled item has no typed field to mint one
-// into), so item.ID() can legitimately still be empty by the time a batch
-// reaches here. Two such items sharing one AppendItems call would otherwise
-// share the SAME empty string in this column: every row in one batch shares
-// one created_at, the table's primary key is (id, created_at), and
-// AppendItems' own ON CONFLICT (id, created_at) DO NOTHING - added for
-// retry idempotency, never for this - would keep only the first and discard
-// the second, real, distinct item a client actually sent.
-// validateItemBatchIDs (internal/store/postgres_items.go) rejects that
-// collision outright as a second line of defence, but minting a fresh id
-// here in the first place is what keeps two such rows from ever sharing a
-// key at all.
+// An OUTPUT item's own id, by contrast, is never a client's: it is minted
+// by this service itself (translate.AccumulatorOptions.MintID) the moment
+// the accumulator builds it, before finishTurn or persistTurnOutcomeSync
+// ever sees it, so a client has no way to choose or repeat it. The one way
+// that same id can appear on a second AppendItems call for the same
+// response is a genuine replay of the exact write that already used it - a
+// worker that appends output items and then gets rescheduled before its
+// status update lands - and that is precisely the case items' own primary
+// key (id, created_at) and InsertItems' own ON CONFLICT DO NOTHING exist to
+// absorb (see itemRows' and finishTurn's own doc comments on t.CreatedAt).
+// Reusing the item's own id here, rather than minting a fresh one on every
+// attempt, is what lets that replay land on the SAME primary key instead of
+// a new one every time, which is the whole mechanism the retry-idempotency
+// guarantee depends on. Output items never carry item_reference (the model
+// never emits one), so the id-vs-origin split above already covers them,
+// but the reference check runs first regardless, as the one rule that
+// holds no matter which side of the upstream call wrote it.
 //
-// Either way, a fresh id minted here is only ever written into the ROW's
-// own column, never back onto the item's own typed payload: translate.
-// ToStored's byte-for-byte contract on the payload itself stays untouched.
-func rowID(item translate.Item) string {
+// Either way, the id is written only into the ROW's own column, never back
+// onto the item's own typed payload: translate.ToStored's byte-for-byte
+// contract on the payload itself stays untouched, and whatever id an item
+// carries (or none) is exactly what it reads back in its own data - see
+// listInputItems' own row-id stamping, which only ever fills in a
+// genuinely empty display id, never overwrites one that already exists.
+func rowID(origin store.Origin, item translate.Item) string {
 	if item.Reference != nil {
 		return ids.Mint(ids.PrefixItem)
 	}
-	if id := item.ID(); id != "" {
-		return id
+	if origin == store.OriginOutput {
+		if id := item.ID(); id != "" {
+			return id
+		}
 	}
 	return ids.Mint(ids.PrefixItem)
+}
+
+// errDuplicateInputItemID marks a create request whose own input array
+// gives the same displayed id to two distinct items. Once every row's own
+// storage key is independent of what it displays (rowID, above), storage
+// itself can no longer detect this on its own: two such items now write
+// two perfectly good, undamaged rows under two unrelated keys, so there is
+// no primary-key collision left for AppendItems to reject. The ambiguity
+// this catches instead is what a client itself is left with afterward - two
+// entries in its own reply that both claim the same id, with nothing in
+// the response able to tell it which one a later reference to that id was
+// ever meant to name - so this layer refuses to guess and rejects the
+// request before anything is written.
+var errDuplicateInputItemID = errors.New("api: two input items share one id")
+
+// duplicateDisplayedItemID reports the first id two or more items in items
+// share through their own displayed identity (Item.ID()), never through
+// anything storage assigns. An item with no id of its own is skipped:
+// every modelled kind but item_reference already has one by the time a
+// request reaches here (stampItemIDs, run inside openTurn before
+// persistInput ever calls this), so an empty ID() at this point names a
+// kind stampItemIDs deliberately never mints for, and two such items
+// sharing "" is not a claim that they are the same item at all - see
+// itemIDStampPrefix's own doc comment for why item_reference and an
+// unmodelled item are both left exactly as they arrived.
+func duplicateDisplayedItemID(items []translate.Item) (string, bool) {
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		id := item.ID()
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			return id, true
+		}
+		seen[id] = struct{}{}
+	}
+	return "", false
 }
 
 // itemRows converts items into the batch store.ItemStore.AppendItems
@@ -144,7 +194,7 @@ func itemRows(responseID, ownerID string, origin store.Origin, items []translate
 			return nil, fmt.Errorf("api: encode item %d: %w", i, err)
 		}
 		rows[i] = store.Item{
-			ID:         rowID(item),
+			ID:         rowID(origin, item),
 			ResponseID: responseID,
 			OwnerID:    ownerID,
 			Origin:     origin,
@@ -283,9 +333,19 @@ func (s *Server) openTurn(ctx context.Context, ownerID, bearer string, req *crea
 // built t.Messages already walked them in. It performs no store call at
 // all when t.Req.Store is false, matching openTurn's own response-row
 // write on that same path.
+//
+// The duplicate-displayed-id check runs before anything else here, ahead
+// of the store lookup: it is a fact about req.InputItems alone, so there
+// is nothing to gain from reaching storage first to discover it, and every
+// other rejection this function can produce (an encode failure, a store
+// outage) already happens before the write too.
 func (s *Server) persistInput(ctx context.Context, t *turn) error {
 	if !t.Req.Store || len(t.Req.InputItems) == 0 {
 		return nil
+	}
+
+	if id, dup := duplicateDisplayedItemID(t.Req.InputItems); dup {
+		return fmt.Errorf("api: persist input: %w: id %q", errDuplicateInputItemID, id)
 	}
 
 	st, err := s.store()

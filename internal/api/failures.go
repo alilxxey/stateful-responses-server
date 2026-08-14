@@ -127,7 +127,7 @@ func errServiceUnavailable() *apiError {
 }
 
 // errorFromStore renders a store failure for a client. store.ErrNotFound,
-// store.ErrConflict, errStoreUnavailable, errPreviousResponseNotReplayable,
+// errDuplicateInputItemID, errStoreUnavailable, errPreviousResponseNotReplayable,
 // errChainBroken and errHistoryBoundExceeded (all history.go) are the only
 // cases with a more specific answer than 500, because they are the only
 // ones this layer's own contract distinguishes from an opaque failure. 500
@@ -138,17 +138,29 @@ func errServiceUnavailable() *apiError {
 // conversation past a configured bound, two input items claiming the same
 // id), not this server's own trouble, and no amount of retrying changes any
 // of them, so each renders as a 400 a caller can act on instead.
-// store.ErrConflict specifically is AppendItems' own in-batch duplicate-id
-// rejection (see validateItemBatchIDs): reachable in practice only from
-// persistInput, since output items carry ids this service mints itself and
-// a genuine collision among those would be this server's own bug rather
-// than the caller's, but the batch a client sent is overwhelmingly the
-// realistic source and errBadRequest's own message is written for that
-// case. The six never overlap in practice - a request either never reached
-// a database at all, reached one that answered "not found" or "conflict",
-// or named a real, owned parent with a problem of its own - but
-// errStoreUnavailable is checked first regardless, so which branch wins is
-// a stated rule rather than an accident of errors.Is's own unwrap order.
+//
+// store.ErrConflict is deliberately NOT one of these: AppendItems' own
+// in-batch duplicate-id guard (validateItemBatchIDs) is a store-layer
+// invariant against any batch that assigns one row id to two rows, but
+// every row's own id is minted independently of the item it carries
+// (rowID, persist.go) before AppendItems ever sees it, so nothing this
+// layer sends it can trip that guard - a real ErrConflict here could only
+// mean this server's own id-minting collided with itself, never that the
+// caller's request was malformed, and rendering it as a client-facing 400
+// would blame the caller for a fault entirely on this side. It falls
+// through to the same opaque 500 any other unclassified failure gets.
+// errDuplicateInputItemID is the caller-facing guard for the same class of
+// request C5/C13 named (internal/api/persist.go's duplicateDisplayedItemID):
+// it reads the client's own req.InputItems directly, before a row id is
+// ever minted, so it is never reachable from anything but a genuinely
+// malformed request.
+//
+// The five never overlap in practice - a request either never reached a
+// database at all, reached one that answered "not found", carried two
+// input items with one displayed id, or named a real, owned parent with a
+// problem of its own - but errStoreUnavailable is checked first
+// regardless, so which branch wins is a stated rule rather than an
+// accident of errors.Is's own unwrap order.
 func errorFromStore(err error) *apiError {
 	if errors.Is(err, errStoreUnavailable) {
 		return errServiceUnavailable()
@@ -165,7 +177,7 @@ func errorFromStore(err error) *apiError {
 	if errors.Is(err, store.ErrNotFound) {
 		return errNotFound()
 	}
-	if errors.Is(err, store.ErrConflict) {
+	if errors.Is(err, errDuplicateInputItemID) {
 		return errBadRequest("'input' contains two items with the same id.", "input")
 	}
 	return errInternal()

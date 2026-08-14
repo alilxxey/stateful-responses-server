@@ -173,6 +173,18 @@ func validateItemBatchOwner(items []Item) error {
 // each other yet claim one id can only ever arise inside a single call,
 // because nothing before this call could already have written one id twice
 // for the conflict clause to be absorbing a second time now.
+//
+// This is a store-layer invariant, not the caller-facing guard against a
+// client sending two items with the same displayed id: internal/api's own
+// rowID mints every row's id independently of the item it carries, so the
+// one caller AppendItems has today can no longer construct a batch that
+// trips this at all (the API layer's own duplicateDisplayedItemID,
+// internal/api/persist.go, rejects a client's duplicate before a row id is
+// ever minted). This check stays regardless, exactly as it would for any
+// future caller that builds a batch some other way: AppendItems' own
+// contract - it must never report success while silently discarding a row
+// - has to hold for whatever calls it next, not only for the one caller
+// that exists right now.
 func validateItemBatchIDs(items []Item) error {
 	seen := make(map[string]struct{}, len(items))
 	for _, it := range items {
