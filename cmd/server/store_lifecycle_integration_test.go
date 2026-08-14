@@ -12,8 +12,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -78,7 +80,17 @@ func TestAttachStoreRecoversWithoutRestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	persistence, closeStore, err := attachStore(ctx, discardLog(), readiness, config.Postgres{
+	// Captured, not discarded: a failure below must be able to show WHY
+	// readyz never flipped, and "the retry loop stopped trying" and "the
+	// retry loop kept trying but Postgres kept refusing the connection" are
+	// two different defects that print an identical bare timeout otherwise.
+	// The second one is a real, reproduced condition under local connection
+	// slot contention, not test noise - a failure message that cannot tell
+	// them apart sends the next person who hits it chasing the wrong bug.
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	persistence, closeStore, err := attachStore(ctx, log, readiness, config.Postgres{
 		DSN: withHost(t, db.DSN, relay.addr()),
 	})
 	t.Cleanup(closeStore)
@@ -96,13 +108,13 @@ func TestAttachStoreRecoversWithoutRestart(t *testing.T) {
 	for time.Now().Before(deadline) {
 		if readyzCode(readiness) == http.StatusOK {
 			if got := persistence.Get(); got == nil {
-				t.Fatal("readyz reports ready but persistence.Get() is still nil: the API layer would keep answering errStoreUnavailable forever despite a healthy probe")
+				t.Fatalf("readyz reports ready but persistence.Get() is still nil: the API layer would keep answering errStoreUnavailable forever despite a healthy probe; reconnect log:\n%s", logBuf.String())
 			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("readyz never reported ready after the database became reachable")
+	t.Fatalf("readyz never reported ready within the deadline after the outage ended; reconnect log below - if it names a real Postgres error rather than silence, the deadline was too short for the load this run was under, not a regression:\n%s", logBuf.String())
 }
 
 func hostOf(t *testing.T, dsn string) string {

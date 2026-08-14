@@ -58,6 +58,27 @@ func stubBackoff(t *testing.T) *[]time.Duration {
 	return &got
 }
 
+// assertJitteredSchedule checks that got - the exact durations sleepBackoff
+// asked timeAfter for - has the same length as base (backoffDuration's own
+// unjittered schedule) and that each entry falls inside [base[i]/2, base[i]],
+// the range jitter can produce. Asserting a range here, not equality, is
+// what lets every test below survive jitter deterministically instead of
+// occasionally flaking on whichever sample the RNG picked; the schedule
+// itself is still pinned exactly by TestBackoffDurationSchedule, which
+// calls backoffDuration directly and never sees jitter at all.
+func assertJitteredSchedule(t *testing.T, got, base []time.Duration) {
+	t.Helper()
+	if len(got) != len(base) {
+		t.Fatalf("sleepBackoff schedule length = %d, want %d (got %v, unjittered schedule %v)", len(got), len(base), got, base)
+	}
+	for i, b := range base {
+		lo := b / 2
+		if got[i] < lo || got[i] > b {
+			t.Fatalf("sleepBackoff schedule[%d] = %v, want within [%v, %v] (jitter around backoffDuration(%d)=%v)", i, got[i], lo, b, i, b)
+		}
+	}
+}
+
 // TestCompleteRoundTripPassthrough exercises one successful call end to
 // end against a real HTTP server: the request lands on /v1/chat/completions
 // with Accept: application/json, the caller's bearer is forwarded as-is
@@ -117,9 +138,12 @@ func TestCompleteRoundTripPassthrough(t *testing.T) {
 // and gives Complete a caller bearer that must never reach the wire, then
 // checks the server actually receives the configured service credential
 // instead. It also pins OnLatency: fired exactly once, with streaming
-// asserted false (Complete is the non-streaming path), which is the one
-// value in that callback this test can assert exactly — the duration
-// itself is real wall time, so it is only sanity-checked as non-negative.
+// asserted false (Complete is the non-streaming path); the duration itself
+// is real wall time, so it cannot be pinned to an exact value, but it must
+// be strictly positive - a client that always reports 0 for this call's
+// latency is exactly the regression the histogram behind OnLatency exists
+// to catch, and 0 is not a value a real round trip over a live socket ever
+// actually produces.
 func TestCompleteStaticKeyOverridesCallerBearer(t *testing.T) {
 	const serviceKey = "svc-static-key-77"
 	const callerBearer = "caller-supplied-should-be-ignored"
@@ -159,8 +183,8 @@ func TestCompleteStaticKeyOverridesCallerBearer(t *testing.T) {
 	if gotStreaming != false {
 		t.Fatalf("OnLatency streaming = %v, want false: Complete is the non-streaming call path", gotStreaming)
 	}
-	if gotLatency < 0 {
-		t.Fatalf("OnLatency duration = %v, want >= 0", gotLatency)
+	if gotLatency <= 0 {
+		t.Fatalf("OnLatency duration = %v, want > 0: a real round trip to server took measurable wall time, and a client that always reports 0 must fail this", gotLatency)
 	}
 }
 
@@ -235,10 +259,7 @@ func TestCompleteRetriesTwo429sThenSucceeds(t *testing.T) {
 	if unknownCount != 0 {
 		t.Fatalf("OnUnknownTransportError fired %d times, want 0: a 429 is a named HTTP-status classification, never the transport fail-open default", unknownCount)
 	}
-	wantDurations := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
-	if !slices.Equal(*durations, wantDurations) {
-		t.Fatalf("sleepBackoff schedule = %v, want %v", *durations, wantDurations)
-	}
+	assertJitteredSchedule(t, *durations, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond})
 }
 
 // TestCompleteExhaustsRetriesAndReturnsLastError pins the loop's other
@@ -281,9 +302,7 @@ func TestCompleteExhaustsRetriesAndReturnsLastError(t *testing.T) {
 	if !slices.Equal(reasons, []string{"503", "503"}) {
 		t.Fatalf("OnUpstreamError reasons = %v, want [\"503\" \"503\"]", reasons)
 	}
-	if !slices.Equal(*durations, []time.Duration{100 * time.Millisecond}) {
-		t.Fatalf("sleepBackoff schedule = %v, want exactly one 100ms wait", *durations)
-	}
+	assertJitteredSchedule(t, *durations, []time.Duration{100 * time.Millisecond})
 }
 
 // TestCompleteBadRequestIsNotRetried asserts the full shape of a
@@ -715,9 +734,7 @@ func TestCompleteTransportErrorIsRetriedThenExhausted(t *testing.T) {
 	if !slices.Equal(reasons, []string{"connection", "connection", "connection"}) {
 		t.Fatalf("OnUpstreamError reasons = %v, want three \"connection\" entries (the first attempt plus two retries)", reasons)
 	}
-	if !slices.Equal(*durations, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}) {
-		t.Fatalf("sleepBackoff schedule = %v, want two waits between three attempts", *durations)
-	}
+	assertJitteredSchedule(t, *durations, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond})
 }
 
 // TestCompleteMalformedEndpointFailsWithoutRetry exercises Complete's
@@ -968,6 +985,43 @@ func TestBackoffDurationSchedule(t *testing.T) {
 	}
 }
 
+// TestJitterStaysInRangeAndVaries proves jitter actually randomises rather
+// than merely satisfying the bound a no-op "return d unchanged" would also
+// satisfy: a fixed number of calls at the same input must land on more than
+// one distinct value, and the spread across them must cover a meaningful
+// portion of [d/2, d], not two adjacent nanoseconds a rounding quirk could
+// produce.
+func TestJitterStaysInRangeAndVaries(t *testing.T) {
+	const d = 1000 * time.Millisecond
+	seen := map[time.Duration]bool{}
+	minGot, maxGot := d, time.Duration(0)
+	for i := 0; i < 200; i++ {
+		got := jitter(d)
+		if got < d/2 || got > d {
+			t.Fatalf("jitter(%v) = %v, want within [%v, %v]", d, got, d/2, d)
+		}
+		seen[got] = true
+		if got < minGot {
+			minGot = got
+		}
+		if got > maxGot {
+			maxGot = got
+		}
+	}
+	if len(seen) < 2 {
+		t.Fatalf("jitter(%v) returned the same value on all 200 calls (%v): no randomisation is happening", d, minGot)
+	}
+	if maxGot-minGot < d/4 {
+		t.Fatalf("jitter(%v) spread was only %v across 200 calls, want at least %v: too narrow to be real jitter", d, maxGot-minGot, d/4)
+	}
+}
+
+func TestJitterZeroInputReturnsZero(t *testing.T) {
+	if got := jitter(0); got != 0 {
+		t.Fatalf("jitter(0) = %v, want 0", got)
+	}
+}
+
 // TestSleepBackoffRecordsScheduleWithoutRealWaiting asserts
 // "sleepBackoff waits the right amount" without ever measuring how long
 // the test itself took as the correctness signal: it records the exact
@@ -988,10 +1042,7 @@ func TestSleepBackoffRecordsScheduleWithoutRealWaiting(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
 		t.Fatalf("elapsed = %v, want well under the real ~700ms this schedule would take unstubbed", elapsed)
 	}
-	want := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
-	if !slices.Equal(*durations, want) {
-		t.Fatalf("recorded durations = %v, want %v", *durations, want)
-	}
+	assertJitteredSchedule(t, *durations, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond})
 }
 
 // TestSleepBackoffHonoursCancellation uses the real timer (no stub): ctx is

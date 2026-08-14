@@ -204,9 +204,7 @@ func TestStreamRetriesTransientStatusBeforeEstablishingThenSucceeds(t *testing.T
 	if !slices.Equal(reasons, []string{"503"}) {
 		t.Fatalf("OnUpstreamError reasons = %v, want [\"503\"]", reasons)
 	}
-	if !slices.Equal(*durations, []time.Duration{100 * time.Millisecond}) {
-		t.Fatalf("sleepBackoff schedule = %v, want exactly one 100ms wait", *durations)
-	}
+	assertJitteredSchedule(t, *durations, []time.Duration{100 * time.Millisecond})
 
 	if !st.Next() {
 		t.Fatalf("Next() = false, want the established stream's frame; Err = %v", st.Err())
@@ -377,9 +375,7 @@ func TestStreamTransportErrorIsRetriedThenExhausted(t *testing.T) {
 	if !slices.Equal(reasons, []string{"connection", "connection", "connection"}) {
 		t.Fatalf("OnUpstreamError reasons = %v, want three \"connection\" entries (the first attempt plus two retries)", reasons)
 	}
-	if !slices.Equal(*durations, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}) {
-		t.Fatalf("sleepBackoff schedule = %v, want two waits between three attempts", *durations)
-	}
+	assertJitteredSchedule(t, *durations, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond})
 }
 
 // TestStreamBackoffCancelledDuringHTTPStatusRetry covers the branch none of

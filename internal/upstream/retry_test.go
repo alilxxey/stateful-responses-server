@@ -132,9 +132,7 @@ func TestStreamMaxRetriesOneOnPermanentFailureIsTwoCalls(t *testing.T) {
 	if !slices.Equal(reasons, []string{"503", "503"}) {
 		t.Fatalf("OnUpstreamError reasons = %v, want [\"503\" \"503\"]", reasons)
 	}
-	if !slices.Equal(*durations, []time.Duration{100 * time.Millisecond}) {
-		t.Fatalf("sleepBackoff schedule = %v, want exactly one 100ms wait", *durations)
-	}
+	assertJitteredSchedule(t, *durations, []time.Duration{100 * time.Millisecond})
 }
 
 // TestStreamZeroRetriesStillClassifiesRetryable is the distinction the
@@ -203,9 +201,7 @@ func TestSleepBackoffCancelledContextAndAttemptTenCeiling(t *testing.T) {
 		if err := sleepBackoff(context.Background(), 10); err != nil {
 			t.Fatalf("sleepBackoff(10): %v", err)
 		}
-		if !slices.Equal(*durations, []time.Duration{2 * time.Second}) {
-			t.Fatalf("sleepBackoff(10) asked timeAfter for %v, want exactly [2s]: attempt 10 is far past the doubling schedule's own reach and must clamp to the ceiling, not exceed it", *durations)
-		}
+		assertJitteredSchedule(t, *durations, []time.Duration{2 * time.Second})
 	})
 }
 
