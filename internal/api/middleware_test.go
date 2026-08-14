@@ -5,11 +5,131 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 )
+
+// --- requestID ---
+
+// TestRequestIDGeneratesAndEchoesWhenClientSuppliesNone proves both halves
+// of requestID's contract on the path with no client input to trust: the
+// response header must carry an id, the handler must see that SAME id
+// through RequestIDFrom (not a second, independently generated one), and
+// the id must actually look minted (the "req_" + ULID shape this package
+// uses), not merely be present - a header set to any non-empty placeholder
+// would pass a presence check but fail this.
+func TestRequestIDGeneratesAndEchoesWhenClientSuppliesNone(t *testing.T) {
+	var sawInContext string
+	handler := requestID(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawInContext = RequestIDFrom(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/no-client-id", nil))
+
+	gotHeader := rec.Header().Get(requestIDHeader)
+	if gotHeader == "" {
+		t.Fatal("X-Request-Id response header is empty, want a minted id: this is the only handle a caller gets for correlating an opaque failure with a server-side log line")
+	}
+	if !strings.HasPrefix(gotHeader, "req_") {
+		t.Fatalf("X-Request-Id response header = %q, want a minted id starting with \"req_\"", gotHeader)
+	}
+	if sawInContext != gotHeader {
+		t.Fatalf("RequestIDFrom(handler's context) = %q, response header = %q, want the same value: the handler and the caller must agree on this request's id", sawInContext, gotHeader)
+	}
+}
+
+// TestRequestIDEchoesValidClientSuppliedIDExactly proves requestID does not
+// always mint its own id: a client-supplied id within the length bound must
+// come back byte for byte, in both the response header and the handler's
+// own context - not a "req_"-prefixed replacement, and not a truncated or
+// otherwise altered copy.
+func TestRequestIDEchoesValidClientSuppliedIDExactly(t *testing.T) {
+	const clientID = "client-chosen-request-id-4471"
+
+	var sawInContext string
+	handler := requestID(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawInContext = RequestIDFrom(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/client-supplied-id", nil)
+	req.Header.Set(requestIDHeader, clientID)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(requestIDHeader); got != clientID {
+		t.Fatalf("X-Request-Id response header = %q, want the client-supplied %q echoed back exactly", got, clientID)
+	}
+	if sawInContext != clientID {
+		t.Fatalf("RequestIDFrom(handler's context) = %q, want the client-supplied %q", sawInContext, clientID)
+	}
+}
+
+// TestRequestIDReplacesClientSuppliedIDPastLengthCap reproduces the second
+// survival the finding this test closes named: removing the 128-char cap
+// on a client-supplied id (e.g. narrowing the guard to `id == ""`) lets an
+// arbitrarily long, attacker-controlled string flow straight into every log
+// line this request produces via slog.String("request_id", ...). A
+// oversized id must be replaced with a freshly minted one, in both the
+// response header and the handler's own context, not merely rejected or
+// truncated - truncating it would still let a client choose most of what
+// ends up in the log.
+func TestRequestIDReplacesClientSuppliedIDPastLengthCap(t *testing.T) {
+	oversized := strings.Repeat("a", 129)
+
+	var sawInContext string
+	handler := requestID(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawInContext = RequestIDFrom(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/oversized-client-id", nil)
+	req.Header.Set(requestIDHeader, oversized)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	gotHeader := rec.Header().Get(requestIDHeader)
+	if gotHeader == oversized {
+		t.Fatalf("X-Request-Id response header echoed the 129-byte client-supplied id verbatim, want it replaced with a minted one: an unbounded client-controlled value must not reach the response header or the logs it seeds")
+	}
+	if !strings.HasPrefix(gotHeader, "req_") {
+		t.Fatalf("X-Request-Id response header = %q, want a freshly minted id starting with \"req_\" once the client-supplied one exceeded the length cap", gotHeader)
+	}
+	if len(gotHeader) > 128 {
+		t.Fatalf("X-Request-Id response header is %d bytes, want at most 128: a minted replacement must itself respect the same bound it exists to enforce", len(gotHeader))
+	}
+	if sawInContext != gotHeader {
+		t.Fatalf("RequestIDFrom(handler's context) = %q, response header = %q, want the same value", sawInContext, gotHeader)
+	}
+}
+
+// TestRequestIDAcceptsIDExactlyAtLengthCap pins the boundary itself: 128
+// bytes is the last length requestID's own guard (len(id) > 128) still
+// accepts, not the first it rejects. Off-by-one on that comparison would
+// only be caught here, one byte on either side of the cap being tested by
+// TestRequestIDEchoesValidClientSuppliedIDExactly (well under it) and
+// TestRequestIDReplacesClientSuppliedIDPastLengthCap (one byte over it).
+func TestRequestIDAcceptsIDExactlyAtLengthCap(t *testing.T) {
+	exactly128 := strings.Repeat("b", 128)
+
+	handler := requestID(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/exactly-128-byte-id", nil)
+	req.Header.Set(requestIDHeader, exactly128)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(requestIDHeader); got != exactly128 {
+		t.Fatalf("X-Request-Id response header = %q, want the 128-byte client-supplied id echoed back exactly (128 is the boundary, not yet over the cap)", got)
+	}
+}
 
 // TestRequestStateCarriesOwnerAndBearer exercises context.go's own storage
 // contract directly, with no HTTP layer in between: markOwner is the only
