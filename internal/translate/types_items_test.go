@@ -3,6 +3,7 @@ package translate
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -206,6 +207,89 @@ func TestMessageItemStrictFormArrayContent(t *testing.T) {
 	}
 	if len(item.Message.Content) != 1 || item.Message.Content[0].Type != PartTypeInputText {
 		t.Fatalf("Content = %+v", item.Message.Content)
+	}
+}
+
+// TestContentPartRejectsNonTextTypes covers ContentPart.UnmarshalJSON
+// directly, independent of anything Item or MessageItem does around it:
+// every type outside {input_text, output_text, refusal} must error with
+// ErrUnsupportedContentPart, naming the offending type, rather than
+// silently reducing to {type, text} the way this struct's plain fields
+// would otherwise allow.
+func TestContentPartRejectsNonTextTypes(t *testing.T) {
+	types := []string{"input_image", "input_file", "input_audio", "made_up_part_type"}
+	for _, typ := range types {
+		t.Run(typ, func(t *testing.T) {
+			raw := `{"type":"` + typ + `","image_url":"https://example.com/x.png","detail":"high"}`
+			var part ContentPart
+			err := json.Unmarshal([]byte(raw), &part)
+			if err == nil {
+				t.Fatalf("Unmarshal(%s): expected an error, got part=%+v", typ, part)
+			}
+			if !errors.Is(err, ErrUnsupportedContentPart) {
+				t.Fatalf("Unmarshal(%s): error = %v, want it to wrap ErrUnsupportedContentPart", typ, err)
+			}
+			var unsupported *UnsupportedContentPartError
+			if !errors.As(err, &unsupported) {
+				t.Fatalf("Unmarshal(%s): error = %v, want an *UnsupportedContentPartError", typ, err)
+			}
+			if unsupported.PartType != typ {
+				t.Fatalf("UnsupportedContentPartError.PartType = %q, want %q", unsupported.PartType, typ)
+			}
+		})
+	}
+}
+
+// TestContentPartAcceptsEverySupportedType is the positive control for
+// TestContentPartRejectsNonTextTypes: every type this build actually
+// renders and reads back must still decode cleanly.
+func TestContentPartAcceptsEverySupportedType(t *testing.T) {
+	for _, typ := range []string{PartTypeInputText, PartTypeOutputText, PartTypeRefusal} {
+		t.Run(typ, func(t *testing.T) {
+			raw := `{"type":"` + typ + `","text":"hi","refusal":"no"}`
+			var part ContentPart
+			if err := json.Unmarshal([]byte(raw), &part); err != nil {
+				t.Fatalf("Unmarshal(%s): unexpected error: %v", typ, err)
+			}
+			if part.Type != typ {
+				t.Fatalf("Type = %q, want %q", part.Type, typ)
+			}
+		})
+	}
+}
+
+// TestParseInputPropagatesUnsupportedContentPartFromTopLevelObject covers
+// the '{' branch of ParseInput (a single item sent unwrapped, not inside an
+// array): a non-text content part inside it must surface
+// ErrUnsupportedContentPart to the caller, exactly as the array branch
+// does, rather than being swallowed the way a merely-unrecognised object
+// would be.
+func TestParseInputPropagatesUnsupportedContentPartFromTopLevelObject(t *testing.T) {
+	raw := `{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/x.png"}]}`
+	_, err := ParseInput(json.RawMessage(raw), ParseOptions{})
+	if err == nil {
+		t.Fatal("ParseInput: expected an error for a non-text content part, got nil")
+	}
+	if !errors.Is(err, ErrUnsupportedContentPart) {
+		t.Fatalf("ParseInput: error = %v, want it to wrap ErrUnsupportedContentPart", err)
+	}
+}
+
+// TestParseInputPropagatesUnsupportedContentPartFromArrayEntry is the same
+// property through the array branch: a non-text content part inside one
+// array entry must abort the whole ParseInput call with
+// ErrUnsupportedContentPart, never degrade to Item{Type: unknownTypeLabel}
+// the way a merely-unrecognised object entry does (see parseInputItem's own
+// doc comment on why the two must not be conflated).
+func TestParseInputPropagatesUnsupportedContentPartFromArrayEntry(t *testing.T) {
+	raw := `[{"role":"user","content":"hi"},` +
+		`{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/x.png"}]}]`
+	items, err := ParseInput(json.RawMessage(raw), ParseOptions{})
+	if err == nil {
+		t.Fatalf("ParseInput: expected an error for a non-text content part, got items=%+v", items)
+	}
+	if !errors.Is(err, ErrUnsupportedContentPart) {
+		t.Fatalf("ParseInput: error = %v, want it to wrap ErrUnsupportedContentPart", err)
 	}
 }
 

@@ -686,6 +686,50 @@ func TestCreateSyncEchoesUpstreamResolvedModelNotRequested(t *testing.T) {
 	}
 }
 
+// TestFinishTurnAlsoStampsTheResolvedModelOnAFailedTurn is the finishTurn
+// sibling of TestCreateSyncEchoesUpstreamResolvedModelNotRequested: a
+// COMPLETED turn's terminal status is written by persistTurnOutcomeSync, but
+// a FAILED one (historyReplayable's own false branch) is written by
+// finishTurn's separate, detached path instead. Model is captured on the
+// same footing as Usage in TranslateCompletion - before the malformed-input
+// guard, not after - specifically so a reply that names a real model but
+// carries no usable choice still reports which model declined to answer,
+// and this pins that finishTurn's own StatusUpdate actually carries it
+// through, not only persistTurnOutcomeSync's.
+func TestFinishTurnAlsoStampsTheResolvedModelOnAFailedTurn(t *testing.T) {
+	const requested = "team-alias-malformed"
+	const resolved = "concrete-model-malformed"
+	upURL := newSingleStepFakeUpstream(t, requested, fakeupstream.Step{
+		Completion: fmt.Sprintf(`{"id":"x","object":"chat.completion","model":%q,"choices":[]}`, resolved),
+	})
+	st := newSyncStore()
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	rec := serveCreateResponse(s, fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"hi"}]}`, requested))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp translate.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Status != translate.StatusFailed {
+		t.Fatalf("Status = %q, want %q: this scenario must exercise finishTurn's own non-replayable path", resp.Status, translate.StatusFailed)
+	}
+	if resp.Model != resolved {
+		t.Fatalf("response Model = %q, want the upstream-resolved %q even on a malformed reply", resp.Model, resolved)
+	}
+
+	st.waitForFinishTurn(t)
+	gotStatus := st.lastStatus()
+	if gotStatus.Status != store.StatusFailed {
+		t.Fatalf("stored Status = %q, want %q", gotStatus.Status, store.StatusFailed)
+	}
+	if gotStatus.Model == nil || *gotStatus.Model != resolved {
+		t.Fatalf("stored StatusUpdate.Model = %v, want a pointer to the resolved %q: finishTurn must carry Model through exactly like persistTurnOutcomeSync does", gotStatus.Model, resolved)
+	}
+}
+
 // TestCreateSyncNonJSONCompletionBodyGetsTheSameContractAsEmptyChoices covers
 // the sibling malformed shape to TestCreateSyncMalformedCompletionAnswers200:
 // a 2xx response whose body is not even JSON at all. This must answer
