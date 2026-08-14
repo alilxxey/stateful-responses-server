@@ -3,8 +3,8 @@ package main
 import (
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs/obstest"
 )
 
 // shutdownDeadlineLabels names the one series stream_terminations_total

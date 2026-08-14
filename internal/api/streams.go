@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 // StreamGate caps concurrent streams per pod and lets shutdown wait for the

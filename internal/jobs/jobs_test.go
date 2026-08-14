@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs/obstest"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
 )
 
 // discardLog is a logger tests can pass without printing to the test's own

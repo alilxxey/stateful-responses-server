@@ -8,9 +8,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/auth"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/alilxxey/stateful-responses-server/internal/auth"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/translate"
 )
 
 // createRequest is a POST /v1/responses body once it has been read,

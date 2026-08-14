@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	reasoningsplit "github.com/stateful-responses/stateful-responses-server/internal/reasoning"
+	reasoningsplit "github.com/alilxxey/stateful-responses-server/internal/reasoning"
 )
 
 // --- fixtures specific to the non-streaming path ---

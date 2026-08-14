@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
 )
 
 // TestCompressBlobFalseSkipsCompression pins the compress=false path: the

@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
+	"github.com/alilxxey/stateful-responses-server/internal/store/sqlcgen"
 )
 
 // --- Conversations ---

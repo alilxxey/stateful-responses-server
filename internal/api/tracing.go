@@ -9,7 +9,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 // tracing opens one server span per request and closes it when the handler

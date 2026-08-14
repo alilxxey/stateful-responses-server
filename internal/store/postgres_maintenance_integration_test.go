@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/ids"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/ids"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
 )
 
 func mustCreateConversationAt(t *testing.T, ctx context.Context, s store.Store, owner string, createdAt time.Time) store.Conversation {

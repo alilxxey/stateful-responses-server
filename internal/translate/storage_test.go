@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
 )
 
 // strPtr is a tiny helper so table rows below can write a literal instead of

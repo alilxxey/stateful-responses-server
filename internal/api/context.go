@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 // requestState carries facts a handler only learns while it runs, for the

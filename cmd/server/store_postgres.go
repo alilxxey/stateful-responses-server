@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
 )
 
 // The backend is linked here rather than in main so the store package never

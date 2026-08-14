@@ -3,7 +3,7 @@ package upstream
 import (
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/reasoning"
+	"github.com/alilxxey/stateful-responses-server/internal/reasoning"
 )
 
 // TestReasoningModeConstantsMatchLeafPackage pins upstream.ReasoningMode's

@@ -15,7 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const tracerName = "github.com/stateful-responses/stateful-responses-server"
+const tracerName = "github.com/alilxxey/stateful-responses-server"
 
 type TracingOptions struct {
 	Enabled     bool

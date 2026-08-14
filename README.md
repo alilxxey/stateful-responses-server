@@ -1,5 +1,8 @@
 # stateful-responses-server
 
+[![CI](https://github.com/alilxxey/stateful-responses-server/actions/workflows/ci.yml/badge.svg)](https://github.com/alilxxey/stateful-responses-server/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A stateful [OpenAI Responses API](https://platform.openai.com/docs/api-reference/responses)
 in front of any OpenAI-compatible `/v1/chat/completions` backend.
 
@@ -99,7 +102,17 @@ Full reference: [docs/configuration.md](docs/configuration.md).
 
 The Helm chart under `chart/` renders the whole deployment, with Postgres
 and Valkey either bundled as subcharts or pointed at managed instances.
-See [docs/operations.md](docs/operations.md).
+Each tagged release publishes both the image and the chart to GHCR:
+
+```sh
+helm install srs oci://ghcr.io/alilxxey/charts/stateful-responses-server \
+  --set upstream.baseUrl=http://your-backend:8000/v1 \
+  --set postgresql.enabled=true
+```
+
+Read [the GitOps note](docs/operations.md#deploying-with-a-gitops-controller)
+first if Argo CD or Flux will be rendering this. See
+[docs/operations.md](docs/operations.md).
 
 ## Status
 

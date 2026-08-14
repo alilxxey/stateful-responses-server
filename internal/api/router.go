@@ -11,11 +11,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/auth"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+	"github.com/alilxxey/stateful-responses-server/internal/auth"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/sealed"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/upstream"
 )
 
 // StoreHandle is a store.Store that can be swapped in after construction.

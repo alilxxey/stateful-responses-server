@@ -9,8 +9,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
 )
 
 // serveRouter drives one request through h - the real chi mux, or a scratch

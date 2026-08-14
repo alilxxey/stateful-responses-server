@@ -15,14 +15,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/api"
-	"github.com/stateful-responses/stateful-responses-server/internal/cache"
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
-	"github.com/stateful-responses/stateful-responses-server/internal/jobs"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+	"github.com/alilxxey/stateful-responses-server/internal/api"
+	"github.com/alilxxey/stateful-responses-server/internal/cache"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/internal/jobs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/sealed"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/upstream"
 )
 
 var (

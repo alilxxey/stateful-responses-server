@@ -3,7 +3,7 @@ package main
 import (
 	"log/slog"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 // reportAbandonedWork records the one signal an operator has for a rollout

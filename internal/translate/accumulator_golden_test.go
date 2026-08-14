@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/sseframe"
+	"github.com/alilxxey/stateful-responses-server/internal/sseframe"
 )
 
 // update regenerates every golden fixture this file reads instead of

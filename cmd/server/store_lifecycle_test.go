@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/api"
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/api"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
 )
 
 func discardLog() *slog.Logger {

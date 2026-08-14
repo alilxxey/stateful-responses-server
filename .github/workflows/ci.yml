@@ -126,6 +126,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
+      # The bundled subcharts are not vendored in git, so they have to be
+      # fetched before anything can render the chart.
+      - run: helm dependency update chart
       - run: make chart-lint
 
   image:

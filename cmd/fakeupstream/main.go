@@ -60,7 +60,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
+	"github.com/alilxxey/stateful-responses-server/internal/fakeupstream"
 )
 
 // newServer builds the *http.Server this binary exposes: fakeupstream's

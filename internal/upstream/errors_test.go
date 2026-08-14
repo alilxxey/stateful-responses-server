@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/alilxxey/stateful-responses-server/internal/translate"
 )
 
 // TestClassifyStatusTable exercises every branch classifyStatus can take:

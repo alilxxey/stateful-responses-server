@@ -11,7 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/oklog/ulid/v2"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 const requestIDHeader = "X-Request-Id"

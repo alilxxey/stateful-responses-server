@@ -1,4 +1,4 @@
-module github.com/stateful-responses/stateful-responses-server
+module github.com/alilxxey/stateful-responses-server
 
 go 1.26
 

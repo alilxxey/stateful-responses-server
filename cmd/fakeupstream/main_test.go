@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
+	"github.com/alilxxey/stateful-responses-server/internal/fakeupstream"
 )
 
 // chatRequestBody builds the minimal /v1/chat/completions request body this

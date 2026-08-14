@@ -12,8 +12,8 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
-	"github.com/stateful-responses/stateful-responses-server/migrations"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/migrations"
 )
 
 // migrateUsage lists the subcommands the chart's migration hook may pass as args.

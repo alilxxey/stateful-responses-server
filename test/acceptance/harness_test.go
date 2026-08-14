@@ -36,8 +36,8 @@ import (
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/fakeupstream"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 // acceptanceToken and acceptanceOwner are the harness's own fixed identity:

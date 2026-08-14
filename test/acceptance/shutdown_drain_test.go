@@ -40,7 +40,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
+	"github.com/alilxxey/stateful-responses-server/internal/fakeupstream"
 )
 
 const (

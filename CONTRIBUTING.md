@@ -8,7 +8,7 @@
 - Python and Node/npm on `PATH` for the acceptance suite: it bootstraps
   its own isolated virtualenv and `node_modules` on first run rather than
   assuming either is already installed globally.
-- `golangci-lint` (the exact version pinned in `.gitlab-ci.yml`'s
+- `golangci-lint` (the exact version pinned in `.github/workflows/ci.yml`'s
   `GOLANGCI_LINT_IMAGE`) for `make lint`.
 - `helm` if you are changing `chart/`.
 

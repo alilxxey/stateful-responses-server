@@ -9,10 +9,10 @@ import (
 	"context"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/ids"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/ids"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store/sqlcgen"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
 )
 
 // TestItemPayloadRoundTripIsByteIdenticalThroughRealStore is the proof a

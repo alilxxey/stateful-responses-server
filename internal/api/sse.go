@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/sseframe"
-	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/sseframe"
+	"github.com/alilxxey/stateful-responses-server/internal/translate"
 )
 
 // Terminating event types are translate.EventResponseCompleted,

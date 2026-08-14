@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
+	"github.com/alilxxey/stateful-responses-server/internal/obs/obstest"
 )
 
 // --- requestID ---

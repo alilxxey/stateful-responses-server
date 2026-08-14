@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
 )
 
 func strPtr(s string) *string { return &s }

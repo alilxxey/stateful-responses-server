@@ -4,9 +4,9 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/translate"
-	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/translate"
+	"github.com/alilxxey/stateful-responses-server/internal/upstream"
 )
 
 // apiError is a failure a handler has already classified but not yet

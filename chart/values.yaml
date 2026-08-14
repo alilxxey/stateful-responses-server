@@ -4,7 +4,7 @@ fullnameOverride: ""
 replicaCount: 2
 
 image:
-  repository: stateful-responses-server
+  repository: ghcr.io/alilxxey/stateful-responses-server
   tag: ""
   pullPolicy: IfNotPresent
 

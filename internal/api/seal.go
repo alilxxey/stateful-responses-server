@@ -3,8 +3,8 @@ package api
 import (
 	"log/slog"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
-	"github.com/stateful-responses/stateful-responses-server/internal/translate"
+	"github.com/alilxxey/stateful-responses-server/internal/sealed"
+	"github.com/alilxxey/stateful-responses-server/internal/translate"
 )
 
 // unsealOpen builds the open callback internal/translate's UnsealReasoning

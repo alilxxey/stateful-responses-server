@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/sealed"
-	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+	"github.com/alilxxey/stateful-responses-server/internal/sealed"
+	"github.com/alilxxey/stateful-responses-server/internal/upstream"
 )
 
 // env builds a Lookup with the one variable every Load call needs to clear

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/ids"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/ids"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
 )
 
 // typesEventsSource is types_events.go's own text, embedded at BUILD time

@@ -12,8 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
+	"github.com/alilxxey/stateful-responses-server/internal/obs/obstest"
+	"github.com/alilxxey/stateful-responses-server/internal/store/sqlcgen"
 )
 
 // The tests below run against a fake sqlcgen.DBTX rather than a live

@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/sqlcgen"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/store/sqlcgen"
 )
 
 // itemFromRow converts one generated row into the store's Item shape.

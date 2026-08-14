@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/ids"
+	"github.com/alilxxey/stateful-responses-server/internal/ids"
 )
 
 // decodeResponseFields unmarshals a Response's marshalled bytes into a raw

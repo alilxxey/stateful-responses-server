@@ -4,9 +4,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/upstream"
 )
 
 // newUpstreamOptions builds the upstream.Options this process runs with,

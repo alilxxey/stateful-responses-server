@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/api"
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/api"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 // TestDefaultConfigAnswersRequestsInsteadOfOpaque500 replays run()'s own

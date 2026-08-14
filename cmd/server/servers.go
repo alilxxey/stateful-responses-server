@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
 )
 
 // newPublicServer builds the internet-facing http.Server. ReadTimeout is the

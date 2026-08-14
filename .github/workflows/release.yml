@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # The image and the chart are published from the same tag so a release is
+  # one artifact set, not two that can drift. VERSION and REVISION are build
+  # args rather than defaults baked into the Dockerfile: the binary reports
+  # them in its startup line, and an image that says "dev" in production is
+  # an image nobody can trace back to a commit.
+  image:
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          sbom: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ github.repository }}:${{ steps.meta.outputs.version }}
+            ${{ env.REGISTRY }}/${{ github.repository }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # The chart goes to the same registry as an OCI artifact, so
+  # `helm install oci://ghcr.io/<owner>/charts/stateful-responses-server`
+  # works without a chart repository to host separately.
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+
+      - name: Version the chart from the tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          helm dependency update chart
+          helm package chart --version "$version" --app-version "$version"
+
+      - name: Push
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" \
+            | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
+          version="${GITHUB_REF_NAME#v}"
+          helm push "stateful-responses-server-${version}.tgz" \
+            "oci://ghcr.io/${{ github.repository_owner }}/charts"
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [image, chart]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ```sh
+            docker pull ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            helm install srs oci://ghcr.io/${{ github.repository_owner }}/charts/stateful-responses-server \
+              --version ${GITHUB_REF_NAME#v} \
+              --set upstream.baseUrl=http://your-backend:8000/v1
+            ```

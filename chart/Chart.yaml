@@ -2,22 +2,22 @@ apiVersion: v2
 name: stateful-responses-server
 description: Stateful OpenAI Responses API server in front of any OpenAI-compatible /v1/chat/completions upstream
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.2.1
+appVersion: "0.2.1"
 kubeVersion: ">=1.25.0-0"
 keywords:
   - openai
   - responses-api
   - llm
   - gateway
-home: https://github.com/stateful-responses/stateful-responses-server
+home: https://github.com/alilxxey/stateful-responses-server
 sources:
-  - https://github.com/stateful-responses/stateful-responses-server
+  - https://github.com/alilxxey/stateful-responses-server
 annotations:
   licenses: Apache-2.0
 maintainers:
   - name: stateful-responses-server
-    url: https://github.com/stateful-responses/stateful-responses-server
+    url: https://github.com/alilxxey/stateful-responses-server
 # Both dependencies package the official upstream image (postgres, valkey)
 # under Apache-2.0 and are gated off by default (see postgresql.enabled /
 # valkey.enabled in values.yaml): a values-only toggle, not a second chart to

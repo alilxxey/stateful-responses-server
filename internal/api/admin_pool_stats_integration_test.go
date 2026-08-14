@@ -19,8 +19,8 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
 )
 
 // TestAdminHandlerPublishesPoolStatsOnScrape drives a real GET /metrics

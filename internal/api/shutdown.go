@@ -3,7 +3,7 @@ package api
 import (
 	"net/http"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
 )
 
 // BeginShutdown marks this server as no longer accepting new work. Every

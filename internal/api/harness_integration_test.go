@@ -30,13 +30,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/auth"
-	"github.com/stateful-responses/stateful-responses-server/internal/fakeupstream"
-	"github.com/stateful-responses/stateful-responses-server/internal/obs"
-	"github.com/stateful-responses/stateful-responses-server/internal/store"
-	"github.com/stateful-responses/stateful-responses-server/internal/store/testpg"
-	"github.com/stateful-responses/stateful-responses-server/internal/translate"
-	"github.com/stateful-responses/stateful-responses-server/internal/upstream"
+	"github.com/alilxxey/stateful-responses-server/internal/auth"
+	"github.com/alilxxey/stateful-responses-server/internal/fakeupstream"
+	"github.com/alilxxey/stateful-responses-server/internal/obs"
+	"github.com/alilxxey/stateful-responses-server/internal/store"
+	"github.com/alilxxey/stateful-responses-server/internal/store/testpg"
+	"github.com/alilxxey/stateful-responses-server/internal/translate"
+	"github.com/alilxxey/stateful-responses-server/internal/upstream"
 )
 
 // testOwner/testBearer and otherOwner/otherBearer are the harness's own

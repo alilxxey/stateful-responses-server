@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stateful-responses/stateful-responses-server/internal/config"
+	"github.com/alilxxey/stateful-responses-server/internal/config"
 )
 
 func TestNewPublicServerAppliesConfiguredRequestTimeout(t *testing.T) {

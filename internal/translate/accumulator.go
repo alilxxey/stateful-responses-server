@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	reasoningsplit "github.com/stateful-responses/stateful-responses-server/internal/reasoning"
+	reasoningsplit "github.com/alilxxey/stateful-responses-server/internal/reasoning"
 )
 
 // The reasoning package is imported under an alias: this file's own
