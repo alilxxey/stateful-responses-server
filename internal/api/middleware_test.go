@@ -151,6 +151,41 @@ func TestAccessLogStoreLabelFallsBackToQueryOnlyForGET(t *testing.T) {
 	}
 }
 
+// TestRoutePatternBoundsUnrecognisedHTTPMethods proves the bound holds at
+// the middleware level, not only inside BoundedHTTPMethod in isolation:
+// routePattern runs inside accessLog, the outermost middleware, so it sees
+// a raw method token before authentication or routing ever gets a say.
+// Three distinct, never-before-seen verbs all land under the same bounded
+// endpoint label; none creates a series of its own, which is the property
+// that actually bounds how much a raw socket sending arbitrary method
+// tokens can grow this process's own memory through this metric alone.
+func TestRoutePatternBoundsUnrecognisedHTTPMethods(t *testing.T) {
+	silent := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := accessLog(slog.Default())(silent)
+
+	rawVerbs := []string{"RAWVERB0", "RAWVERB1", "SCRATCHVERB25"}
+	boundedLabels := map[string]string{"endpoint": "other other", "code": "200"}
+	before := obstest.CounterValue(t, "requests_total", boundedLabels)
+
+	for _, verb := range rawVerbs {
+		req := httptest.NewRequest(verb, "/v1/responses", nil)
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	after := obstest.CounterValue(t, "requests_total", boundedLabels)
+	if after != before+float64(len(rawVerbs)) {
+		t.Fatalf("requests_total{endpoint=other other,code=200} = %v, want %v: every unrecognised method must collapse onto the same bounded endpoint", after, before+float64(len(rawVerbs)))
+	}
+	for _, verb := range rawVerbs {
+		labels := map[string]string{"endpoint": verb + " other", "code": "200"}
+		if got := obstest.CounterValue(t, "requests_total", labels); got != 0 {
+			t.Fatalf("requests_total{endpoint=%s other,code=200} = %v, want 0: a raw method token must never become a label of its own", verb, got)
+		}
+	}
+}
+
 // TestAccessLogStreamingLabelDistinguishesFalseFromUnset is streamingLabel's
 // counterpart to storeLabel's tri-state coverage. A handler that decodes a
 // body naming stream=false and calls markStreaming(false) has genuinely

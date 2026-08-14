@@ -383,7 +383,12 @@ func TestValidateItemBatchOwnerRejectsMixedOwners(t *testing.T) {
 // --- AppendItems ---
 
 func TestAppendItemsSendsEveryRowAndCountsOnlyReturnedRows(t *testing.T) {
-	itemType := "test_metric_type_success"
+	// A real, modelled type, deliberately: this test is about counting only
+	// returned rows, not about label bounding (see obs.CountItemWritten's
+	// own tests for that), and an out-of-vocabulary type would collapse to
+	// the shared "other" series shared with every other bounded test in
+	// this run.
+	itemType := "message"
 	before := testutil.ToFloat64(obs.ItemsWrittenTotal.WithLabelValues(itemType))
 
 	// Simulates ON CONFLICT DO NOTHING skipping one of the two rows: the

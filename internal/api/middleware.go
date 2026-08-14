@@ -164,14 +164,18 @@ func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
 }
 
 // routePattern prefers the chi pattern so path parameters do not explode the
-// metric label cardinality.
+// metric label cardinality. The method half is bounded the same way,
+// through obs.BoundedHTTPMethod: this middleware runs before authentication,
+// so an arbitrary token on a raw socket must not be able to mint a series
+// of its own here either.
 func routePattern(r *http.Request) string {
+	method := obs.BoundedHTTPMethod(r.Method)
 	if rctx := chi.RouteContext(r.Context()); rctx != nil {
 		if pattern := rctx.RoutePattern(); pattern != "" {
-			return r.Method + " " + pattern
+			return method + " " + pattern
 		}
 	}
-	return r.Method + " other"
+	return method + " other"
 }
 
 // storeLabel reports whether the caller asked for a stateful turn. It

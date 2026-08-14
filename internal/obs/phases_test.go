@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/stateful-responses/stateful-responses-server/internal/obs"
 	"github.com/stateful-responses/stateful-responses-server/internal/obs/obstest"
 )
@@ -28,6 +30,30 @@ func TestCountItemWrittenKeepsTypesSeparate(t *testing.T) {
 	after := obstest.CounterValue(t, "items_written_total", map[string]string{"type": "function_call"})
 	if after != before {
 		t.Fatalf("items_written_total{type=function_call} = %v, want unchanged at %v after counting a different type", after, before)
+	}
+}
+
+// TestCountItemWrittenBoundsUnrecognisedValues is
+// TestCountUnknownItemTypeBoundsUnrecognisedValues' items_written_total
+// counterpart: translate.ToStored's default branch puts a client's raw
+// type string into the stored row's type column, and CountItemWritten
+// reads it back unbounded from there unless it is bounded here too.
+func TestCountItemWrittenBoundsUnrecognisedValues(t *testing.T) {
+	rawValues := []string{"scratch_bogus_type_v2", "custom_tool_call", "mcp_call"}
+	before := obstest.CounterValue(t, "items_written_total", map[string]string{"type": "other"})
+
+	for _, v := range rawValues {
+		obs.CountItemWritten(v)
+	}
+
+	after := obstest.CounterValue(t, "items_written_total", map[string]string{"type": "other"})
+	if after != before+float64(len(rawValues)) {
+		t.Fatalf("items_written_total{type=other} = %v, want %v: every out-of-vocabulary value must collapse onto this one series", after, before+float64(len(rawValues)))
+	}
+	for _, v := range rawValues {
+		if got := obstest.CounterValue(t, "items_written_total", map[string]string{"type": v}); got != 0 {
+			t.Fatalf("items_written_total{type=%s} = %v, want 0: a client-chosen value must never become a label of its own", v, got)
+		}
 	}
 }
 
@@ -494,47 +520,81 @@ func TestObserveBlobSkipsRatioOnZeroRawLen(t *testing.T) {
 	}
 }
 
-func TestCountUnknownItemTypeIncrementsByType(t *testing.T) {
-	before := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "custom_widget"})
+// TestCountUnknownItemTypeKnownTypePassesThroughUnbounded proves a value in
+// the closed vocabulary keeps its own literal label rather than collapsing
+// to "other": bounding must not blind an operator to a real, modelled type
+// briefly reaching this counter (item_reference is exactly this case - see
+// render.go's own unknownItemLabel).
+func TestCountUnknownItemTypeKnownTypePassesThroughUnbounded(t *testing.T) {
+	before := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "item_reference"})
 
-	obs.CountUnknownItemType("custom_widget")
+	obs.CountUnknownItemType("item_reference")
 
-	after := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "custom_widget"})
+	after := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "item_reference"})
 	if after != before+1 {
-		t.Fatalf("unknown_item_type_total{type=custom_widget} = %v, want %v", after, before+1)
+		t.Fatalf("unknown_item_type_total{type=item_reference} = %v, want %v", after, before+1)
 	}
 }
 
-func TestCountUnknownItemTypeKeepsTypesSeparate(t *testing.T) {
-	before := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "another_widget"})
+// TestCountUnknownItemTypeBoundsUnrecognisedValues proves a client choosing
+// the label string cannot also choose the number of series this counter
+// can reach. Three distinct, never-before-seen values all land on the one
+// bounded series, and none of the three raw values ever creates a series
+// of its own - which a test asserting only "moved" could not distinguish
+// from a fully unbounded counter.
+func TestCountUnknownItemTypeBoundsUnrecognisedValues(t *testing.T) {
+	rawValues := []string{"scratch_bogus_type_v1", "attacker_type_9001", "future_tool_result_v9"}
+	before := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "other"})
 
-	obs.CountUnknownItemType("yet_another_widget")
+	for _, v := range rawValues {
+		obs.CountUnknownItemType(v)
+	}
 
-	after := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "another_widget"})
-	if after != before {
-		t.Fatalf("unknown_item_type_total{type=another_widget} = %v, want unchanged at %v after counting a different type", after, before)
+	after := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": "other"})
+	if after != before+float64(len(rawValues)) {
+		t.Fatalf("unknown_item_type_total{type=other} = %v, want %v: every out-of-vocabulary value must collapse onto this one series", after, before+float64(len(rawValues)))
+	}
+	for _, v := range rawValues {
+		if got := obstest.CounterValue(t, "unknown_item_type_total", map[string]string{"type": v}); got != 0 {
+			t.Fatalf("unknown_item_type_total{type=%s} = %v, want 0: a client-chosen value must never become a label of its own", v, got)
+		}
 	}
 }
 
-func TestCountUnknownRoleIncrementsByRole(t *testing.T) {
-	before := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "moderator"})
+// TestCountUnknownRoleKnownRolePassesThroughUnbounded is
+// TestCountUnknownItemTypeKnownTypePassesThroughUnbounded's role
+// counterpart: "tool" is a real ChatRole value the render template does
+// not branch on (see renderedRole), so it reaches this counter on a
+// healthy input and must keep its own literal label.
+func TestCountUnknownRoleKnownRolePassesThroughUnbounded(t *testing.T) {
+	before := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "tool"})
 
-	obs.CountUnknownRole("moderator")
+	obs.CountUnknownRole("tool")
 
-	after := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "moderator"})
+	after := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "tool"})
 	if after != before+1 {
-		t.Fatalf("unknown_role_total{role=moderator} = %v, want %v", after, before+1)
+		t.Fatalf("unknown_role_total{role=tool} = %v, want %v", after, before+1)
 	}
 }
 
-func TestCountUnknownRoleKeepsRolesSeparate(t *testing.T) {
-	before := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "observer"})
+// TestCountUnknownRoleBoundsUnrecognisedValues is
+// TestCountUnknownItemTypeBoundsUnrecognisedValues' role counterpart.
+func TestCountUnknownRoleBoundsUnrecognisedValues(t *testing.T) {
+	rawValues := []string{"moderator", "observer", "future_role_v9"}
+	before := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "other"})
 
-	obs.CountUnknownRole("reviewer")
+	for _, v := range rawValues {
+		obs.CountUnknownRole(v)
+	}
 
-	after := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "observer"})
-	if after != before {
-		t.Fatalf("unknown_role_total{role=observer} = %v, want unchanged at %v after counting a different role", after, before)
+	after := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": "other"})
+	if after != before+float64(len(rawValues)) {
+		t.Fatalf("unknown_role_total{role=other} = %v, want %v: every out-of-vocabulary value must collapse onto this one series", after, before+float64(len(rawValues)))
+	}
+	for _, v := range rawValues {
+		if got := obstest.CounterValue(t, "unknown_role_total", map[string]string{"role": v}); got != 0 {
+			t.Fatalf("unknown_role_total{role=%s} = %v, want 0: a client-chosen value must never become a label of its own", v, got)
+		}
 	}
 }
 
@@ -553,5 +613,111 @@ func TestCountUnknownCallIDIncrementsWithoutALabel(t *testing.T) {
 	after := obstest.CounterValue(t, "unknown_call_id_total", nil)
 	if after != before+2 {
 		t.Fatalf("unknown_call_id_total = %v, want %v: two distinct call ids must both count against the same unlabelled series", after, before+2)
+	}
+}
+
+// TestStartPhaseUnsetRecordsTheUnsetStreamingLabel proves StartPhaseUnset
+// actually produces obs.Unset on the wire, not merely that it compiles:
+// the whole reason it exists is that auth and validate genuinely do not
+// know a request's streaming-ness yet, and a caller reading
+// overhead_seconds{streaming="unset"} needs that value to be real.
+func TestStartPhaseUnsetRecordsTheUnsetStreamingLabel(t *testing.T) {
+	labels := map[string]string{"phase": "auth", "streaming": obs.Unset}
+	before := obstest.HistogramCount(t, "overhead_seconds", labels)
+
+	obs.StartPhaseUnset(obs.PhaseAuth).Stop()
+
+	after := obstest.HistogramCount(t, "overhead_seconds", labels)
+	if after != before+1 {
+		t.Fatalf("overhead_seconds{phase=auth,streaming=unset} count = %d, want %d", after, before+1)
+	}
+}
+
+// TestStartPhaseUnsetDoesNotTouchTrueOrFalse proves the unset observation
+// lands only on its own series, not additionally on "true" or "false" -
+// the failure mode a StartPhaseUnset that fell back to BoolLabel(false)
+// internally would produce.
+func TestStartPhaseUnsetDoesNotTouchTrueOrFalse(t *testing.T) {
+	trueLabels := map[string]string{"phase": "validate", "streaming": "true"}
+	falseLabels := map[string]string{"phase": "validate", "streaming": "false"}
+	trueBefore := obstest.HistogramCount(t, "overhead_seconds", trueLabels)
+	falseBefore := obstest.HistogramCount(t, "overhead_seconds", falseLabels)
+
+	obs.StartPhaseUnset(obs.PhaseValidate).Stop()
+
+	if got := obstest.HistogramCount(t, "overhead_seconds", trueLabels); got != trueBefore {
+		t.Fatalf("overhead_seconds{phase=validate,streaming=true} count changed from %d to %d, want unchanged", trueBefore, got)
+	}
+	if got := obstest.HistogramCount(t, "overhead_seconds", falseLabels); got != falseBefore {
+		t.Fatalf("overhead_seconds{phase=validate,streaming=false} count changed from %d to %d, want unchanged", falseBefore, got)
+	}
+}
+
+// TestBoundedHTTPMethodKnownMethodPassesThroughUnbounded proves a real
+// HTTP verb keeps its own literal label.
+func TestBoundedHTTPMethodKnownMethodPassesThroughUnbounded(t *testing.T) {
+	for _, method := range []string{"GET", "POST", "DELETE", "PUT", "PATCH", "HEAD", "OPTIONS"} {
+		if got := obs.BoundedHTTPMethod(method); got != method {
+			t.Fatalf("BoundedHTTPMethod(%q) = %q, want %q unchanged", method, got, method)
+		}
+	}
+}
+
+// TestBoundedHTTPMethodBoundsUnrecognisedValues proves any token a raw
+// socket can send as an HTTP method line collapses to the one bounded
+// value, never minting a label of its own.
+func TestBoundedHTTPMethodBoundsUnrecognisedValues(t *testing.T) {
+	rawValues := []string{"RAWVERB0", "RAWVERB1", "SCRATCHVERB25", "not-a-real-verb"}
+	for _, v := range rawValues {
+		if got := obs.BoundedHTTPMethod(v); got != "other" {
+			t.Fatalf("BoundedHTTPMethod(%q) = %q, want \"other\"", v, got)
+		}
+	}
+}
+
+// TestStreamTerminationsTotalReasonsArePreCreated proves the pre-creation
+// loop actually populated every reason child: the acceptance gate's own
+// family-presence helper is satisfied by ANY child of a *Vec family, so a
+// reason nobody ever pre-created and nobody in this run happened to
+// increment reads identically to one whose increment site was deleted
+// outright. Reading the family straight off a real Gather (the same call
+// promhttp.Handler makes) rather than trusting a documented invariant is
+// what proves the pre-creation loop actually ran, not merely that it
+// compiles. This checks presence only, not value: TerminationCompleted is
+// reachable by other tests running concurrently in this same process (the
+// registry is process-global), so asserting its value here would be
+// exactly the vacuous-under-shuffle mistake this package's own tests are
+// required to avoid.
+func TestStreamTerminationsTotalReasonsArePreCreated(t *testing.T) {
+	families, err := obs.Registry.Gather()
+	if err != nil {
+		t.Fatalf("Registry.Gather(): %v", err)
+	}
+	var family *dto.MetricFamily
+	for _, f := range families {
+		if f.GetName() == obs.Namespace+"_stream_terminations_total" {
+			family = f
+			break
+		}
+	}
+	if family == nil {
+		t.Fatal("stream_terminations_total family is absent from the scrape")
+	}
+	seen := make(map[string]bool, len(family.GetMetric()))
+	for _, m := range family.GetMetric() {
+		for _, l := range m.GetLabel() {
+			if l.GetName() == "reason" {
+				seen[l.GetValue()] = true
+			}
+		}
+	}
+	for _, reason := range []string{
+		obs.TerminationCompleted, obs.TerminationFailed, obs.TerminationIncomplete, obs.TerminationUnknown,
+		obs.TerminationRejectedOverLimit, obs.TerminationShutdownDeadline, obs.TerminationClientDisconnect,
+		obs.TerminationUpstreamError, obs.TerminationTimeout,
+	} {
+		if !seen[reason] {
+			t.Errorf("stream_terminations_total{reason=%s} is absent from the scrape, want pre-created at process start", reason)
+		}
 	}
 }
