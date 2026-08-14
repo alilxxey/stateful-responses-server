@@ -692,6 +692,77 @@ func TestCreateStreamingClientDisconnectMidGenerationStopsCleanly(t *testing.T) 
 	}
 }
 
+// TestCreateStreamingSetWriteDeadlineFailureIsRecordedAsFailedNotCompleted
+// is C9/I21's own reproduction, driven through the real production call
+// chain end to end: a real chi router, a real Accumulator, a real upstream
+// producing a genuinely complete reply (fakeupstream.Default's own
+// ModelText scenario, which always reaches a real finish_reason:"stop"),
+// against a ResponseWriter whose SetWriteDeadline starts failing mid-stream
+// with the exact non-http.ErrNotSupported shape a force-closed connection
+// under a still-running handler produces. Before sse.go's own write latched
+// this into writeErr, createStreaming's emit classified it as "anything
+// else Emit can fail with" rather than a disconnect: disconnected stayed
+// false, stream.Err() and ingestErr both stayed nil (the loop was cut by
+// this function's own break, not by the upstream or the accumulator), and
+// StatusFromFinishReason("") read the never-reached empty finish reason as
+// a clean stop - a truncated reply durably stamped completed, poisoning
+// every later previous_response_id and prefix-chain read built on it. This
+// is a client-write failure, not an upstream one - the fake upstream is
+// never interrupted at all - the distinct path from the already-covered
+// truncated-upstream sibling above, which fails on the opposite side of
+// the connection.
+func TestCreateStreamingSetWriteDeadlineFailureIsRecordedAsFailedNotCompleted(t *testing.T) {
+	_, upURL := startFakeUpstream(t)
+	st := newSyncStore()
+	s := newCreateStreamTestServer(t, upURL, st, nil)
+
+	disconnectBefore := obstest.CounterValue(t, "client_disconnect_midstream_total", nil)
+	unterminatedBefore := obstest.CounterValue(t, "streams_unterminated_total", nil)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"stream":true,"input":[{"role":"user","content":"go on"}]}`, fakeupstream.ModelText)
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+goodBearer)
+
+	// Allows exactly response.created and response.in_progress through,
+	// then fails every write after that with the real force-closed-
+	// connection error shape: guaranteed to land on the very first event
+	// the readLoop itself emits, well before fakeupstream.Default's own
+	// finish_reason:"stop" chunk (its third of four) is ever ingested.
+	dw := newDeadlineFailingWriter(2)
+	s.Handler().ServeHTTP(dw, req)
+
+	if bytes.Contains(dw.buf.Bytes(), []byte(translate.EventResponseCompleted)) {
+		t.Fatalf("a client cut off mid-generation still received response.completed on the wire: %s", dw.buf.Bytes())
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if remaining := s.DrainPersistence(drainCtx); remaining != 0 {
+		t.Fatalf("DrainPersistence abandoned %d goroutines, want 0", remaining)
+	}
+
+	if st.statusCount() == 0 {
+		t.Fatal("no terminal status was recorded even though DrainPersistence reported zero abandoned")
+	}
+	gotStatus := st.lastStatus()
+	if gotStatus.Status != store.StatusFailed {
+		t.Fatalf("stored Status = %q, want %q: a stream cut short by a non-write emit failure must never be persisted as completed", gotStatus.Status, store.StatusFailed)
+	}
+
+	disconnectAfter := obstest.CounterValue(t, "client_disconnect_midstream_total", nil)
+	if disconnectAfter != disconnectBefore+1 {
+		t.Fatalf("client_disconnect_midstream_total = %v, want %v: a SetWriteDeadline failure is an ordinary disconnect, not a server defect", disconnectAfter, disconnectBefore+1)
+	}
+	// The counter documented as counting only a genuine handler bug, never
+	// the network under it, must stay untouched by this failure - the
+	// second, independent consequence I21 names alongside the completed-
+	// lie above.
+	unterminatedAfter := obstest.CounterValue(t, "streams_unterminated_total", nil)
+	if unterminatedAfter != unterminatedBefore {
+		t.Fatalf("streams_unterminated_total moved by %v on a client disconnect, want 0", unterminatedAfter-unterminatedBefore)
+	}
+}
+
 // --- slot released exactly once, when the stream ends ---
 
 // TestCreateStreamingSlotHeldWhileOpenReleasedExactlyOnceWhenStreamEnds is

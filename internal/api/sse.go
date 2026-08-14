@@ -195,6 +195,14 @@ func (e *Emitter) write(frame []byte) error {
 	}
 	if e.WriteTimeout > 0 {
 		if err := e.rc.SetWriteDeadline(time.Now().Add(e.WriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			// Latched exactly like the Write and flush failures below: this
+			// is the shape a connection already gone under the handler
+			// produces (http.Server.Close force-closing it, which is what
+			// shutdown's own drain deadline does to a stream still open),
+			// never http.ErrNotSupported, and a caller reading Err() after
+			// this - createStreaming's own emit - has no other way to tell
+			// a dead connection from a genuine defect in this server.
+			e.writeErr = err
 			return err
 		}
 	}
