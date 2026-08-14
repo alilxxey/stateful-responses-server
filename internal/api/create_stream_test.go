@@ -380,6 +380,89 @@ func TestCreateStreamingCleanStreamWireBytesAndPersistence(t *testing.T) {
 	}
 }
 
+// TestCreateStreamingEchoesUpstreamResolvedModelNotRequested is the
+// streaming sibling of TestCreateSyncEchoesUpstreamResolvedModelNotRequested:
+// the request names an alias, the scripted upstream's first chunk answers
+// with a different, concrete model in its own "model" field (a real chunk
+// need not repeat it on every frame - only the first one here carries it,
+// pinning that the accumulator keeps the last value it actually saw rather
+// than requiring every chunk to agree). response.created, emitted before
+// any chunk has arrived, still carries the request's own alias - nothing
+// has been resolved yet at that point - but the terminal
+// response.completed snapshot, and the row this turn persists, must both
+// carry the resolved name.
+func TestCreateStreamingEchoesUpstreamResolvedModelNotRequested(t *testing.T) {
+	const requested = "team-alias-stream"
+	const resolved = "concrete-model-v9"
+	chunk1 := fmt.Sprintf(`{"id":"x","object":"chat.completion.chunk","created":1,"model":%q,`+
+		`"choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"},"finish_reason":null}]}`, resolved)
+	chunk2 := `{"id":"x","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+
+	fake := fakeupstream.New()
+	fake.Register(requested, fakeupstream.Scenario{Steps: []fakeupstream.Step{{
+		Status: http.StatusOK,
+		Chunks: []string{chunk1, chunk2},
+	}}})
+	hs := httptest.NewServer(fake)
+	t.Cleanup(hs.Close)
+	t.Cleanup(fake.Close)
+
+	st := newSyncStore()
+	s := newCreateStreamTestServer(t, hs.URL, st, nil)
+	router := httptest.NewServer(s.Handler())
+	t.Cleanup(router.Close)
+
+	body := fmt.Sprintf(`{"model":%q,"store":true,"stream":true,"input":[{"role":"user","content":"hi"}]}`, requested)
+	httpReq, err := http.NewRequest(http.MethodPost, router.URL+"/v1/responses", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+goodBearer)
+	res, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatalf("http request: %v", err)
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", res.StatusCode, raw)
+	}
+	events := parseSSE(t, string(raw))
+
+	created := decodeResponse(t, events[0])
+	if created.Model != requested {
+		t.Fatalf("response.created Model = %q, want the requested alias %q: nothing has been resolved before the first upstream frame arrives", created.Model, requested)
+	}
+
+	var completed translate.Response
+	var sawCompleted bool
+	for _, ev := range events {
+		if ev.Type == translate.EventResponseCompleted {
+			completed = decodeResponse(t, ev)
+			sawCompleted = true
+		}
+	}
+	if !sawCompleted {
+		t.Fatalf("no response.completed event in the stream: %s", raw)
+	}
+	if completed.Model != resolved {
+		t.Fatalf("response.completed Model = %q, want the upstream-resolved %q, not the requested alias %q", completed.Model, resolved, requested)
+	}
+
+	st.waitForFinishTurn(t)
+	createdRows := st.createdResponses()
+	if len(createdRows) != 1 || createdRows[0].Model != requested {
+		t.Fatalf("CreateResponse's own Model = %+v, want the requested alias %q: nothing is resolved before the upstream call runs", createdRows, requested)
+	}
+	gotStatus := st.lastStatus()
+	if gotStatus.Model == nil || *gotStatus.Model != resolved {
+		t.Fatalf("stored StatusUpdate.Model = %v, want a pointer to the resolved %q", gotStatus.Model, resolved)
+	}
+}
+
 // stringSlicesEqual is a plain value comparison, kept local rather than
 // pulled from a third-party slices helper this module does not otherwise
 // depend on.

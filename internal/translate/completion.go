@@ -16,6 +16,13 @@ type CompletionResult struct {
 	Usage      *Usage
 	Status     string
 	Incomplete *IncompleteDetails
+	// Model is the upstream's own resolved model name, empty when chunk
+	// carried none. A deployment sitting behind a gateway that resolves
+	// aliases or model groups can answer with a concrete model different
+	// from what the client requested; a caller falls back to the client's
+	// own requested model when this is empty, never treats the empty
+	// string itself as a real answer.
+	Model string
 }
 
 // TranslateCompletion converts one synchronous chat.completions response
@@ -163,6 +170,14 @@ func TranslateCompletion(chunk *ChatChunk, opts AccumulatorOptions) (CompletionR
 	// most needs to see it.
 	if chunk != nil && chunk.Usage != nil {
 		result.Usage = UsageFromChat(chunk.Usage)
+	}
+	// Model is captured on the identical footing as Usage, immediately
+	// above, and for the same reason: an aborted generation with no usable
+	// choice still tells the caller which concrete model produced (or
+	// declined to produce) it, which matters just as much on a malformed
+	// reply as on a well-formed one.
+	if chunk != nil {
+		result.Model = chunk.Model
 	}
 
 	if chunk == nil || len(chunk.Choices) == 0 || chunk.Choices[0].Message == nil {

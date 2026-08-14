@@ -54,7 +54,8 @@ update responses
 set status = @status,
     error = coalesce(sqlc.narg('error')::jsonb, error),
     incomplete_details = coalesce(sqlc.narg('incomplete_details')::jsonb, incomplete_details),
-    completed_at = coalesce(sqlc.narg('completed_at')::timestamptz, completed_at)
+    completed_at = coalesce(sqlc.narg('completed_at')::timestamptz, completed_at),
+    model = coalesce(sqlc.narg('model')::text, model)
 where id = @id
   and owner_id = @owner_id;
 

@@ -239,6 +239,7 @@ func (p *Postgres) SetResponseStatus(ctx context.Context, ownerID, id string, up
 		Error:             upd.Error,
 		IncompleteDetails: upd.IncompleteDetails,
 		CompletedAt:       upd.CompletedAt,
+		Model:             upd.Model,
 		ID:                id,
 		OwnerID:           ownerID,
 	})

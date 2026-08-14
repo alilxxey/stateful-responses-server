@@ -154,11 +154,17 @@ type NewResponse struct {
 // StatusUpdate is a partial update of a response's terminal fields. A nil
 // json.RawMessage or a nil CompletedAt leaves the stored value untouched, so a
 // failure path can set the error without clearing usage written moments earlier.
+// Model is the same shape: nil leaves the row's own CreateResponse-time value
+// untouched, non-nil overwrites it with the upstream's own resolved model
+// name once the turn that produced it is known - see AssembleOptions.Model's
+// own doc comment for why the row's own value can be wrong at CreateResponse
+// time and only settles once a reply actually arrives.
 type StatusUpdate struct {
 	Status            Status
 	Error             json.RawMessage
 	IncompleteDetails json.RawMessage
 	CompletedAt       *time.Time
+	Model             *string
 }
 
 // ChainEntry is one hop of the previous_response_id chain. Depth is 1 for the

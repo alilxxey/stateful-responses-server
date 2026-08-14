@@ -122,6 +122,17 @@ func (s *Server) translateCompletion(t *turn, respBody []byte) (*translate.Respo
 	opts.Usage = result.Usage
 	opts.Status = result.Status
 	opts.Incomplete = result.Incomplete
+	// opts.Model starts as t.Assemble's own copy of the client's requested
+	// model (openTurn's only honest answer before any upstream call has
+	// run); result.Model, when the upstream actually reported one, is what
+	// the caller learns generated this specific reply - a gateway resolving
+	// an alias or a model group answers with the concrete model underneath
+	// it, and echoing the alias back instead would misrepresent what
+	// actually ran. Left unchanged when the upstream reported nothing, the
+	// ordinary case for a backend that omits the field entirely.
+	if result.Model != "" {
+		opts.Model = result.Model
+	}
 	resp := translate.AssembleResponse(opts)
 	// Sealing runs on resp, never on result.Output: result.Output is the
 	// exact slice this function's own caller goes on to persist as this

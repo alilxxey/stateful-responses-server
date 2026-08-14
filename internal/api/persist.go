@@ -494,6 +494,16 @@ func (s *Server) finishTurn(ctx context.Context, t *turn, resp *translate.Respon
 				upd.IncompleteDetails = raw
 			}
 		}
+		// resp.Model carries the upstream's own resolved model whenever the
+		// reply reported one (see translateCompletion's and streamOutcome's
+		// own AssembleOptions.Model handling); the row CreateResponse wrote
+		// still holds the client's own requested model, stamped before any
+		// upstream call ran, so a later GET must see this settled value
+		// instead.
+		if resp.Model != "" {
+			model := resp.Model
+			upd.Model = &model
+		}
 		if err := st.SetResponseStatus(ctx, t.OwnerID, t.ID, upd); err != nil {
 			s.log.Error("finish turn: set status", slog.String("response_id", t.ID), slog.Any("error", err))
 		}
@@ -628,6 +638,13 @@ func (s *Server) persistTurnOutcomeSync(ctx context.Context, t *turn, resp *tran
 			return fmt.Errorf("api: persist turn outcome: marshal incomplete details: %w", err)
 		}
 		upd.IncompleteDetails = raw
+	}
+	// See finishTurn's own identical Model handling: the row CreateResponse
+	// wrote still holds the client's own requested model, and resp.Model
+	// here is the upstream's own resolved one whenever a reply reported it.
+	if resp.Model != "" {
+		model := resp.Model
+		upd.Model = &model
 	}
 	if err := st.SetResponseStatus(ctx, t.OwnerID, t.ID, upd); err != nil {
 		return fmt.Errorf("api: persist turn outcome: set status: %w", err)

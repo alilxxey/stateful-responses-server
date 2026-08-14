@@ -642,6 +642,50 @@ func TestCreateSyncObservesCachedTokenRatio(t *testing.T) {
 	}
 }
 
+// TestCreateSyncEchoesUpstreamResolvedModelNotRequested drives a request
+// naming an alias while the scripted upstream answers with a different,
+// concrete model in its own "model" field - the shape a gateway that
+// resolves aliases or model groups actually produces. Both the immediate
+// response body and the row this turn persists must carry the RESOLVED
+// name, never the alias the client happened to type: a client that reads
+// either back learns what actually generated its answer, not what it asked
+// for.
+func TestCreateSyncEchoesUpstreamResolvedModelNotRequested(t *testing.T) {
+	const requested = "team-alias"
+	const resolved = "concrete-model-v7"
+	upURL := newSingleStepFakeUpstream(t, requested, fakeupstream.Step{
+		Completion: fmt.Sprintf(`{"id":"x","object":"chat.completion","model":%q,`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`, resolved),
+	})
+	st := newSyncStore()
+	s := newCreateSyncTestServer(t, upURL, 0, st)
+
+	rec := serveCreateResponse(s, fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"hi"}]}`, requested))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp translate.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Model != resolved {
+		t.Fatalf("response Model = %q, want the upstream-resolved %q, not the requested alias %q", resp.Model, resolved, requested)
+	}
+
+	st.waitForFinishTurn(t)
+	created := st.createdResponses()
+	if len(created) != 1 {
+		t.Fatalf("len(createdResponses) = %d, want 1", len(created))
+	}
+	if created[0].Model != requested {
+		t.Fatalf("CreateResponse's own Model = %q, want the requested alias %q: nothing is resolved before the upstream call runs", created[0].Model, requested)
+	}
+	gotStatus := st.lastStatus()
+	if gotStatus.Model == nil || *gotStatus.Model != resolved {
+		t.Fatalf("stored StatusUpdate.Model = %v, want a pointer to the resolved %q: the row must settle on the true model once the reply names one", gotStatus.Model, resolved)
+	}
+}
+
 // TestCreateSyncNonJSONCompletionBodyGetsTheSameContractAsEmptyChoices covers
 // the sibling malformed shape to TestCreateSyncMalformedCompletionAnswers200:
 // a 2xx response whose body is not even JSON at all. This must answer

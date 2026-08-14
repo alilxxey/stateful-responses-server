@@ -656,6 +656,13 @@ type Accumulator struct {
 
 	usage        *Usage
 	finishReason string
+	// model is the upstream's own resolved model name, last seen on any
+	// chunk that carried one - a deployment sitting behind a gateway that
+	// resolves aliases or model groups can answer with a concrete model
+	// different from what the client requested, and Model() is how a
+	// caller learns what actually generated the reply rather than merely
+	// echoing the request back. Empty until a chunk actually carries one.
+	model string
 
 	open      openKind
 	reasoning *reasoningState
@@ -703,6 +710,9 @@ func (a *Accumulator) Ingest(chunk *ChatChunk) ([]Event, error) {
 	}
 	if chunk.Usage != nil {
 		a.usage = UsageFromChat(chunk.Usage)
+	}
+	if chunk.Model != "" {
+		a.model = chunk.Model
 	}
 
 	var events []Event
@@ -781,6 +791,12 @@ func (a *Accumulator) Usage() *Usage { return a.usage }
 // FinishReason reports the most recently recorded non-empty finish reason,
 // or the empty string if none has arrived yet.
 func (a *Accumulator) FinishReason() string { return a.finishReason }
+
+// Model reports the upstream's own most recently recorded resolved model
+// name, or the empty string if no chunk has carried one yet - a caller
+// falls back to the client's own requested model in that case, never
+// treats the empty string itself as a real answer.
+func (a *Accumulator) Model() string { return a.model }
 
 // OutputIndex reports the output index the next item this Accumulator opens
 // will receive, equivalently the number of items it has opened so far.

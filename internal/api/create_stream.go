@@ -417,6 +417,20 @@ readLoop:
 	outputItems := acc.Items()
 	usage := acc.Usage()
 
+	// t.Assemble.Model is mutated here, in place, rather than threaded as a
+	// parameter through terminate/streamOutcome: every streamOutcome call
+	// before this point (response.created, response.in_progress, and any
+	// fallback synthesised before the first upstream frame ever arrived)
+	// genuinely has no better answer than the client's own requested model,
+	// since nothing has been resolved yet at the time those fire - only
+	// once the read loop above has actually run does acc.Model() have a
+	// real answer to give, and every streamOutcome call from here on
+	// (namely terminate's own, below) copies t.Assemble by value, so this
+	// is the one place that answer needs to land.
+	if m := acc.Model(); m != "" {
+		t.Assemble.Model = m
+	}
+
 	switch {
 	case disconnected:
 		// No classifiable err exists for this case - only the fact that a

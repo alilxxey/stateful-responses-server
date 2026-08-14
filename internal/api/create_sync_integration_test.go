@@ -374,3 +374,57 @@ func TestCreateSyncMalformedInputArrayEntryLeavesNoOrphanedRow(t *testing.T) {
 		t.Fatalf("found %d rows for owner-1, want 0: a malformed array entry must be rejected before any row is written", found)
 	}
 }
+
+// TestCreateSyncResolvedModelSurvivesRealPostgresRoundTrip closes the loop
+// TestCreateSyncEchoesUpstreamResolvedModelNotRequested only proves at the
+// store-interface level: against a real Postgres, a request naming an
+// alias whose scripted upstream answers with a different, concrete model
+// must show that RESOLVED name on a later GET, not the alias CreateResponse
+// stamped into the row before the upstream call ever ran.
+func TestCreateSyncResolvedModelSurvivesRealPostgresRoundTrip(t *testing.T) {
+	db := testpg.Open(t)
+	const requested = "team-alias-pg"
+	const resolved = "concrete-model-pg-3"
+	upURL := newSingleStepFakeUpstream(t, requested, fakeupstream.Step{
+		Completion: fmt.Sprintf(`{"id":"x","object":"chat.completion","model":%q,`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`, resolved),
+	})
+	s := newCreateSyncTestServer(t, upURL, 0, db.Store)
+
+	rec := serveCreateResponse(s, fmt.Sprintf(`{"model":%q,"store":true,"input":[{"role":"user","content":"hi"}]}`, requested))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var created translate.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if created.Model != resolved {
+		t.Fatalf("create response Model = %q, want the upstream-resolved %q", created.Model, resolved)
+	}
+
+	// The row CreateResponse wrote, before the upstream call ran, still
+	// holds the client's own requested alias - polling until it differs
+	// would be waiting on the wrong write, so this reads it directly rather
+	// than through the retry the GET below already provides.
+	var rowModel string
+	if err := db.Pool.QueryRow(context.Background(),
+		"select model from responses where id = $1", created.ID).Scan(&rowModel); err != nil {
+		t.Fatalf("query stored model: %v", err)
+	}
+	if rowModel != resolved {
+		t.Fatalf("stored responses.model = %q, want the settled, resolved %q: the terminal status write must overwrite CreateResponse's own alias", rowModel, resolved)
+	}
+
+	get := doJSON(t, s.Handler(), http.MethodGet, "/v1/responses/"+created.ID, "", goodBearer)
+	if get.Code != http.StatusOK {
+		t.Fatalf("get status = %d, want 200 (body=%s)", get.Code, get.Body.String())
+	}
+	var fetched translate.Response
+	if err := json.Unmarshal(get.Body.Bytes(), &fetched); err != nil {
+		t.Fatalf("decode get response: %v", err)
+	}
+	if fetched.Model != resolved {
+		t.Fatalf("GET response Model = %q, want the upstream-resolved %q, not the requested alias %q", fetched.Model, resolved, requested)
+	}
+}

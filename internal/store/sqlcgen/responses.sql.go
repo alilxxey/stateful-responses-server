@@ -235,9 +235,10 @@ update responses
 set status = $1,
     error = coalesce($2::jsonb, error),
     incomplete_details = coalesce($3::jsonb, incomplete_details),
-    completed_at = coalesce($4::timestamptz, completed_at)
-where id = $5
-  and owner_id = $6
+    completed_at = coalesce($4::timestamptz, completed_at),
+    model = coalesce($5::text, model)
+where id = $6
+  and owner_id = $7
 `
 
 type UpdateResponseStatusParams struct {
@@ -245,6 +246,7 @@ type UpdateResponseStatusParams struct {
 	Error             json.RawMessage
 	IncompleteDetails json.RawMessage
 	CompletedAt       *time.Time
+	Model             *string
 	ID                string
 	OwnerID           string
 }
@@ -255,6 +257,7 @@ func (q *Queries) UpdateResponseStatus(ctx context.Context, arg UpdateResponseSt
 		arg.Error,
 		arg.IncompleteDetails,
 		arg.CompletedAt,
+		arg.Model,
 		arg.ID,
 		arg.OwnerID,
 	)
