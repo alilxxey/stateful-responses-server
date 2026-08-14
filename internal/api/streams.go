@@ -34,12 +34,22 @@ func (g *StreamGate) TryAcquire() bool {
 			return false
 		}
 	}
-	obs.ActiveStreams.Set(float64(g.active.Add(1)))
+	g.active.Add(1)
+	// Inc, not Set(float64(g.active.Load())): a Set here would still be a
+	// separate, unordered step from the Add above, so two concurrent
+	// Releases could publish their own reads of g.active in the wrong
+	// order and leave the gauge stuck above the truth (see Release's own
+	// comment). Inc/Dec apply their own delta directly to the published
+	// value, so the gauge's own total is the sum of every call regardless
+	// of which order they land in - the same guarantee g.active's Add
+	// already has, extended to what gets published.
+	obs.ActiveStreams.Inc()
 	return true
 }
 
 func (g *StreamGate) Release() {
-	obs.ActiveStreams.Set(float64(g.active.Add(-1)))
+	g.active.Add(-1)
+	obs.ActiveStreams.Dec()
 	if g.sem != nil {
 		select {
 		case <-g.sem:
