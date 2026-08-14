@@ -799,6 +799,74 @@ func TestListInputItemsIntegrationOneItemMoreThanAPage(t *testing.T) {
 	}
 }
 
+// TestListInputItemsIntegrationCursorEqualsTheBoundaryItemsOwnDisplayedID
+// pins the coupling a real client's own auto-pagination depends on
+// entirely: the envelope's own first_id/last_id and the raw id embedded in
+// the FIRST/LAST item's own JSON body (data[0].id / data[len-1].id) must be
+// byte-for-byte the same value, and that value must actually resolve as an
+// "after" cursor. This is not an academic distinction - openai-node's own
+// installed CursorPage.nextPageRequestOptions() (core/pagination.ts) never
+// reads this envelope's own last_id field at all; it builds the next
+// request's "after" from `data[data.length - 1]?.id` directly, confirmed by
+// reading that installed source. A hand-built request that walks last_id
+// (every other cursor test in this file) cannot tell that value apart from
+// the item's own displayed id when the two happen to agree, which is
+// exactly the failure mode that let a real client's auto-pagination break
+// while this suite's own cursor-walking tests kept passing: they were
+// walking a value that no longer had to be the one a real client sends.
+func TestListInputItemsIntegrationCursorEqualsTheBoundaryItemsOwnDisplayedID(t *testing.T) {
+	db := testpg.Open(t)
+	_, upURL := startFakeUpstream(t)
+	s := newRetrievalIntegrationServer(t, upURL, db.Store)
+	hs := httptest.NewServer(s.Handler())
+	t.Cleanup(hs.Close)
+
+	const total = maxListLimit + 5
+	resp := createResponseHTTP(t, hs.URL, goodBearer, buildUserInputBody(fakeupstream.ModelText, total))
+
+	status, raw := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items?order=asc", goodBearer, "")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", status, raw)
+	}
+	env := decodeListEnvelope(t, raw)
+	if !env.HasMore {
+		t.Fatal("HasMore = false, want true: the fixture must overflow one page for this test to mean anything")
+	}
+	if env.FirstID == nil || env.LastID == nil {
+		t.Fatalf("FirstID/LastID = %v/%v, want real cursors", env.FirstID, env.LastID)
+	}
+
+	var first, last translate.Item
+	if err := json.Unmarshal(env.Data[0], &first); err != nil {
+		t.Fatalf("decode first item: %v", err)
+	}
+	if err := json.Unmarshal(env.Data[len(env.Data)-1], &last); err != nil {
+		t.Fatalf("decode last item: %v", err)
+	}
+	if first.Message == nil || last.Message == nil {
+		t.Fatalf("first/last = %+v / %+v, want plain messages", first, last)
+	}
+
+	// The exact values a real SDK's own auto-pagination reads: data[0].id
+	// and data[len-1].id, never this envelope's own first_id/last_id.
+	dataFirstID := first.Message.ID
+	dataLastID := last.Message.ID
+
+	if dataFirstID != *env.FirstID {
+		t.Fatalf("data[0].id = %q, envelope first_id = %q, want them equal", dataFirstID, *env.FirstID)
+	}
+	if dataLastID != *env.LastID {
+		t.Fatalf("data[len-1].id = %q, envelope last_id = %q, want them equal: a real client's own auto-pagination sends data[len-1].id back as after, which must resolve through the same column last_id was minted from", dataLastID, *env.LastID)
+	}
+
+	// Prove it actually resolves, driven by the value a real SDK would
+	// have sent - the item's own displayed id, not the envelope field.
+	status2, raw2 := doHTTP(t, http.MethodGet, hs.URL+"/v1/responses/"+resp.ID+"/input_items?order=asc&after="+dataLastID, goodBearer, "")
+	if status2 != http.StatusOK {
+		t.Fatalf("after=data[len-1].id status = %d, want 200 (body=%s): a real client's own cursor value must resolve", status2, raw2)
+	}
+}
+
 // TestListInputItemsIntegrationUnmodelledItemAtPageBoundaryYieldsAResolvableCursor
 // proves end to end that a page whose boundary item is a type this build
 // does not model still publishes a real, resolvable cursor - never the
@@ -920,68 +988,6 @@ func TestListInputItemsIntegrationItemReferenceReplayedInALaterTurnDoesNotShadow
 	statusAfter, rawAfter := doHTTP(t, http.MethodGet, cursorURL, goodBearer, "")
 	if statusAfter != http.StatusOK {
 		t.Fatalf("A's own cursor after B replayed the same item id: status = %d, want 200 (body=%s): an older turn's cursor must survive a later turn replaying its item", statusAfter, rawAfter)
-	}
-	pageAfter := decodeListEnvelope(t, rawAfter)
-	if len(pageAfter.Data) != 1 {
-		t.Fatalf("A cursor page after B len(Data) = %d, want 1", len(pageAfter.Data))
-	}
-	gotTexts := itemTexts(t, pageAfter.Data)
-	if gotTexts[0] != "a1" {
-		t.Fatalf("A cursor page after B = %v, want [%q]: it must still answer A's own next input item, not B's", gotTexts, "a1")
-	}
-}
-
-// TestListInputItemsIntegrationClientSuppliedIDReusedInALaterTurnDoesNotShadowAnOlderTurnsCursor
-// is the ordinary-item counterpart of the item_reference test above,
-// reached through a different path than either C16/I4 or C17/I5 named: a
-// client supplies its own id on a plain message in turn A, then supplies
-// that SAME id on a DIFFERENT message in an unrelated turn B. Both create
-// calls succeed on their own (duplicateDisplayedItemID only ever looks
-// within one request's own input array), so before rowID applied
-// independently of origin per item kind, turn B's row would have reused
-// A's own row key, and GetItem's own tie-break would have resolved A's
-// cursor to B's row instead the moment B existed. The cursor is asserted
-// to differ from the client-supplied id itself first, proving the
-// row-id/display-id decoupling directly rather than only its consequence.
-func TestListInputItemsIntegrationClientSuppliedIDReusedInALaterTurnDoesNotShadowAnOlderTurnsCursor(t *testing.T) {
-	db := testpg.Open(t)
-	_, upURL := startFakeUpstream(t)
-	s := newRetrievalIntegrationServer(t, upURL, db.Store)
-	hs := httptest.NewServer(s.Handler())
-	t.Cleanup(hs.Close)
-
-	const dupID = "msg_client_dup_across_turns"
-	bodyA := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"type":"message","id":%q,"role":"user","content":"a0"},{"role":"user","content":"a1"}]}`,
-		fakeupstream.ModelText, dupID)
-	respA := createResponseHTTP(t, hs.URL, goodBearer, bodyA)
-
-	statusPre, rawPre := doHTTP(t, http.MethodGet,
-		hs.URL+"/v1/responses/"+respA.ID+"/input_items?order=asc&limit=1", goodBearer, "")
-	if statusPre != http.StatusOK {
-		t.Fatalf("A page 1 status = %d, want 200 (body=%s)", statusPre, rawPre)
-	}
-	pagePre := decodeListEnvelope(t, rawPre)
-	if pagePre.LastID == nil || *pagePre.LastID == "" {
-		t.Fatalf("A page 1 LastID = %v, want a real cursor", pagePre.LastID)
-	}
-	if *pagePre.LastID == dupID {
-		t.Fatalf("A page 1 LastID = %q, want a row id distinct from the client-supplied displayed id %q", *pagePre.LastID, dupID)
-	}
-	targetID := *pagePre.LastID
-	cursorURL := hs.URL + "/v1/responses/" + respA.ID + "/input_items?order=asc&limit=1&after=" + targetID
-
-	statusBefore, rawBefore := doHTTP(t, http.MethodGet, cursorURL, goodBearer, "")
-	if statusBefore != http.StatusOK {
-		t.Fatalf("A cursor GET before B exists: status = %d, want 200 (body=%s)", statusBefore, rawBefore)
-	}
-
-	bodyB := fmt.Sprintf(`{"model":%q,"store":true,"input":[{"type":"message","id":%q,"role":"user","content":"b0-unrelated-content"}]}`,
-		fakeupstream.ModelText, dupID)
-	createResponseHTTP(t, hs.URL, goodBearer, bodyB)
-
-	statusAfter, rawAfter := doHTTP(t, http.MethodGet, cursorURL, goodBearer, "")
-	if statusAfter != http.StatusOK {
-		t.Fatalf("A's own cursor after B reused the same client-supplied id: status = %d, want 200 (body=%s): an older turn's cursor must survive a later, unrelated turn supplying the same displayed id", statusAfter, rawAfter)
 	}
 	pageAfter := decodeListEnvelope(t, rawAfter)
 	if len(pageAfter.Data) != 1 {

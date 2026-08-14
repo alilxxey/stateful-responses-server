@@ -82,61 +82,64 @@ func stampItemIDs(items []translate.Item) {
 	}
 }
 
-// rowID mints the identifier a stored row's own ID column gets. Whether it
-// reuses item's own displayed identity (Item.ID()) or mints one fully
-// independent of it turns on origin, because the two origins face opposite
-// hazards from the exact same question - "may this row's key ever equal
-// what the item displays?":
+// rowID resolves the identifier a stored row's own ID column gets, which is
+// ALWAYS item.ID() when that is non-empty, for every kind except
+// item_reference. This is not a free architectural choice: the official
+// OpenAI SDKs' own cursor-following code reads the next "after" value
+// straight off the last item in the page body, never off this envelope's
+// own first_id/last_id fields - openai-node's own installed
+// CursorPage.nextPageRequestOptions() (core/pagination.ts) builds it from
+// `data[data.length - 1]?.id`, full stop, confirmed by reading that
+// installed source directly rather than assumed. Whatever id an item
+// displays IS the value a real client sends back as a cursor, for every
+// item that can ever be the last one on a page, so the row storing it must
+// resolve under that exact same value, through the same items.id column
+// GetItem's own WHERE clause reads - a row id minted independent of the
+// item's own displayed identity instead makes the first page work and
+// every later one 404, verified directly against the real, installed Node
+// SDK's own auto-pagination, not merely against a hand-built second
+// request that only proves this layer agrees with itself.
 //
-// An INPUT item's own id can be a client's, and a client is free to supply
-// one, or to resend an item it already holds an id for (an earlier turn's
-// own output, echoed back as a later turn's own input - the loose,
-// client-managed-history shape real SDKs send), and neither is malformed
-// on its own. If an input row's own key were ever that displayed id, the
-// same id would then name several distinct rows across several responses,
-// and GetItem's own tie-break (order by created_at desc limit 1) resolves
-// an id to whichever row is newest: an older turn's own cursor - obtained
-// and handed to a client before any later turn ever wrote a second row
-// under that value - would stop resolving to that turn's own row the
-// moment a newer one shared it. item_reference makes the same point even
-// more directly: its own ID() names the item it points AT, never a row of
-// its own at all (translate.ItemReference's own doc comment says so),
-// regardless of which origin carries it. Both need a row key this layer
-// alone assigns, on every call, never one a client's own request can
-// influence.
+// item_reference is the one kind this cannot apply to: its own ID() names
+// the item it points AT, never a row of its own (translate.ItemReference's
+// own doc comment says so directly), so reusing it as this row's key would
+// give two unrelated rows - the reference's own row, and the target's own,
+// original row - the same primary key material. A row id minted here
+// instead is never handed to a caller as if it were the reference's own
+// target - see newListEnvelope and listInputItems' own row-id stamping,
+// both of which already treat this column as a storage detail distinct
+// from the item's own identity where item_reference is concerned - so
+// nothing a client reads back off the item itself changes. This does not
+// reopen the SDK hazard the paragraph above describes: a client
+// auto-paginating the SAME page that just wrote the reference reaches it
+// fine, since the freshly-minted row id is what that page's own last_id
+// and data[-1].id both carry for it. What stops resolving is a STALE
+// cursor a client already held from an OLDER turn, obtained before a LATER
+// turn ever replayed the same reference - the wall a same-page walk hits
+// there instead, has_more still true with no further id to walk, is the
+// identical truncation an unmodelled item already produces, and this
+// build cannot avoid it without either rewriting a client-owned reference
+// id or resolving item_reference to its target at read time, neither of
+// which this layer does.
 //
-// An OUTPUT item's own id, by contrast, is never a client's: it is minted
-// by this service itself (translate.AccumulatorOptions.MintID) the moment
-// the accumulator builds it, before finishTurn or persistTurnOutcomeSync
-// ever sees it, so a client has no way to choose or repeat it. The one way
-// that same id can appear on a second AppendItems call for the same
-// response is a genuine replay of the exact write that already used it - a
-// worker that appends output items and then gets rescheduled before its
-// status update lands - and that is precisely the case items' own primary
-// key (id, created_at) and InsertItems' own ON CONFLICT DO NOTHING exist to
-// absorb (see itemRows' and finishTurn's own doc comments on t.CreatedAt).
-// Reusing the item's own id here, rather than minting a fresh one on every
-// attempt, is what lets that replay land on the SAME primary key instead of
-// a new one every time, which is the whole mechanism the retry-idempotency
-// guarantee depends on. Output items never carry item_reference (the model
-// never emits one), so the id-vs-origin split above already covers them,
-// but the reference check runs first regardless, as the one rule that
-// holds no matter which side of the upstream call wrote it.
-//
-// Either way, the id is written only into the ROW's own column, never back
-// onto the item's own typed payload: translate.ToStored's byte-for-byte
-// contract on the payload itself stays untouched, and whatever id an item
-// carries (or none) is exactly what it reads back in its own data - see
-// listInputItems' own row-id stamping, which only ever fills in a
-// genuinely empty display id, never overwrites one that already exists.
-func rowID(origin store.Origin, item translate.Item) string {
+// A client-supplied id reused across two entirely separate turns on an
+// ordinary item (not item_reference) is consequently NOT closed by this
+// function: the row for the second turn reuses that id exactly as this
+// function's own contract requires, and GetItem's "order by created_at
+// desc limit 1" tie-break then resolves it to whichever turn is newest,
+// exactly the shape the SDK compatibility requirement above forces this
+// layer to accept. Closing that gap without breaking real-SDK
+// auto-pagination would need detecting the reuse against already-stored
+// content before ever minting a row for it - a cross-turn lookup this
+// function deliberately does not perform, so that gap stays open rather
+// than being closed at the cost of the guarantee this comment exists to
+// state.
+func rowID(item translate.Item) string {
 	if item.Reference != nil {
 		return ids.Mint(ids.PrefixItem)
 	}
-	if origin == store.OriginOutput {
-		if id := item.ID(); id != "" {
-			return id
-		}
+	if id := item.ID(); id != "" {
+		return id
 	}
 	return ids.Mint(ids.PrefixItem)
 }
@@ -194,7 +197,7 @@ func itemRows(responseID, ownerID string, origin store.Origin, items []translate
 			return nil, fmt.Errorf("api: encode item %d: %w", i, err)
 		}
 		rows[i] = store.Item{
-			ID:         rowID(origin, item),
+			ID:         rowID(item),
 			ResponseID: responseID,
 			OwnerID:    ownerID,
 			Origin:     origin,
