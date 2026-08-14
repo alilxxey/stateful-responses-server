@@ -47,9 +47,9 @@ func TestStreamGateMiddlewareRecordsRejectedOverLimit(t *testing.T) {
 	}
 }
 
-// TestStreamGateActiveStreamsGaugeSettlesAtZeroUnderConcurrentReleases is
-// M13/M21's own reproduction, reproduced the same shape the finding itself
-// measured: workers concurrent acquires, then workers concurrent releases,
+// TestStreamGateActiveStreamsGaugeSettlesAtZeroUnderConcurrentReleases
+// reproduces the shape that actually exposes the race: workers concurrent
+// acquires, then workers concurrent releases,
 // released together off one barrier rather than each goroutine acquiring
 // and releasing its own slot independently - interleaving unrelated
 // acquire/release pairs rarely lands two Releases on top of each other,

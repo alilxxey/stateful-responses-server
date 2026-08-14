@@ -418,11 +418,11 @@ func TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnTruncatedUpstream(t
 // and never opens a stream at all: internal/upstream.Client.Stream's own
 // retry loop is configured at MaxRetries:0 (newFakeUpstream's own
 // construction), so the classified failure returns before createStreaming
-// ever attempts to open the SSE response at all. M26's own fix moved the
-// upstream call ahead of every write to the client: a fault discovered here
-// now answers with a real HTTP status matching the identical fault on the
-// non-streaming path, never an in-band response.failed inside a stream this
-// handler already committed to - so, unlike a truncated or disconnected
+// ever attempts to open the SSE response at all. The upstream call happens
+// ahead of every write to the client, so a fault discovered here answers
+// with a real HTTP status matching the identical fault on the non-streaming
+// path, never an in-band response.failed inside a stream this handler
+// already committed to - so, unlike a truncated or disconnected
 // stream (both already open by the time they fail), this case must carry NO
 // SSE frames at all.
 func TestCreateStreamingStoreFalseNeverSchedulesPersistenceOnUpstreamFailureBeforeFirstFrame(t *testing.T) {

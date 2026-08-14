@@ -254,15 +254,14 @@ type callState struct {
 //
 // messageState carries a refusal builder and closeMessage's documented
 // contract is to append a refusal ContentPart when it is non-empty. Nothing
-// in this file's own Ingest ever writes to it: ChatDelta, as modelled by an
-// earlier task, carries no field for a streamed refusal fragment (real
-// chat.completions upstreams can send one, delta.refusal). The mechanism is
-// implemented and exercised directly in accumulator_test.go by writing to
-// the field itself rather than through Ingest, because there is currently
-// no public path that reaches it — this is a real gap between what this
-// file's brief describes and what ChatDelta models today, called out here
-// and in the task report rather than silently worked around by inventing an
-// unrequested field on a previous task's type. The refusal part itself is
+// in this file's own Ingest ever writes to it: ChatDelta carries no field
+// for a streamed refusal fragment, even though real chat.completions
+// upstreams can send one (delta.refusal). The mechanism is implemented and
+// exercised directly in accumulator_test.go by writing to the field itself
+// rather than through Ingest, because there is currently no public path
+// that reaches it — a real gap between what this package models on input
+// and what ChatDelta itself carries, left open rather than silently worked
+// around by inventing an unrequested field on ChatDelta. The refusal part itself is
 // appended with no content_part.added/done events of its own — it only ever
 // shows up embedded in the item snapshot output_item.done carries (see
 // closeMessage) — which is consistent with there being no refusal event

@@ -21,10 +21,11 @@ const objectTypeResponse = "response"
 // forwarded upstream, an instructions block the history renderer silently
 // strips after turn one, a truncation strategy this service has never
 // implemented, or a reasoning summary verbosity this service never varies.
-// Four fields below exist only because a fix round found this rule broken
-// for each of them; every remaining echoed field states in echoRequest's own
+// Every echoed field, including the four below, states in echoRequest's own
 // doc comment which bucket - genuinely applied, or bookkeeping with no
-// applied/not-applied question to get wrong - it falls into, and why.
+// applied/not-applied question to get wrong - it falls into, and why:
+// misclassifying any single one is exactly the falsehood the rule above
+// exists to rule out.
 
 // identifierMaxLen mirrors ids.MaxLen locally, the same no-sibling-import
 // technique accumulator.go's own toolCallIDMaxLen already uses (see that

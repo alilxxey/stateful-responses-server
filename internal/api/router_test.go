@@ -61,7 +61,7 @@ func TestStoreHandleSetThenGetReturnsWhatWasSet(t *testing.T) {
 }
 
 // TestNewDefaultsTheThreeBoundsWhenUnset pins the trap a Deps left at its
-// zero value used to fall into: a zero PrefixWalkDepth reaches
+// zero value would fall into: a zero PrefixWalkDepth reaches
 // WalkPrefixChain's own "max depth must be positive" guard as a genuine
 // error rather than store.ErrPrefixIncomplete, so rebuildFromPrefix would
 // hard-fail instead of falling back to items, and a zero MaxHistoryItems
@@ -220,9 +220,9 @@ func TestAllNotImplementedRoutesReachTheirShapedHandler(t *testing.T) {
 }
 
 // TestNotImplementedRoutesAreNotRetriedByOfficialSDKRetryPredicate pins the
-// actual defect I9/M6 name, not merely the status code in isolation: the
-// openai-python/openai-node retry predicate retries any response whose
-// status is 429 or >= 500. 400 must fall outside both.
+// actual client-visible consequence, not merely the status code in
+// isolation: the openai-python/openai-node retry predicate retries any
+// response whose status is 429 or >= 500. 400 must fall outside both.
 func TestNotImplementedRoutesAreNotRetriedByOfficialSDKRetryPredicate(t *testing.T) {
 	s := New(Deps{Logger: discardTestLogger()})
 	h := s.Handler()

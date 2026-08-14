@@ -1407,12 +1407,12 @@ func TestStartHarnessCleansUpChildProcessOnTestEnd(t *testing.T) {
 //
 // registerStop is exercised here in exactly the order startHarness itself
 // calls it - registered before awaitReady runs, not tested through
-// awaitReady alone - because that composition, and only that composition,
-// used to deadlock: awaitReady's own early-exit branch and registerStop's
-// own cleanup read from the same single-buffered channel, so whichever one
-// reached it first left the other blocked forever. Driving awaitReady in
-// isolation (this test's own earlier shape) proved the failure message was
-// right while never noticing that booting the real harness this way could
+// awaitReady alone - because that composition is exactly what exposes a
+// shared-state hazard a driven-in-isolation awaitReady cannot: its own
+// early-exit branch and registerStop's own cleanup read from the same
+// single-buffered channel, so whichever one reaches it first leaves the
+// other blocked forever. Driving awaitReady on its own proves the failure
+// message is right while never noticing that booting the real harness this way could
 // hang for the entire test timeout instead. killGrace is deliberately left
 // at its real, unshortened default: the point is to prove the harness never
 // enters that grace period at all when the process is already dead, not

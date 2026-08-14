@@ -489,7 +489,7 @@ func TestDeleteResponseIntegrationForeignAndMissingAnswerByteIdenticalBodies(t *
 // TestListInputItemsIntegrationTopLevelForeignAndMissingAnswerByteIdenticalBodies
 // is listInputItems' own direct counterpart to the same getResponse proof,
 // for the top-level response_id resolution step (before after is ever
-// considered) rather than the cursor check M2 already covers separately.
+// considered) rather than the cursor-resolution check the tests below cover separately.
 func TestListInputItemsIntegrationTopLevelForeignAndMissingAnswerByteIdenticalBodies(t *testing.T) {
 	db := testpg.Open(t)
 	_, upURL := startFakeUpstream(t)
@@ -1223,12 +1223,12 @@ func TestListInputItemsIntegrationSharedSeqTieBreakDropsNothingAndRepeatsNothing
 // type this service does not model, both sent with no id of their own in
 // the SAME input array, must both survive as their own rows. Every item in
 // one batch shares one created_at, the items table's primary key is
-// (id, created_at), and an id-less unmodelled item's row id used to be the
-// empty string for every such item (item.ID() only ever reads a typed field
-// itemIDStampPrefix never mints one for) - so AppendItems' own
-// ON CONFLICT (id, created_at) DO NOTHING, added for retry idempotency
-// rather than for this, silently kept only the first item and discarded the
-// second, real, distinct one a client actually sent. rowID (persist.go)
+// (id, created_at): item.ID() only ever reads a typed field
+// itemIDStampPrefix never mints one for, so an id-less unmodelled item
+// needs its row id minted some other way, or AppendItems' own
+// ON CONFLICT (id, created_at) DO NOTHING - added for retry idempotency,
+// not for this - would silently keep only the first such item in a batch
+// and discard a second, real, distinct one a client actually sent. rowID (persist.go)
 // mints a fresh, distinct row identity for exactly this case; this drives a
 // real create with two such items through real HTTP and lists them back,
 // checking each one's own "type" key, not merely that two rows exist, so a
@@ -1287,14 +1287,14 @@ func TestListInputItemsIntegrationTwoIDLessUnmodelledItemsBothSurviveOneBatch(t 
 // --- create: a non-text content part is rejected loudly at the door,
 // never silently stored malformed ---
 
-// TestCreateNonTextContentPartRejectedNotStoredMalformed replaces this
-// package's former pin of the opposite, now-fixed behaviour (ContentPart
-// silently losing image_url/detail down to {type, text} and the malformed
-// item still being written to storage). Multimodal input is a deliberate
-// M1 scope decision: a client sending an image must get a 400 naming the
-// unsupported type, and nothing about the request may reach storage at
-// all, checked here by confirming input_items 404s (no response was ever
-// created to retrieve) rather than by re-inspecting a stored row's shape.
+// TestCreateNonTextContentPartRejectedNotStoredMalformed proves a non-text
+// content part is rejected before anything about the request reaches
+// storage, never silently narrowed to {type, text} and written anyway.
+// Multimodal input is deliberately out of scope: a client sending an image
+// must get a 400 naming the unsupported type, and nothing about the
+// request may reach storage at all, checked here by confirming input_items
+// 404s (no response was ever created to retrieve) rather than by
+// re-inspecting a stored row's shape.
 func TestCreateNonTextContentPartRejectedNotStoredMalformed(t *testing.T) {
 	db := testpg.Open(t)
 	_, upURL := startFakeUpstream(t)

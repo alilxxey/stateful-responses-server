@@ -234,10 +234,10 @@ func TestSplit_ModeInlineThinkPreseeded_MarkerFreeAnswerIsFiledEntirelyAsReasoni
 	}
 }
 
-// TestSplit_NestedOpeningMarker_TracksDepth guards against a bug where the
-// inside branch used to close on the first closing marker it saw, so a
-// nested opening marker was never counted and its own closing marker
-// prematurely ended the outer block, leaking the rest of the thinking (and
+// TestSplit_NestedOpeningMarker_TracksDepth guards against the inside
+// branch closing on the first closing marker it sees regardless of depth: a
+// nested opening marker must be counted, or its own closing marker would
+// prematurely end the outer block, leaking the rest of the thinking (and
 // a literal closing marker) into the visible answer.
 //
 // Both a one-byte-per-chunk run (the chunking the original bug hides

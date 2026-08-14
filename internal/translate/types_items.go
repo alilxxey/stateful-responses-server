@@ -85,8 +85,8 @@ func (e *UnsupportedContentPartError) Unwrap() error { return ErrUnsupportedCont
 // milestone accepts, on input or output: input_text and output_text for the
 // two directions this service actually renders and reads back, refusal for
 // the one other field a client dereferences unconditionally. Multimodal
-// input (input_image, input_file, input_audio, ...) is a deliberate M1
-// scope decision, not an oversight — see ErrUnsupportedContentPart's own
+// input (input_image, input_file, input_audio, ...) is a deliberate
+// out-of-scope decision, not an oversight — see ErrUnsupportedContentPart's own
 // doc comment — so every type outside this set is rejected, never silently
 // stripped down to {type, text}.
 var supportedContentPartTypes = map[string]bool{

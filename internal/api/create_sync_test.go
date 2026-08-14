@@ -983,8 +983,8 @@ func TestCreateSyncPhaseTranslateExcludesUpstreamRoundTripLatency(t *testing.T) 
 }
 
 // TestCreateSyncStoreTruePutsPrefixBlobContainingTheAssistantsAnswer asserts
-// directly, at this fast suite's own level, on the one argument
-// syncStore.PutPrefixBlob used to receive and ignore: the messages a stored
+// directly, at this fast suite's own level, on the one argument this test's
+// syncStore fixture captures from PutPrefixBlob: the messages a stored
 // prefix blob actually carries must include the assistant's own answer, not
 // only the caller's input. "A stored prefix, walked back through a real
 // database, reconstructs the previous turn verbatim" genuinely needs

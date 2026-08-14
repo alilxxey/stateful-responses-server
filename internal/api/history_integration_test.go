@@ -1007,10 +1007,11 @@ func TestRebuildFromPrefixEnforcesMaxHistoryItemsBoundTooWithATruthfulError(t *t
 // output as one assistant message from three stored rows, and its leading
 // Instructions message renders from a column, not a row at all - between
 // them the fixture's real row count is provably higher than its rendered
-// message count, which is exactly the shape that used to let the two paths
-// disagree: a bound compared against message count on the fast path and row
-// count on the slow one accepts and rejects the identical conversation
-// depending only on which path happened to serve it. This drives the exact
+// message count, which is exactly the shape that would let the two paths
+// disagree if the bound were compared against message count on the fast
+// path and row count on the slow one: the identical conversation would be
+// accepted or rejected depending only on which path happened to serve it.
+// This drives the exact
 // same stored chain through both paths - one with a real, hash-verified
 // prefix chain, one forced through items by never writing one - at a bound
 // set to each side of the gap, and asserts the two paths answer identically

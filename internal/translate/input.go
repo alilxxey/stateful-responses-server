@@ -51,7 +51,7 @@ func (e *MalformedInputEntryError) Unwrap() error { return ErrMalformedInputEntr
 // Nothing here ever fails a request over an item shape it merely does not
 // recognise: only JSON that does not parse, an array entry that is not even
 // a JSON object (see parseInputItem), a non-text content part
-// (ErrUnsupportedContentPart, a deliberate M1 scope decision rather than an
+// (ErrUnsupportedContentPart, a deliberate scope decision rather than an
 // unrecognised shape), or a bare top-level object with no evidence at all
 // of being an item, is rejected as a client error. A malformed-but-still-an-
 // object array entry gets the lenient treatment even when it individually

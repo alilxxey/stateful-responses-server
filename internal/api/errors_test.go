@@ -64,7 +64,7 @@ func TestCodeConstantsMatchLiteralStrings(t *testing.T) {
 	}
 }
 
-// --- writeShuttingDown vs errServiceUnavailable (I19/M19) ---
+// --- writeShuttingDown vs errServiceUnavailable ---
 
 // TestWriteShuttingDownDoesNotDiscloseLifecycleStateOnTheWire proves the
 // pre-auth shutdown refusal no longer hands an unauthenticated caller a

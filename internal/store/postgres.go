@@ -263,11 +263,10 @@ func (p *Postgres) CancelResponse(ctx context.Context, ownerID, id string) error
 }
 
 // DeleteResponse removes id's own row together with everything only that row
-// made reachable: its item rows and its prefix blobs. Both used to survive a
-// delete on purpose ("removed by retention rather than by this call" was this
-// method's own contract), on the reasoning that retention already owns
-// cleanup and a deleted response's own audit trail might still be worth
-// keeping - but ListItemsForResponses, ListResponseItems, ListInputItems and
+// made reachable: its item rows and its prefix blobs. Leaving either behind
+// on the reasoning that retention already owns cleanup, and a deleted
+// response's own audit trail might still be worth keeping, would not be a
+// neutral trade: ListItemsForResponses, ListResponseItems, ListInputItems and
 // WalkPrefixChain all reach items and prefix_blobs by response_id alone,
 // never through a join back to the responses row itself, so leaving either
 // behind does not merely waste space: a later turn naming a SURVIVING

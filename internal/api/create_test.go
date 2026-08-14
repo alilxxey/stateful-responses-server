@@ -793,8 +793,8 @@ func TestErrorFromStoreUnwrapsNotFound(t *testing.T) {
 	assertErrorEnvelope(t, rec, http.StatusNotFound, ErrorTypeNotFound, CodeNotFound, "Unknown request URL or object.", "")
 }
 
-// TestErrorFromStoreMapsConflictTo500NeverBlamesClientInput pins the
-// opposite of what this mapping used to do: store.ErrConflict is now a
+// TestErrorFromStoreMapsConflictTo500NeverBlamesClientInput pins that a
+// conflict is never reported as the client's fault: store.ErrConflict is a
 // store-layer invariant no current caller can trip from a client's own
 // request (every row id is minted independently of the item it carries -
 // see rowID's own doc comment), so a real occurrence could only mean this

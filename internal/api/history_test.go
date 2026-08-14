@@ -155,12 +155,11 @@ func TestChainDepthExceededDistinguishesTruncationFromLegitimateStops(t *testing
 			want:  false,
 		},
 		{
-			// The specific shape that used to panic: len(chain) == 0 ==
-			// maxDepth passes the "len(chain) != maxDepth" check as false,
-			// which used to fall straight through to indexing chain's last
-			// entry. An empty chain can never be "exceeded" regardless of
-			// what maxDepth is, so this must still return false rather than
-			// index a slice that has no last entry.
+			// len(chain) == 0 == maxDepth passes the "len(chain) != maxDepth"
+			// check as false, which would otherwise fall straight through to
+			// indexing chain's last entry. An empty chain can never be
+			// "exceeded" regardless of what maxDepth is, so this must return
+			// false rather than index a slice that has no last entry.
 			name:  "empty chain at a zero bound does not panic",
 			chain: nil,
 			depth: 0,
@@ -183,9 +182,8 @@ func TestChainDepthExceededDistinguishesTruncationFromLegitimateStops(t *testing
 // two functions must never both report true for the same chain (chainBroken
 // requires strictly under the bound, chainDepthExceeded requires exactly at
 // it), and a chain shorter than the bound whose last entry still names an
-// unresolved parent - the shape the OLD, pre-fix comment on this file's own
-// chainDepthExceeded test used to call "a legitimate stop" - is exactly the
-// case this function exists to catch instead.
+// unresolved parent is exactly the case this function exists to catch, not
+// a legitimate stop chainDepthExceeded would otherwise wrongly wave through.
 func TestChainBrokenDistinguishesUnresolvedParentFromLegitimateStops(t *testing.T) {
 	parent := strPtr("resp_parent")
 

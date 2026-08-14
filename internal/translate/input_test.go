@@ -301,10 +301,9 @@ func TestParseInputDegradesMalformedObjectEntryInsteadOfFailingWholeRequest(t *t
 	// its own field contradicts its shape - call_id must be a string) sits
 	// alongside a perfectly good message. It may not cost the good entry: a
 	// client replaying history can't have one bad item break every turn
-	// since. This is deliberately narrower than the array used to test here
-	// once did: a non-object entry is a client error now, see
-	// TestParseInputRejectsNonObjectArrayEntries below - only a malformed
-	// OBJECT still degrades.
+	// since. A non-object array entry is deliberately narrower than this: it
+	// is a client error, see TestParseInputRejectsNonObjectArrayEntries
+	// below - only a malformed OBJECT still degrades.
 	raw := `[{"role":"user","content":"hi"}, {"type":"function_call_output","call_id":123}]`
 	var fired []string
 	opts := ParseOptions{OnUnknownType: func(itemType string) { fired = append(fired, itemType) }}

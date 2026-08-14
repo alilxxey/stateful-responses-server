@@ -126,11 +126,10 @@ func writeTooManyStreams(w http.ResponseWriter, retryAfter string) {
 // strict client that switches on this closed enum fail to classify the
 // response at all - worse than answering with the nearest existing member.
 //
-// What used to also match errServiceUnavailable's shape was its own literal
-// wording - "shutting down and is not accepting new requests" - and that,
-// unlike the shared code, was a genuine problem: shutdownGate runs ahead of
-// ownerFor on purpose (see that function's own doc comment), so any
-// unauthenticated caller could read this pod's lifecycle state straight off
+// A distinguishing literal wording - "shutting down and is not accepting
+// new requests" - would leak more than the shared code does: shutdownGate
+// runs ahead of ownerFor on purpose (see that function's own doc comment),
+// so any unauthenticated caller could read this pod's lifecycle state straight off
 // the wire, a free readiness oracle on a port whose own stated policy is
 // that nothing revealing internals is reachable pre-auth. The message below
 // is opaque instead, matching writeInternal's own "deliberately opaque"

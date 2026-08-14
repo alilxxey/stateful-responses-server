@@ -19,7 +19,7 @@ const (
 	EventFunctionCallArgumentsDelta = "response.function_call_arguments.delta"
 	EventFunctionCallArgumentsDone  = "response.function_call_arguments.done"
 
-	// The summary family is mandatory in M1: Vercel AI SDK renders thinking
+	// The summary family is mandatory: Vercel AI SDK renders thinking
 	// from it and from nothing else.
 	EventReasoningSummaryPartAdded = "response.reasoning_summary_part.added"
 	EventReasoningSummaryPartDone  = "response.reasoning_summary_part.done"

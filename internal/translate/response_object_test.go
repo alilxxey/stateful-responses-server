@@ -13,9 +13,9 @@ import (
 // decodeResponseFields unmarshals a Response's marshalled bytes into a raw
 // key/value map, for tests that need to assert a specific key's JSON TYPE
 // (array vs null, object vs null) rather than merely that the key is
-// present - the failure class this whole file's brief calls out: a
-// substring search for `"output"` passes identically whether the value is
-// `[]` or `null`.
+// present: a substring search for `"output"` passes identically whether
+// the value is `[]` or `null`, which is exactly the failure this decoder
+// exists to catch.
 func decodeResponseFields(t *testing.T, data []byte) map[string]json.RawMessage {
 	t.Helper()
 	var decoded map[string]json.RawMessage

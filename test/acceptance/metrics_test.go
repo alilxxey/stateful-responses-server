@@ -48,7 +48,7 @@ var coreStreamEventTypes = []string{
 }
 
 // reasoningSummaryEventTypes are the summary family's own events: the one
-// a client renders thinking from, and the one M1 treats as mandatory.
+// a client renders thinking from, and the one this service treats as mandatory.
 var reasoningSummaryEventTypes = []string{
 	"response.reasoning_summary_part.added",
 	"response.reasoning_summary_part.done",
